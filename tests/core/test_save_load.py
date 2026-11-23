@@ -269,6 +269,9 @@ def _run_load(archive, workload, load_api):
     else:
         assert not outs, f"saved without outputs, LOAD reconstructed {outs!r}"
         outs = [inputs[-1]]  # the preallocated output buffer
+    # Only a graph that draws RNG takes (seed, offset) per replay; the others replay with no
+    # extra call (foundry.ops.CUDAGraph.replay).
+    assert (graph._loaded_rng is not None) == bool(w.rng), (workload, graph._loaded_rng)
     # Loaded graphs draw from torch's default generator like torch's replays: same seed and
     # offset 0 as SAVE's replays.
     torch.cuda.manual_seed(SEED)
