@@ -20,7 +20,7 @@ graph = importlib.import_module("foundry.graph")
 
 # Implemented in Python only: SAVE captures with torch.cuda.CUDAGraph and hands the
 # raw graph to ops.CUDAGraph.adopt_native_capture (no foundry.ops capture binding).
-PYTHON_ONLY = {"capture_begin", "capture_end"}
+PYTHON_ONLY = {"capture_begin", "capture_end", "_capture_end", "_abort_capture", "_record_abort"}
 
 # The names the pybind11 module bound (minus KernelNodeMetadata, which nothing returned).
 PUBLIC_FUNCTIONS = {
@@ -36,12 +36,14 @@ PUBLIC_FUNCTIONS = {
     "load_cuda_modules_and_libraries",
     "native_record_abort",
     "native_record_begin",
+    "note_reserved_allocation",
     "pack_fatbins_to_folder",
     "preallocate_cublas_workspaces",
     "preallocate_ranges",
     "preallocate_region",
     "recorded_allocation_contains",
     "resume_allocation_region",
+    "scan_graph_words",
     "set_allocation_region",
     "set_current_alloc_offset",
     "set_nvshmem_auto_init",

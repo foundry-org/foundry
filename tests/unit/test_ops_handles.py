@@ -81,6 +81,18 @@ def test_value_shapes():
         ops.recorded_allocation_contains(0x1000, -1)
 
 
+def test_rng_ops_on_a_graph_without_rng():
+    """Graphs that are not loaded with RNG carry no per-replay RNG state on the Python side
+    (replay makes no extra op call); the native side has no entry to set."""
+    g = graph_mod.CUDAGraph()
+    assert g._loaded_rng is None
+    assert ops.CUDAGraph()._loaded_rng is None
+    assert list(torch.ops.foundry.graph_native_rng_increments(g._graph_handle)) == []
+    with pytest.raises(RuntimeError, match="out of range"):
+        torch.ops.foundry.graph_set_native_rng_philox(g._graph_handle, 0, 1, 2)
+    assert ops.scan_graph_words(0, []) == []  # no candidate: the graph is not read
+
+
 def test_bind_events_rejects_other_objects():
     g = ops.CUDAGraph()
     with pytest.raises(RuntimeError, match="expected a torch.cuda.Event or an int handle"):

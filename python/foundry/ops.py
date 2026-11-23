@@ -36,12 +36,14 @@ __all__ = [
     "load_cuda_modules_and_libraries",
     "native_record_abort",
     "native_record_begin",
+    "note_reserved_allocation",
     "pack_fatbins_to_folder",
     "preallocate_cublas_workspaces",
     "preallocate_ranges",
     "preallocate_region",
     "recorded_allocation_contains",
     "resume_allocation_region",
+    "scan_graph_words",
     "set_allocation_region",
     "set_current_alloc_offset",
     "set_nvshmem_auto_init",
@@ -96,6 +98,9 @@ _C = load_library(os.path.join(os.path.dirname(os.path.abspath(__file__)), LIBRA
 _OUT_NONE, _OUT_SINGLE, _OUT_LIST, _OUT_TUPLE = 0, 1, 2, 3
 
 
+_U64_MASK = (1 << 64) - 1
+
+
 def _i64(value: int) -> int:
     """A uint64 (seed, address) as the int64 bit pattern the op schema's ``int`` takes."""
     value = int(value)
@@ -126,6 +131,19 @@ def native_record_begin() -> None:
 
 def native_record_abort() -> None:
     _C.native_record_abort()
+
+
+def scan_graph_words(raw_graph: int, words: Sequence[int]) -> list[int]:
+    """SAVE: the ``words`` that occur as an 8-byte-aligned word of a raw graph's kernel
+    parameters or as a copy/memset node address (child graphs included), sorted."""
+    found = _C.scan_graph_words(raw_graph, [_i64(w) for w in words])
+    return [w & _U64_MASK for w in found]
+
+
+def note_reserved_allocation(ptr: int, size: int) -> None:
+    """SAVE and LOAD alike: a driver allocation made outside any record window at a program
+    point both execute (foundry.graph.reserve_rng_pool) counts as recorded."""
+    _C.note_reserved_allocation(_i64(ptr), size)
 
 
 def recorded_allocation_contains(addr: int, len: int) -> bool:
@@ -256,6 +274,7 @@ def stream_wait_event(stream: int, handle: int) -> None:
 _graph_destroy = _C.graph_destroy
 _pending_destroy = _C.pending_destroy
 _graph_replay = _C.graph_replay
+_graph_set_native_rng_philox = _C.graph_set_native_rng_philox
 
 
 def _own(obj: Any, handle: int, destroy) -> weakref.finalize:
@@ -311,10 +330,23 @@ class CUDAGraph:
         self._graph_handle = handle
         self._graph_finalizer = _own(self, handle, _graph_destroy)
 
+    # LOAD, a graph with archived RNG: (device, ((entry index, increment), ...)) for the
+    # entries with a nonzero increment, read once when the loaded graph is wrapped. None for
+    # every other graph, whose replay then makes no extra call.
+    _loaded_rng = None
+
     @classmethod
     def _wrap(cls, handle: int) -> CUDAGraph:
+        """A loaded graph (load / finish_*): its archived generator entries are registered
+        by now."""
         obj = object.__new__(CUDAGraph)
         obj._bind(handle)
+        increments = _C.graph_native_rng_increments(handle)
+        if any(increments):
+            obj._loaded_rng = (
+                _C.graph_native_rng_device(handle),
+                tuple((i, inc) for i, inc in enumerate(increments) if inc),
+            )
         return obj
 
     def adopt_native_capture(
@@ -323,13 +355,28 @@ class CUDAGraph:
         pool: tuple[int, int],
         generators: Sequence[tuple[int, int, int, int, int, int]],
         rng_candidates: Sequence[int] = (),
-    ) -> None:
+    ) -> bool:
+        """Returns whether a generator entry is archived (the graph reads the default pair)."""
         flat = [_i64(v) for gen in generators for v in gen]
-        _C.graph_adopt_native_capture(
+        return _C.graph_adopt_native_capture(
             self._graph_handle, raw_graph, _pool(pool), flat, [_i64(a) for a in rng_candidates]
         )
 
     def replay(self) -> None:
+        rng = self._loaded_rng
+        if rng is not None:
+            # A loaded graph with RNG takes (seed, offset) per replay from torch's default
+            # generator of its device, like torch's replay_prologue: philox_state(inc) outside
+            # capture returns the current seed and offset (int64 tensors holding the uint64
+            # bits) and advances the offset by inc under the generator's lock. The native
+            # replay refuses an entry whose (seed, offset) was not set here.
+            device, entries = rng
+            gen = torch.cuda.default_generators[device]
+            for i, inc in entries:
+                state = gen.philox_state(inc)
+                _graph_set_native_rng_philox(
+                    self._graph_handle, i, int(state[0].item()), int(state[1].item())
+                )
         _graph_replay(self._graph_handle)
 
     def exec_share_stats(self) -> str:

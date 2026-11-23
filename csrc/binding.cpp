@@ -17,6 +17,7 @@
 #include <torch/csrc/stable/library.h>
 #include <torch/csrc/stable/tensor.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -200,6 +202,20 @@ void native_record_begin() {
 void native_record_abort() {
   ::foundry::native_record_abort();
 }
+// SAVE: the words (uint64 bit patterns) that occur in a raw graph's kernel parameters or
+// copy/memset node addresses (child graphs included), sorted as uint64.
+IntList scan_graph_words(int64_t raw_graph, IntList words) {
+  std::unordered_set<uint64_t> cand;
+  for (int64_t w : words)
+    cand.insert(static_cast<uint64_t>(w));
+  const auto found = ::foundry::scan_raw_graph_words(as_ptr<CUgraph>(raw_graph), cand);
+  std::vector<uint64_t> sorted(found.begin(), found.end());
+  std::sort(sorted.begin(), sorted.end());
+  return IntList(sorted.begin(), sorted.end());
+}
+void note_reserved_allocation(int64_t ptr, int64_t size) {
+  ::foundry::note_reserved_allocation(static_cast<uint64_t>(ptr), as_size(size, "size"));
+}
 bool recorded_allocation_contains(int64_t addr, int64_t len) {
   return ::foundry::recorded_allocation_contains(static_cast<uint64_t>(addr), as_size(len, "len"));
 }
@@ -311,7 +327,8 @@ int64_t graph_ptr(int64_t h) {
 }
 
 // generators: flattened NativeGenerator 6-tuples; uint64 values as int64 bit patterns.
-void graph_adopt_native_capture(int64_t h, int64_t raw_graph, IntList pool, IntList generators,
+// Returns whether a generator entry is archived (the graph reads the default pair).
+bool graph_adopt_native_capture(int64_t h, int64_t raw_graph, IntList pool, IntList generators,
                                 IntList rng_candidates) {
   FOUNDRY_CHECK(generators.size() % 6 == 0, "generators must be 6-tuples");
   std::vector<::foundry::NativeGenerator> gens;
@@ -320,8 +337,32 @@ void graph_adopt_native_capture(int64_t h, int64_t raw_graph, IntList pool, IntL
     gens.emplace_back(u(0), u(1), u(2), u(3), u(4), u(5));
   }
   std::vector<uint64_t> candidates(rng_candidates.begin(), rng_candidates.end());
-  graph_of(h).adopt_native_capture(static_cast<uintptr_t>(raw_graph), as_pool(pool), gens,
-                                   candidates);
+  return graph_of(h).adopt_native_capture(static_cast<uintptr_t>(raw_graph), as_pool(pool), gens,
+                                          candidates);
+}
+
+// LOAD: per archived generator entry, the increment each replay consumes (0 = the entry
+// is skipped); empty for a graph without RNG. foundry/ops.py reads it once per loaded graph.
+IntList graph_native_rng_increments(int64_t h) {
+  auto& g = graph_of(h);
+  IntList out;
+  for (size_t i = 0; i < g.native_rng_count(); ++i)
+    out.push_back(static_cast<int64_t>(g.native_rng_increment(i)));
+  return out;
+}
+
+int64_t graph_native_rng_device(int64_t h) {
+  return graph_of(h).native_rng_device();
+}
+
+// (seed, offset) for entry i of the next replay, from torch's default generator
+// (foundry/ops.py CUDAGraph.replay, philox_state(increment)); int64 bit patterns.
+void graph_set_native_rng_philox(int64_t h, int64_t i, int64_t seed, int64_t offset) {
+  auto& g = graph_of(h);
+  const size_t idx = as_size(i, "index");
+  FOUNDRY_CHECK(idx < g.native_rng_count(), "set_native_rng_philox: index ", idx,
+                " out of range (", g.native_rng_count(), " entries)");
+  g.set_native_rng_philox(idx, static_cast<uint64_t>(seed), static_cast<uint64_t>(offset));
 }
 
 void graph_replay(int64_t h) {
@@ -461,6 +502,8 @@ STABLE_TORCH_LIBRARY(foundry, m) {
   m.def("live_handles() -> (int, int)");
   m.def("native_record_begin() -> ()");
   m.def("native_record_abort() -> ()");
+  m.def("scan_graph_words(int raw_graph, int[] words) -> int[]");
+  m.def("note_reserved_allocation(int ptr, int size) -> ()");
   m.def("recorded_allocation_contains(int addr, int len) -> bool");
   m.def("set_allocation_region(int base, int size) -> bool");
   m.def("stop_allocation_region() -> ()");
@@ -488,7 +531,10 @@ STABLE_TORCH_LIBRARY(foundry, m) {
   m.def("graph_ptr(int h) -> int");
   m.def(
       "graph_adopt_native_capture(int h, int raw_graph, int[] pool, int[] generators, "
-      "int[] rng_candidates) -> ()");
+      "int[] rng_candidates) -> bool");
+  m.def("graph_native_rng_increments(int h) -> int[]");
+  m.def("graph_native_rng_device(int h) -> int");
+  m.def("graph_set_native_rng_philox(int h, int i, int seed, int offset) -> ()");
   m.def("graph_replay(int h) -> ()");
   m.def("graph_exec_share_stats(int h) -> str");
   m.def("graph_loaded_events(int h) -> (int[], int[], int[], int[], int[], int[], int[])");
@@ -516,6 +562,8 @@ STABLE_TORCH_LIBRARY_IMPL(foundry, CompositeExplicitAutograd, m) {
   m.impl("live_handles", TORCH_BOX(&live_handles));
   m.impl("native_record_begin", TORCH_BOX(&native_record_begin));
   m.impl("native_record_abort", TORCH_BOX(&native_record_abort));
+  m.impl("scan_graph_words", TORCH_BOX(&scan_graph_words));
+  m.impl("note_reserved_allocation", TORCH_BOX(&note_reserved_allocation));
   m.impl("recorded_allocation_contains", TORCH_BOX(&recorded_allocation_contains));
   m.impl("set_allocation_region", TORCH_BOX(&set_allocation_region));
   m.impl("stop_allocation_region", TORCH_BOX(&stop_allocation_region));
@@ -542,6 +590,9 @@ STABLE_TORCH_LIBRARY_IMPL(foundry, CompositeExplicitAutograd, m) {
   m.impl("graph_destroy", TORCH_BOX(&graph_destroy));
   m.impl("graph_ptr", TORCH_BOX(&graph_ptr));
   m.impl("graph_adopt_native_capture", TORCH_BOX(&graph_adopt_native_capture));
+  m.impl("graph_native_rng_increments", TORCH_BOX(&graph_native_rng_increments));
+  m.impl("graph_native_rng_device", TORCH_BOX(&graph_native_rng_device));
+  m.impl("graph_set_native_rng_philox", TORCH_BOX(&graph_set_native_rng_philox));
   m.impl("graph_replay", TORCH_BOX(&graph_replay));
   m.impl("graph_exec_share_stats", TORCH_BOX(&graph_exec_share_stats));
   m.impl("graph_loaded_events", TORCH_BOX(&graph_loaded_events));
