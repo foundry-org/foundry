@@ -9,6 +9,7 @@ import contextlib
 import dataclasses
 import gc
 import logging
+import os
 import threading
 import time
 from dataclasses import asdict
@@ -20,6 +21,7 @@ from foundry.integration.sglang.config import (
     compute_workspace_rank,
     get_config,
     get_graph_extension_mode,
+    resolve_default_workspace_root,
 )
 
 logger = logging.getLogger(__name__)
@@ -209,6 +211,26 @@ def _check_archive_valid(parallel) -> None:
         )
 
 
+def _resolve_workspace_root(mode) -> None:
+    """Without ``workspace_root`` in the TOML the archive is
+    ``<SGLANG_CACHE_DIR>/foundry/archive/<key>`` (config.WORKSPACE_KEY_FIELDS
+    and the package versions); a LOAD without an archive there is an error."""
+    cfg = get_config()
+    if cfg.workspace_root is not None:
+        return
+    from sglang.srt.environ import envs
+    from sglang.srt.runtime_context import get_server_args
+
+    resolve_default_workspace_root(get_server_args(), envs.SGLANG_CACHE_DIR.get())
+    logger.info("[Foundry] archive %s (default under SGLANG_CACHE_DIR)", cfg.workspace_root)
+    if mode == CUDAGraphExtensionMode.LOAD and not os.path.isdir(cfg.workspace_root):
+        raise RuntimeError(
+            f"[Foundry] LOAD: no archive at {cfg.workspace_root} for {cfg.workspace_key}: run "
+            "--cuda-graph-persistence save with these arguments first, or set workspace_root "
+            "in the Foundry TOML"
+        )
+
+
 def before_parallel_init(device: str) -> None:
     """Head of ``bootstrap.init_parallel_runtime``: bind this
     rank's VMM region before any communicator exists."""
@@ -218,6 +240,7 @@ def before_parallel_init(device: str) -> None:
     from sglang.srt.runtime_context import get_device, get_parallel
 
     parallel = get_parallel()
+    _resolve_workspace_root(mode)
     if mode == CUDAGraphExtensionMode.LOAD:
         _check_archive_valid(parallel)
     _disable_dynamo()

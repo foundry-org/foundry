@@ -157,6 +157,8 @@ def check_toml(toml: str, expect_mode: str | None, cwd: Path, flag_mode: bool = 
             "libcuda_hook.so not found next to foundry.ops (the native build is incomplete): "
             f"{INSTALL_HINT}"
         )
+    if cfg.workspace_root is None:  # keyed by the launch arguments, known only at launch
+        return f"TOML {path} mode={mode}, archive under $SGLANG_CACHE_DIR/foundry/archive/"
     archive = Path(cfg.workspace_root)
     if not archive.is_absolute():
         archive = cwd / archive
