@@ -46,7 +46,7 @@ while [[ $# -gt 0 ]]; do
         --out) OUT="$2"; shift 2 ;;
         --no-smoke) SMOKE=0; shift ;;
         --docker) DOCKER=1; shift ;;
-        -h | --help) sed -n '5,31p' "$0"; exit 0 ;;
+        -h | --help) sed -n '5,29p' "$0"; exit 0 ;;
         *) echo "build_wheel: unknown argument $1" >&2; exit 2 ;;
     esac
 done
