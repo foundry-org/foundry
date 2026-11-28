@@ -111,7 +111,7 @@ void CUDAGraph::set_native_rng_philox(size_t i, uint64_t seed, uint64_t offset) 
 void CUDAGraph::native_rng_replay_prologue(cudaStream_t stream) {
   for (auto& r : native_rng_) {
     // = CUDAGeneratorState::replay_prologue + CUDAGeneratorCaptureState::setup_for_replay,
-    // with the (seed, offset) the replay binding took from torch's generator.
+    // with the (seed, offset) foundry/ops.py took from torch's generator before replay.
     if (r.wholegraph_increment == 0) {
       continue;
     }

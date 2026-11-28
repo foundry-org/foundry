@@ -75,7 +75,7 @@ using NativeGenerator = std::tuple<uint64_t, uint64_t, uint64_t, uint64_t, uint6
 // Per (loaded graph, generator id) seed/offset buffer addresses the archived kernels read
 // (torch's CUDAGeneratorCaptureState::rng_state_{seed,offset}_extragraph_ at SAVE), and
 // the (seed, offset) the next replay writes there: taken from torch's default generator of
-// the graph's device right before each replay (binding.cpp), which advances it by the
+// the graph's device right before each replay (foundry/ops.py), which advances it by the
 // increment, as torch's own replay does.
 struct LoadedRngBuffers {
   uint64_t id = 0;
@@ -104,7 +104,8 @@ struct CUDAGraph {
   void verify_native_rng() const;
   // LOAD: the archived generator entries whose (seed, offset) each replay takes from torch's
   // default generator of native_rng_device() (philox_state(increment)), and the setter the
-  // replay binding calls before replay() for each entry with a nonzero increment.
+  // replay wrapper (foundry/ops.py) calls before replay() for each entry with a nonzero
+  // increment.
   size_t native_rng_count() const { return native_rng_.size(); }
   uint64_t native_rng_increment(size_t i) const { return native_rng_.at(i).wholegraph_increment; }
   int native_rng_device() const { return capture_dev_; }
