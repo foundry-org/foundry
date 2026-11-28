@@ -454,7 +454,7 @@ def capture_one(shape_key, forward_fn, *, pool, stream):
             graph, out = restore_next_decode_graph(shape_key)
         # Every graph returned (SAVE's FoundryCUDAGraph, LOAD's restored
         # graphs) is a foundry ``ops.CUDAGraph``, which binds ``reset()``
-        # (csrc/binding.cpp): upstream's FullCudaGraphBackend.cleanup() calls
+        # (foundry/ops.py): upstream's FullCudaGraphBackend.cleanup() calls
         # ``graph.reset()`` on each.
         return graph, out
 
