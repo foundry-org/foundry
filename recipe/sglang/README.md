@@ -14,7 +14,7 @@ once the Foundry adapter lands there.
 | Component | Version | Notes |
 |---|---|---|
 | SGLang | branch `foundry-dep` (adapter `sglang.srt.utils.foundry_adapter`) | Requires Foundry integration API **2.x** with minor >= 4 (`FOUNDRY_INTEGRATION_API_MIN_MINOR`); without `--cuda-graph-persistence` every Foundry call site is a no-op. |
-| Foundry | `foundry-core 0.1.0rc5` (this branch, `INTEGRATION_API_VERSION = (2, 4)`) | `pip install "sglang[foundry]"`, or `pip install -e .` from this repo. The wheel must match the torch/CUDA pair SGLang pins (torch 2.14.1 / cu130 for 0.1.0rc5; use the per-pair index in the top-level README for other pairs). |
+| Foundry | `foundry-core 0.1.0rc5` (this branch, `INTEGRATION_API_VERSION = (2, 4)`) | `pip install "sglang[foundry]"`, or `pip install -e .` from this repo. Wheels after 0.1.0rc5 require torch >= 2.14 with the wheel's CUDA major (SGLang pins torch 2.14.1 / cu130); 0.1.0rc5 and earlier wheels match one torch/CUDA pair (see the top-level README). |
 
 All scripts share one `foundry.toml` (`workspace_root = "foundry_archive"`); its `mode`
 key, if present, is ignored — the flag's mode wins. Pick a script for your model +
@@ -181,7 +181,7 @@ pip install "sglang[foundry]"        # foundry-core >=0.1.0rc5,<0.2, API 2.4
 # pushd foundry && pip install -e . --no-build-isolation && popd
 ```
 
-The wheel requires `torch>=2.14` and loads on any later torch of its CUDA major. For
+Wheels after 0.1.0rc5 require `torch>=2.14` and load on any later torch of their CUDA major. For
 another CUDA major, add its index, e.g. `--extra-index-url https://foundry-org.github.io/foundry/whl/cu128/`.
 
 Foundry uses Boost header-only, so neither install needs a Boost runtime library or an
