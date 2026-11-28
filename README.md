@@ -127,17 +127,17 @@ See [ROADMAP.md](ROADMAP.md) for the full development plan and progress.
 ## Installation
 
 Prebuilt wheels are published as **`foundry-core`** (the import name is
-`foundry`): one wheel per CUDA major for every CPython >= 3.10, requiring
-`torch>=2.14`. Install torch first (pip would otherwise resolve `torch>=2.14`
-from PyPI's default build):
+`foundry`). From the release after 0.1.0rc5: one wheel per CUDA major for every
+CPython >= 3.10, requiring `torch>=2.14`. Install torch first (pip would
+otherwise resolve it from PyPI's default build):
 
 | foundry-core | torch | index | CPython | Platform |
 |---|---|---|---|---|
 | next release | >= 2.14, cu13x | PyPI, `whl/cu130/` | >= 3.10 | manylinux_2_28 x86_64 |
-| 0.1.0rc2-0.1.0rc4 | `==2.14.1` (cu130) / `==2.13.0` (cu130) | PyPI / `whl/cu130/torch2.13/` | 3.10-3.13 | manylinux_2_28 x86_64 |
+| 0.1.0rc2-0.1.0rc5 | `==2.14.1` (cu130) / `==2.13.0` (cu130) | PyPI / `whl/cu130/torch2.13/` | 3.10-3.13 | manylinux_2_28 x86_64 |
 
 ```bash
-pip install "torch==2.14.1" --index-url https://download.pytorch.org/whl/cu130   # or any later cu13x torch
+pip install "torch==2.14.1" --index-url https://download.pytorch.org/whl/cu130
 pip install "foundry-core>=0.1.0rc5,<0.2"
 python -c "import foundry; print(foundry.__version__)"
 ```
