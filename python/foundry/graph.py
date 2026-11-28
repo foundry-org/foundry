@@ -131,6 +131,9 @@ class CaptureUnsupported(RuntimeError):
 
 
 _UNSUPPORTED_PREFIXES = ("foundry capture: unsupported:", "foundry save: unsupported:")
+# adopt_native_capture's analysis of a graph without nodes (csrc/CUDAGraph.cpp); raised
+# after adopt ended the record window.
+_NO_NODES = "Graph contains no nodes"
 
 
 def _as_capture_unsupported(e: BaseException) -> BaseException:
@@ -499,9 +502,27 @@ class CUDAGraph(ops.CUDAGraph):
             }
             | {a for a in freed_live if a in now}
         )
-        archived = super().adopt_native_capture(
-            native.raw_cuda_graph(), graph_pool, generators, candidates
-        )
+        try:
+            archived = super().adopt_native_capture(
+                native.raw_cuda_graph(), graph_pool, generators, candidates
+            )
+        except RuntimeError as e:
+            if _NO_NODES not in str(e):
+                raise
+            # A capture without kernels (e.g. a breakable prefill segment between
+            # back-to-back breaks): adopt closed its record window and archives nothing; its
+            # save raises "has no nodes". Harmless unless the window allocated driver memory,
+            # which LOAD (no graph to load) would never allocate.
+            self._adopted = True
+            moved = ops.get_current_alloc_offset() - self._alloc_offset_before
+            if moved:
+                raise CaptureUnsupported(
+                    "foundry capture: unsupported: the capture has no kernels, but its record "
+                    f"window allocated {moved} bytes of driver memory (e.g. a new segment of "
+                    "Foundry's RNG pool); an empty graph is not archived, so LOAD would not "
+                    "make that allocation"
+                ) from e
+            archived = False
         self._adopted = True
         self._capture_seq = _CAPTURE_SEQ[0]
         _CAPTURE_SEQ[0] += 1
