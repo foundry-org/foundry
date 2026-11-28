@@ -53,7 +53,7 @@ include-package-data = true
 zip-safe = false
 
 [tool.setuptools.package-data]
-foundry = ["*.so", "*.pyi"]
+foundry = ["*.so"]
 
 # -----------------------------------------------------------------------------
 # Lint / format
@@ -107,9 +107,6 @@ unfixable = ["F401", "F841"]
 "tests/**" = ["E501", "F841"]
 # Public re-exports: F401 (unused import) doesn't apply to __init__.
 "**/__init__.py" = ["F401"]
-# .pyi stubs commonly use overload-style redefinitions; ignore F811 and
-# allow legacy Optional[X] / Union annotations for compatibility.
-"**/*.pyi" = ["F811", "UP007"]
 
 [tool.ruff.format]
 docstring-code-format = true
