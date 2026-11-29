@@ -26,7 +26,10 @@ only they called (``record_memory_pool_overrides``,
 ``after_runner_distributed_init``) are gone. 2.4 adds the fallback contract:
 the detection points raise :class:`Unsupported` (never another type), the
 adapter catches exactly that type, calls :func:`deactivate` and continues
-natively; :func:`log_init_summary` closes the scheduler's init.
+natively; :func:`log_init_summary` closes the scheduler's init. 2.5: SGLang runs no
+FlashInfer tuning pass while Foundry is active (it requires 2.5) and passes
+the managed store root as ``flashinfer_tactics`` where it uses that store;
+SAVE captures from the stored tactics and falls back natively on a miss.
 
 Call sites (SGLang side, in process order):
 
@@ -80,7 +83,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-INTEGRATION_API_VERSION = (2, 4)
+INTEGRATION_API_VERSION = (2, 5)
 MODES = ("save", "load")
 FLAG = "--cuda-graph-persistence"
 # Set only around the spawns of a launcher that fell back (configure_subprocess),
@@ -330,15 +333,18 @@ def capture_scope(
     the scope adds the bootstraps and the layout start (first scope), LOAD's
     preallocation and restore bookkeeping, and SAVE's manifest, fatbin pack
     and region layout (rewritten at the end of every decode-type scope).
-    ``flashinfer_tactics`` (2.2): the path of the runner's FlashInfer
-    tuned-tactics cache file (SGLang's ``flashinfer_autotune_cache_path``), or
-    None when its kernels take no FlashInfer tactics. FlashInfer autotune is
-    pinned off; SAVE installs the file's tactics and keeps them in the rank's
-    ``warmup_state.json``, LOAD installs them from there, so both run the same
-    kernels without a tuning pass. The file need not exist (SAVE then warns
-    and the archive carries no tactics). The first scope raises
-    :class:`Unsupported` (``step="capture state"``) for a dispatcher without
-    the prebuild protocol or with state still pending, on every rank alike."""
+    ``flashinfer_tactics`` (2.2; 2.5: or the store root): where SGLang keeps
+    the runner's tuned FlashInfer tactics: its per-rank file
+    (``flashinfer_autotune_cache_path``) or the root of FlashInfer's managed
+    store (``flashinfer_managed_autotune_cache_root``), None when its kernels
+    take no FlashInfer tactics. Persistence never tunes (2.5: SGLang skips
+    its tuning passes while Foundry is active, Foundry pins autotune off only
+    for an older SGLang); SAVE captures from the stored tactics in replay
+    mode, archives the per-rank file's content for LOAD's eager kernels, and
+    falls back natively when tactics are missing. The first scope raises
+    :class:`Unsupported` for a dispatcher without the prebuild protocol or
+    with state still pending (``step="capture state"``) and, on SAVE, for
+    missing tactics (``step="flashinfer tactics"``), on every rank alike."""
     _require_active()
     from foundry.integration.sglang import hooks
 

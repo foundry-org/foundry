@@ -149,6 +149,82 @@ def test_capture_state_reasons():
 
 
 # ---------------------------------------------------------------------------
+# First capture scope: SAVE's FlashInfer tactics
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("store", [False, True])
+def test_missing_tactics_fall_back_at_the_first_scope(scheduler, monkeypatch, tmp_path, store):
+    """No tuned tactics where a plain start stores them (the per-rank file, or
+    a managed store without entries): Unsupported before any bootstrap, the
+    capture loop runs natively and the reason says to SAVE again."""
+    adapter, cfg, left = scheduler("save")
+    rt.get_state().layout_started = False
+    tactics = str(tmp_path / "managed" / "0123") if store else str(tmp_path / "rank_tp0.json")
+
+    def bootstrap():
+        raise AssertionError("a bootstrap ran after missing tactics")
+
+    monkeypatch.setattr(graph_ops, "bootstrap_flashinfer_tactics", lambda path: bootstrap())
+    loops = []
+    with adapter.capture_scope(
+        phase="decode", model=_model(_PrebuiltDispatcher()), flashinfer_tactics=tactics
+    ):
+        loops.append(adapter.capture_one(shape_key=None, forward_fn=None, pool=None, stream=None))
+    assert loops == [None]
+    assert not adapter.enabled
+    marker = _marker(cfg)
+    assert marker["step"] == "flashinfer tactics"
+    assert tactics in marker["reason"] and "SAVE again" in marker["reason"]
+    assert left == [True]
+
+
+def test_a_stored_entry_passes_the_first_scope_check(scheduler, tmp_path):
+    scheduler("save")
+    root = tmp_path / "managed" / "0123"
+    (root / "v2" / "env" / "entries").mkdir(parents=True)
+    assert graph_ops.flashinfer_tactics_unsupported(str(root)) is not None
+    (root / "v2" / "env" / "entries" / "a.json").write_text("{}")
+    assert graph_ops.flashinfer_tactics_unsupported(str(root)) is None
+    assert graph_ops.flashinfer_tactics_unsupported(None) is None
+
+
+def test_load_needs_no_tactics(scheduler, tmp_path):
+    scheduler("load")
+    assert graph_ops.flashinfer_tactics_unsupported(str(tmp_path / "missing.json")) is None
+    assert graph_ops.flashinfer_tactics_unsupported(str(tmp_path / "managed")) is None
+
+
+def _report(misses):
+    records = [{"status": "miss", "op": "mm_bf16", "input_shapes": ((8, 2048),)}] * misses
+    return SimpleNamespace(hits=3, misses=misses, skipped=0, records=records)
+
+
+def test_a_store_miss_refuses_the_capture(monkeypatch):
+    monkeypatch.setattr(graph_ops, "_capture_tactics", ("store", "/store"))
+    monkeypatch.setattr(graph_ops, "_capture_lookups", {"hit": 0, "miss": 0, "skipped": 0})
+    assert graph_ops.flashinfer_lookup_misses("bs8", _report(0)) is None
+    reason = graph_ops.flashinfer_lookup_misses("bs4", _report(1))
+    assert "bs4" in reason and "mm_bf16" in reason and "SAVE again" in reason
+    assert graph_ops._capture_lookups == {"hit": 6, "miss": 1, "skipped": 0}
+
+
+def test_a_file_miss_only_warns(monkeypatch, caplog):
+    # A native multi-rank start serves the same file-loaded tactics.
+    monkeypatch.setattr(graph_ops, "_capture_tactics", ("file", "/rank_tp0.json"))
+    monkeypatch.setattr(graph_ops, "_capture_lookups", {"hit": 0, "miss": 0, "skipped": 0})
+    assert graph_ops.flashinfer_lookup_misses("bs4", _report(2)) is None
+    assert "2 lookups not in /rank_tp0.json" in caplog.text
+
+
+def test_captures_without_tactics_look_nothing_up(monkeypatch):
+    monkeypatch.setattr(graph_ops, "_capture_tactics", None)
+    with graph_ops.flashinfer_capture_lookups() as report:
+        assert report is None
+    assert graph_ops.flashinfer_lookup_misses("bs1", None) is None
+
+
+# ---------------------------------------------------------------------------
 # SAVE captures: attributes created inside the capture
 # ---------------------------------------------------------------------------
 

@@ -6,11 +6,11 @@ integration, called through ``api.py`` from SGLang's resolution steps:
 - ``handle_cuda_graph_persistence`` (``api.pin_server_args``, before
   ``apply_inkling_prefill_cuda_graph_default``): decode is pinned to ``full``,
   prefill to ``disabled`` unless ``full`` / ``disabled`` was given, profiling
-  and FlashInfer autotune off (the tuning pass allocates timing-dependently
-  inside the recorded sequence; the tuned tactics are installed from SGLang's
-  cache file / the archive instead, see
-  ``graph_ops.bootstrap_flashinfer_tactics``). Conflicting flags are not
-  overridden: they raise :class:`~foundry.integration.sglang.api.Unsupported`
+  off; FlashInfer autotune off only for an SGLang older than integration API
+  2.5, which would tune under persistence (a tuning pass allocates
+  timing-dependently inside the recorded sequence; SAVE captures from the
+  tactics a plain start stored, see ``graph_ops.bootstrap_flashinfer_tactics``).
+  Conflicting flags are not overridden: they raise :class:`~foundry.integration.sglang.api.Unsupported`
   before anything is declared, and SGLang continues natively. The same step
   pins the flags that select state Foundry cannot replay (:data:`FIELD_PINS`,
   see "Pins" below).
@@ -125,11 +125,22 @@ def check_pinnable(server_args: Any) -> None:
     _raise_unsupported(_graph_field_conflicts(server_args) + _unreplayable_plan(server_args)[0])
 
 
+def _sglang_tunes_under_persistence() -> bool:
+    """An SGLang that requires integration API 2.5 runs no FlashInfer tuning
+    pass while Foundry is active and keeps the tuned dispatch (for example
+    the SM100 bf16 low-M GEMMs), so autotune stays on; an older one would
+    tune inside SAVE, so autotune is pinned off there."""
+    from sglang.srt.utils import foundry_adapter
+
+    return foundry_adapter.FOUNDRY_INTEGRATION_API_MIN_MINOR < 5
+
+
 def pin_graph_fields(server_args: Any) -> None:
     """Decode ``full``; prefill ``full`` or ``disabled`` (default ``disabled``, not
     the platform default, which on CUDA is ``breakable``; leaving it unset
-    would also let a model default such as Inkling's pick it); profiling and
-    FlashInfer autotune off (tuned tactics come from the cache file / archive)."""
+    would also let a model default such as Inkling's pick it); profiling off;
+    FlashInfer autotune off where SGLang would tune under persistence
+    (:func:`_sglang_tunes_under_persistence`)."""
     from sglang.srt.arg_groups.overrides import declare_resolution, resolving_view
 
     _raise_unsupported(_graph_field_conflicts(server_args))
@@ -137,8 +148,9 @@ def pin_graph_fields(server_args: Any) -> None:
     fields = dict(
         cuda_graph_backend_decode=Backend.FULL,
         enable_profile_cuda_graph=False,
-        disable_flashinfer_autotune=True,
     )
+    if _sglang_tunes_under_persistence():
+        fields["disable_flashinfer_autotune"] = True
     if getattr(resolving_view(server_args), "cuda_graph_backend_prefill", None) is None:
         fields["cuda_graph_backend_prefill"] = Backend.DISABLED
     declare_resolution(server_args, RESOLUTION_SOURCE, **fields)

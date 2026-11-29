@@ -357,14 +357,17 @@ def _begin_graph_layout(model, mode, flashinfer_tactics: str | None = None) -> N
         bootstrap_flashinfer_tactics,
         bootstrap_lazy_runtimes,
         capture_state_unsupported,
+        flashinfer_tactics_unsupported,
     )
 
-    # The fallback point of the capture state: before any bootstrap, so a
-    # fallback leaves no Foundry-specific state behind (host-only check).
+    # The fallback points of the capture state and of SAVE's FlashInfer
+    # tactics: before any bootstrap, so a fallback leaves no Foundry-specific
+    # state behind (host-only checks).
     agree_unsupported("capture state", capture_state_unsupported(model))
-    # 0. FlashInfer's tuned tactics (both modes, host-only): installed from
-    #    SAVE's cache file / the archive, since the tuning pass itself is
-    #    pinned off (its allocations are timing-dependent).
+    agree_unsupported("flashinfer tactics", flashinfer_tactics_unsupported(flashinfer_tactics))
+    # 0. FlashInfer's tuned tactics (both modes, host-only): where SAVE's
+    #    captures look them up (persistence never tunes: a tuning pass
+    #    allocates timing-dependently), and the archived file for LOAD.
     bootstrap_flashinfer_tactics(flashinfer_tactics)
     # 1. NCCL communicators (both modes): their first collective allocates
     #    and connects, which capture rejects.
@@ -516,6 +519,8 @@ def _save_capture(shape_key, variant, forward_fn, *, pool, stream, save=None):
         attribute_snapshot,
         capture_graph,
         created_attributes,
+        flashinfer_capture_lookups,
+        flashinfer_lookup_misses,
         reset_created_attributes,
     )
 
@@ -527,7 +532,7 @@ def _save_capture(shape_key, variant, forward_fn, *, pool, stream, save=None):
         before = attribute_snapshot(_snapshot_objects)
         refused = None
         try:
-            with graph_pool_capture_scope():
+            with graph_pool_capture_scope(), flashinfer_capture_lookups() as lookups:
                 graph, out = capture_graph(pool, stream, forward_fn)
         except CaptureUnsupported as e:
             # Foundry refused this capture (e.g. RNG state it cannot persist): the same
@@ -536,6 +541,10 @@ def _save_capture(shape_key, variant, forward_fn, *, pool, stream, save=None):
             graph = getattr(e, "graph", None)
         created = created_attributes(_snapshot_objects, before)
         reason = str(refused) if refused is not None else None
+        if reason is None:
+            # A kernel captured with FlashInfer's default tactic where a native
+            # start would tune: this graph would differ from the native one.
+            reason = flashinfer_lookup_misses(shape_key, lookups)
         if created and refused is None:
             counts: dict[str, int] = {}
             for obj, name, _ in created:
@@ -689,6 +698,9 @@ def _decode_capture_scope(model, kind: str, flashinfer_tactics: str | None = Non
 
     # SAVE: the same upstream loop; capture_one captures and saves each graph.
     yield
+    from foundry.integration.sglang.graph_ops import log_flashinfer_lookups
+
+    log_flashinfer_lookups()
     if get_graph_extension_mode() == CUDAGraphExtensionMode.NONE:
         return  # fell back inside the scope (capture_one); the archive is invalid
     rt.log_alloc_offset(f"save_after_{kind}_capture")

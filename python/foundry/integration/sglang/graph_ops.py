@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import logging
@@ -649,6 +650,37 @@ def bootstrap_collective_connections() -> None:
     )
 
 
+# Where SAVE's captures look their FlashInfer tactics up (set by
+# bootstrap_flashinfer_tactics): ("store", root) for FlashInfer's managed
+# store, ("file", path) for the per-rank file; None: the kernels take none.
+_capture_tactics: tuple[str, str] | None = None
+# SAVE: lookups of the captured kernels so far (hits, misses, skipped ops).
+_capture_lookups = {"hit": 0, "miss": 0, "skipped": 0}
+
+_RETUNE_HINT = (
+    "start the same configuration once without --cuda-graph-persistence (it tunes FlashInfer "
+    "and stores the tactics), then SAVE again"
+)
+
+
+def _is_managed_store(tactics: str) -> bool:
+    # SGLang passes its per-rank JSON file (v1, ``flashinfer_autotune_cache_path``)
+    # or, API 2.5, the root of FlashInfer's managed store, a directory.
+    return not tactics.endswith(".json")
+
+
+def _managed_store_entries(root: str) -> int:
+    """Tuned entries under a managed-store root (``<root>/v2/<env>/entries/``), any environment."""
+    base = os.path.join(root, "v2")
+    if not os.path.isdir(base):
+        return 0
+    return sum(
+        len(os.listdir(os.path.join(base, env, "entries")))
+        for env in os.listdir(base)
+        if os.path.isdir(os.path.join(base, env, "entries"))
+    )
+
+
 def _load_flashinfer_tactics(path: str) -> tuple[bool, int]:
     """Install the tactics of ``path`` into FlashInfer's AutoTuner (its config
     lookup; a kernel's first call then picks the tuned tactic without tuning).
@@ -664,39 +696,76 @@ def _load_flashinfer_tactics(path: str) -> tuple[bool, int]:
     return accepted, len(getattr(tuner, "_file_configs", {})) - before
 
 
-def bootstrap_flashinfer_tactics(cache_path: str | None) -> None:
-    """Both modes, at the first capture scope (after the EagerRunner warmup,
-    before any capture): give the captured kernels FlashInfer's tuned tactics
-    without a tuning pass.
+def flashinfer_tactics_unsupported(tactics: str | None) -> str | None:
+    """SAVE, at the first capture scope, before any bootstrap: why the
+    captures would not find the tuned tactics a plain start stored, or None.
+    Persistence never tunes (a tuning pass would allocate timing-dependently
+    inside SAVE's recorded sequence), so missing tactics make SAVE fall back
+    natively instead of archiving graphs with FlashInfer's default tactics. A
+    per-rank file is installed here, so that a native fallback serves it too."""
+    cfg = get_config()
+    if tactics is None or cfg is None or cfg.mode != CUDAGraphExtensionMode.SAVE:
+        return None
+    if _is_managed_store(tactics):
+        if _managed_store_entries(tactics) == 0:
+            return f"FlashInfer's tactics store {tactics} holds no tuned tactics: {_RETUNE_HINT}"
+        return None
+    if not os.path.isfile(tactics):
+        return f"no FlashInfer tuned-tactics file at {tactics}: {_RETUNE_HINT}"
+    accepted, n = _load_flashinfer_tactics(tactics)
+    if not accepted or n == 0:
+        return (
+            f"FlashInfer rejected the tuned-tactics file {tactics} (metadata of another "
+            f"FlashInfer / CUDA / cuDNN / GPU) or it is empty: {_RETUNE_HINT}"
+        )
+    return None
 
-    Foundry pins ``--disable-flashinfer-autotune`` because the tuning pass
-    benchmarks every tactic of every shape inside the recorded allocation
-    sequence, with timing-dependent allocations SAVE and LOAD cannot repeat.
-    The tactics themselves are static: a plain SGLang start of the same model
-    tunes them once and writes its per-rank cache file (``cache_path``,
-    SGLang's ``flashinfer_autotune_cache_path``; None when the model's kernels
-    take no FlashInfer tactics). SAVE installs that file and keeps its content
-    in the rank's ``warmup_state.json`` (section ``flashinfer_tactics``); LOAD
-    installs that section. The tactics decide the kernels and their
-    workspaces, so archived tactics LOAD cannot apply are an error, not a
-    fallback. Without a cache file SAVE archives no section, and LOAD then
-    runs FlashInfer's default tactics as SAVE did.
+
+def bootstrap_flashinfer_tactics(tactics: str | None) -> None:
+    """Both modes, at the first capture scope (after the EagerRunner warmup
+    and :func:`flashinfer_tactics_unsupported`, before any capture).
+
+    ``tactics``: where SGLang keeps this process's tuned FlashInfer tactics,
+    None when its kernels take none. A restored graph replays the kernels SAVE
+    captured, so LOAD needs no tactics for its graphs. SAVE captures under a
+    replay-only lookup (:func:`flashinfer_capture_lookups`).
+
+    - Managed store (a directory): SGLang attached it in replay mode at its
+      warmup on both modes, so LOAD's eager kernels read it as natively. A
+      SAVE capture that misses a tactic falls back natively.
+    - Per-rank file: SAVE keeps its content (installed by
+      :func:`flashinfer_tactics_unsupported`) in the rank's
+      ``warmup_state.json`` (section ``flashinfer_tactics``) and LOAD installs
+      that section for its eager kernels; tactics LOAD cannot apply are an
+      error, as they select the kernels SAVE ran.
     """
+    global _capture_tactics
     cfg = get_config()
     if cfg is None or cfg.workspace_dir is None:
         return
+    if tactics is not None and _is_managed_store(tactics):
+        if cfg.mode == CUDAGraphExtensionMode.SAVE:
+            _capture_tactics = ("store", tactics)
+            logger.info(
+                "[Foundry] FlashInfer tactics: SAVE captures from the store %s (%d entries), "
+                "replay only",
+                tactics,
+                _managed_store_entries(tactics),
+            )
+        else:
+            logger.info(
+                "[Foundry] FlashInfer tactics: the restored graphs carry SAVE's; eager kernels "
+                "read the store %s",
+                tactics,
+            )
+        return
     if cfg.mode == CUDAGraphExtensionMode.LOAD:
-        tactics = load_warmup_state().flashinfer_tactics
-        if not tactics:
-            if cache_path is not None:
-                logger.info(
-                    "[Foundry] FlashInfer tactics: the archive carries none; the kernels use "
-                    "FlashInfer's default tactics, as SAVE did"
-                )
+        archived = load_warmup_state().flashinfer_tactics
+        if not archived:
             return
         # load_configs reads a file: hand it the archived section as one.
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-            json.dump(tactics, f)
+            json.dump(archived, f)
             path = f.name
         try:
             accepted, n = _load_flashinfer_tactics(path)
@@ -707,39 +776,104 @@ def bootstrap_flashinfer_tactics(cache_path: str | None) -> None:
                 "[Foundry] this FlashInfer rejected the archive's tuned tactics "
                 "(warmup_state.json flashinfer_tactics): its metadata (FlashInfer / CUDA / "
                 "cuBLAS / cuDNN versions, GPU) differs from SAVE's. The tactics select the "
-                "captured kernels and their workspaces, so LOAD needs SAVE's stack"
+                "kernels SAVE ran, so LOAD needs SAVE's stack"
             )
         logger.info("[Foundry] FlashInfer tactics: %d loaded from the archive", n)
         return
-    if cache_path is None:
+    if tactics is None:
         return  # the model's kernels take no FlashInfer tactics
-    if not os.path.isfile(cache_path):
-        logger.warning(
-            "[Foundry] FlashInfer autotune is pinned off and no tuned-tactics cache exists at %s: "
-            "the captured kernels use FlashInfer's default tactics (slower on FlashInfer MoE / "
-            "GEMM paths). Tune once with a plain SGLang start of the same model and flags "
-            "(autotune on writes that file), then SAVE",
-            cache_path,
-        )
-        return
-    accepted, n = _load_flashinfer_tactics(cache_path)
-    if not accepted or n == 0:
-        logger.warning(
-            "[Foundry] FlashInfer tactics cache %s was rejected (metadata of another FlashInfer / "
-            "CUDA / cuDNN / GPU) or is empty: the captured kernels use FlashInfer's default "
-            "tactics. Re-tune with a plain SGLang start on this stack, then SAVE",
-            cache_path,
-        )
-        return
-    with open(cache_path) as f:
-        tactics = json.load(f)
+    _capture_tactics = ("file", tactics)
+    with open(tactics) as f:
+        content = json.load(f)
     state = load_warmup_state()
-    state.flashinfer_tactics = tactics
+    state.flashinfer_tactics = content
     save_warmup_state(state)
     logger.info(
         "[Foundry] FlashInfer tactics: %d loaded from %s and archived in warmup_state.json",
-        n,
-        cache_path,
+        sum(1 for key in content if not key.startswith("_")),
+        tactics,
+    )
+
+
+@contextlib.contextmanager
+def flashinfer_capture_lookups():
+    """SAVE, around one capture: FlashInfer looks the captured kernels'
+    tactics up in replay mode (nothing is tuned or profiled) and counts every
+    lookup in the yielded report (None when the kernels take no tactics).
+    With the managed store this is the context SGLang's own decode capture
+    uses (``capture_with_flashinfer_replay``) without strict replay, so a
+    miss is reported after the capture instead of raised inside it."""
+    if _capture_tactics is None:
+        yield None
+        return
+    from flashinfer import ReplayCoverage, autotune_v2
+
+    report = ReplayCoverage(max_records=8)
+    kind, where = _capture_tactics
+    if kind == "store":
+        from sglang.srt.model_executor.runner.flashinfer_autotune import (
+            get_flashinfer_autotune_skip_ops,
+        )
+
+        lookup = autotune_v2(
+            mode="replay",
+            cache_root=where,
+            cache_scope="context",
+            skip_ops=get_flashinfer_autotune_skip_ops(),
+            replay_report=report,
+        )
+    else:
+        # No store and no policy: the installed file serves the lookups as
+        # without the context, which only counts them.
+        lookup = autotune_v2(
+            mode="replay", persistent_cache=False, cache_scope="context", replay_report=report
+        )
+    with lookup:
+        yield report
+
+
+def flashinfer_lookup_misses(shape_key, report) -> str | None:
+    """SAVE, after one capture: why the captured graph must not be archived
+    (a lookup the managed store could not serve), or None. A per-rank file's
+    misses are logged only: a native start looks up the same tactics."""
+    if report is None:
+        return None
+    _capture_lookups["hit"] += report.hits
+    _capture_lookups["miss"] += report.misses
+    _capture_lookups["skipped"] += report.skipped
+    if not report.misses:
+        return None
+    missed = ", ".join(
+        f"{r['op']}{list(r['input_shapes'] or ())}" for r in report.records if r["status"] == "miss"
+    )
+    kind, where = _capture_tactics
+    if kind == "file":
+        logger.warning(
+            "[Foundry] FlashInfer tactics: shape %s: %d lookups not in %s (%s): FlashInfer's "
+            "default tactics, as in a native start",
+            shape_key,
+            report.misses,
+            where,
+            missed,
+        )
+        return None
+    return (
+        f"shape {shape_key}: {report.misses} FlashInfer lookups found no stored tactic in "
+        f"{where} ({missed}); this start continues natively and tunes the missing decode shapes "
+        "into the store: SAVE again"
+    )
+
+
+def log_flashinfer_lookups() -> None:
+    """SAVE, after a capture scope: the lookup totals of its captures."""
+    if _capture_tactics is None:
+        return
+    logger.info(
+        "[Foundry] FlashInfer tactics of the captured graphs: %d stored, %d default, %d skipped (%s)",
+        _capture_lookups["hit"],
+        _capture_lookups["miss"],
+        _capture_lookups["skipped"],
+        _capture_tactics[1],
     )
 
 
