@@ -77,7 +77,13 @@ def test_flag_pins_graph_fields_and_environment(model_dir, tmp_path):
             assert os.environ.get(pin.name) == pin.value, pin.name
         assert os.environ[pins.NCCL_CUMEM_PIN.name] == "0"
         assert get_config().mode.value == "save"
-        assert get_config().workspace_root == "foundry_archive"
+        assert get_config().workspace_root is None  # keyed in each scheduler
+        # The key's fields exist on the record and survive the pickle to a scheduler.
+        import pickle
+        from foundry.integration.sglang import config
+        assert all(hasattr(sa, name) for name in config.WORKSPACE_KEY_FIELDS)
+        fields = config.workspace_key_fields(sa)
+        assert fields == config.workspace_key_fields(pickle.loads(pickle.dumps(sa)))
         print("OK")
         """,
         cwd=tmp_path,

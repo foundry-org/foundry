@@ -9,7 +9,7 @@
 ```toml
 base_addr          = 0x600000000000          # start of VMM region (default)
 region_size        = "512GB"                 # VMM address reservation (default; the recipe uses 256GB)
-workspace_root     = "foundry_archive"       # on-disk workspace (default)
+workspace_root     = "foundry_archive"       # on-disk workspace (default: $SGLANG_CACHE_DIR/foundry/archive/<key>)
 graph_templates    = true                    # SAVE: group same-topology graphs under one template (default)
 
 hook_library_path  = "…/libcuda_hook.so"     # optional; auto-discovered

@@ -125,7 +125,9 @@ sglang serve --model-path Qwen/Qwen3-1.7B --cuda-graph-persistence save   # firs
 sglang serve --model-path Qwen/Qwen3-1.7B --cuda-graph-persistence load   # later starts
 ```
 
-The config argument is optional (`./foundry_archive` is the default archive). If Foundry
+The config argument is optional (default archive: `$SGLANG_CACHE_DIR/foundry/archive/<key>`,
+keyed by the model, dtype, quantization, MoE runner backend, parallel sizes and versions;
+`key.json` lists them). If Foundry
 is not installed, SGLang stops at startup with the install hint
 (`pip install "sglang[foundry]"`); a wrong integration-API major does the same. To check
 by hand before launching: `python -P -m foundry.integration.sglang.preflight --toml recipe/sglang/foundry.toml --save|--load`.
