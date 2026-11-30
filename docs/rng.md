@@ -20,6 +20,9 @@ SAVE refuses, with `foundry.CaptureUnsupported` (a `RuntimeError`; message
   window had allocated memory: LOAD cannot reproduce that allocation
 - saving a graph after an earlier capture whose record window allocated memory was left
   unsaved, or before a graph captured earlier (save graphs in capture order)
+- a capture without kernels whose record window allocated memory (an empty graph is not
+  archived, so LOAD would not make the allocation); one whose window allocated nothing is
+  adopted, and its save raises a plain `RuntimeError` ("has no nodes")
 - `reserve_rng_pool()` after a capture began, or on a torch whose `philox_state` outside
   capture does not return the current seed/offset and advance it by the increment
 - expandable segments (`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`) in Foundry's
