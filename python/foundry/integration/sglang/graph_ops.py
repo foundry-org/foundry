@@ -10,7 +10,6 @@ import json
 import logging
 import os
 import re
-import tempfile
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -27,7 +26,7 @@ from foundry.integration.sglang.config import (
     get_config,
 )
 from foundry.integration.sglang.nvtx import nvtx_range, nvtx_traced
-from foundry.integration.sglang.runtime import get_state, load_warmup_state, save_warmup_state
+from foundry.integration.sglang.runtime import get_state
 
 logger = logging.getLogger(__name__)
 
@@ -738,11 +737,12 @@ def bootstrap_flashinfer_tactics(tactics: str | None) -> None:
       warmup on both modes, so LOAD's eager kernels read it as natively. A
       decode-type SAVE capture that misses a tactic falls back natively; a
       prefill one keeps FlashInfer's default (:func:`flashinfer_lookup_misses`).
-    - Per-rank file: SAVE keeps its content (installed by
-      :func:`flashinfer_tactics_unsupported`) in the rank's
-      ``warmup_state.json`` (section ``flashinfer_tactics``) and LOAD installs
-      that section for its eager kernels; tactics LOAD cannot apply are an
-      error, as they select the kernels SAVE ran.
+    - Per-rank file: SAVE captures from the file
+      :func:`flashinfer_tactics_unsupported` installed; LOAD installs the same
+      file for its eager kernels. A file LOAD cannot read or FlashInfer
+      rejects leaves those kernels on FlashInfer's default tactics (logged).
+
+    No tactics are kept in the archive on either route.
     """
     global _capture_tactics
     cfg = get_config()
@@ -764,40 +764,26 @@ def bootstrap_flashinfer_tactics(tactics: str | None) -> None:
                 tactics,
             )
         return
-    if cfg.mode == CUDAGraphExtensionMode.LOAD:
-        archived = load_warmup_state().flashinfer_tactics
-        if not archived:
-            return
-        # load_configs reads a file: hand it the archived section as one.
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-            json.dump(archived, f)
-            path = f.name
-        try:
-            accepted, n = _load_flashinfer_tactics(path)
-        finally:
-            os.unlink(path)
-        if not accepted or n == 0:
-            raise RuntimeError(
-                "[Foundry] this FlashInfer rejected the archive's tuned tactics "
-                "(warmup_state.json flashinfer_tactics): its metadata (FlashInfer / CUDA / "
-                "cuBLAS / cuDNN versions, GPU) differs from SAVE's. The tactics select the "
-                "kernels SAVE ran, so LOAD needs SAVE's stack"
-            )
-        logger.info("[Foundry] FlashInfer tactics: %d loaded from the archive", n)
-        return
     if tactics is None:
         return  # the model's kernels take no FlashInfer tactics
+    if cfg.mode == CUDAGraphExtensionMode.LOAD:
+        accepted, n = _load_flashinfer_tactics(tactics) if os.path.isfile(tactics) else (False, 0)
+        if not accepted or n == 0:
+            logger.warning(
+                "[Foundry] FlashInfer tactics: no usable tuned-tactics file at %s; the restored "
+                "graphs carry SAVE's, eager kernels use FlashInfer's default tactics",
+                tactics,
+            )
+            return
+        logger.info(
+            "[Foundry] FlashInfer tactics: the restored graphs carry SAVE's; eager kernels "
+            "use %d tactics loaded from %s",
+            n,
+            tactics,
+        )
+        return
     _capture_tactics = ("file", tactics)
-    with open(tactics) as f:
-        content = json.load(f)
-    state = load_warmup_state()
-    state.flashinfer_tactics = content
-    save_warmup_state(state)
-    logger.info(
-        "[Foundry] FlashInfer tactics: %d loaded from %s and archived in warmup_state.json",
-        sum(1 for key in content if not key.startswith("_")),
-        tactics,
-    )
+    logger.info("[Foundry] FlashInfer tactics: SAVE captures from %s, replay only", tactics)
 
 
 @contextlib.contextmanager
@@ -918,7 +904,8 @@ def log_flashinfer_lookups() -> None:
     if _capture_tactics is None:
         return
     logger.info(
-        "[Foundry] FlashInfer tactics of the captured graphs: %d stored, %d default, %d skipped (%s)",
+        "[Foundry] FlashInfer tactics of the captured graphs: %d stored, %d default, "
+        "%d skipped (%s)",
         _capture_lookups["hit"],
         _capture_lookups["miss"],
         _capture_lookups["skipped"],

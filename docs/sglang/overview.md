@@ -99,11 +99,11 @@ NGRAM / DSPARK (also adaptive speculative decoding and multi-layer EAGLE), LoRA,
 variants), non-full graph backends, `--disable-cuda-graph`, CUDA-graph profiling,
 `SGLANG_ENABLE_POST_CAPTURE_KV_SIZING`. DSPARK needs `SGLANG_DSPARK_USE_GREEDY_DRAFT=1` (or
 `SGLANG_DSPARK_FOLDED_PROPOSAL=0`): its sampling draft allocates `step_logits` at the first use under an
-`assert not capturing`, which SAVE's capture of the first forward trips. Profiling and FlashInfer autotune are pinned off with the graph backends;
-FlashInfer's tuned tactics travel with the archive instead: SAVE installs SGLang's per-rank autotune cache file
-(written by a plain start of the same model) and keeps its content in the rank's `warmup_state.json` (section
-`flashinfer_tactics`), LOAD installs that section, so both sides run the tuned kernels without a tuning pass
-(`graph_ops.bootstrap_flashinfer_tactics`).
+`assert not capturing`, which SAVE's capture of the first forward trips. Profiling is pinned off with the graph backends.
+No FlashInfer tuning pass runs under persistence: SAVE captures with the tactics a plain start of the same
+configuration stored in SGLang's cache (its per-rank autotune file, or FlashInfer's managed store) and LOAD's
+eager kernels read the same location; nothing is kept in the archive, a restored graph carries the tactic it was
+captured with (`graph_ops.bootstrap_flashinfer_tactics`).
 
 Still documented requirements (a flag cannot express them): dense no-padding decode capture with an explicit
 batch-size list, DeepEP low-latency on EP rows, JIT caches warm before SAVE, pinned hybrid state pools, and identical
