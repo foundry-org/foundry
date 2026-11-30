@@ -200,20 +200,53 @@ def _report(misses):
     return SimpleNamespace(hits=3, misses=misses, skipped=0, records=records)
 
 
-def test_a_store_miss_refuses_the_capture(monkeypatch):
-    monkeypatch.setattr(graph_ops, "_capture_tactics", ("store", "/store"))
+def _tactics(monkeypatch, kind, where):
+    monkeypatch.setattr(graph_ops, "_capture_tactics", (kind, where))
     monkeypatch.setattr(graph_ops, "_capture_lookups", {"hit": 0, "miss": 0, "skipped": 0})
-    assert graph_ops.flashinfer_lookup_misses("bs8", _report(0)) is None
-    reason = graph_ops.flashinfer_lookup_misses("bs4", _report(1))
+    monkeypatch.setattr(graph_ops, "_scope_defaults", {"lookups": 0, "shapes": 0, "ops": []})
+
+
+def test_a_decode_store_miss_refuses_the_capture(monkeypatch):
+    # Catches: decode-type misses on the managed store no longer refusing
+    # (archived graphs would run a default tactic where native runs a tuned one).
+    _tactics(monkeypatch, "store", "/store")
+    assert graph_ops.flashinfer_lookup_misses("bs8", _report(0), "target_decode") is None
+    reason = graph_ops.flashinfer_lookup_misses("bs4", _report(1), "target_decode")
     assert "bs4" in reason and "mm_bf16" in reason and "SAVE again" in reason
+    assert "tunes the missing decode shapes" in reason
     assert graph_ops._capture_lookups == {"hit": 6, "miss": 1, "skipped": 0}
+    # Draft / verify scopes refuse too, without claiming this start tunes them.
+    reason = graph_ops.flashinfer_lookup_misses("bs4", _report(1), "draft_decode")
+    assert "draft_decode" in reason and "tunes the missing" not in reason
+    assert "without --cuda-graph-persistence" in reason
+    assert graph_ops._scope_defaults["lookups"] == 0
 
 
-def test_a_file_miss_only_warns(monkeypatch, caplog):
-    # A native multi-rank start serves the same file-loaded tactics.
-    monkeypatch.setattr(graph_ops, "_capture_tactics", ("file", "/rank_tp0.json"))
-    monkeypatch.setattr(graph_ops, "_capture_lookups", {"hit": 0, "miss": 0, "skipped": 0})
-    assert graph_ops.flashinfer_lookup_misses("bs4", _report(2)) is None
+@pytest.mark.parametrize("kind", ["store", "file"])
+def test_a_prefill_miss_keeps_the_default_tactic(monkeypatch, caplog, kind):
+    # Catches: prefill misses refusing SAVE on either route (native never
+    # tunes prefill-sized shapes, so no SAVE could ever archive), and a
+    # per-shape warning instead of one line per scope.
+    _tactics(monkeypatch, kind, "/where")
+    assert graph_ops.flashinfer_lookup_misses("size=1024", _report(2), "prefill") is None
+    assert graph_ops.flashinfer_lookup_misses("size=2048", _report(1), "prefill") is None
+    assert "found no" not in caplog.text and "lookups not in" not in caplog.text
+    graph_ops.log_flashinfer_default_lookups("prefill")
+    lines = [r for r in caplog.records if "default tactic" in r.getMessage()]
+    assert len(lines) == 1
+    text = lines[0].getMessage()
+    assert "3 lookups in 2 captured shapes" in text and "mm_bf16" in text
+    assert "SGLANG_FLASHINFER_AUTOTUNE_EXTEND=1" in text
+    # Reset for the next scope: nothing more to report.
+    graph_ops.log_flashinfer_default_lookups("prefill")
+    assert len([r for r in caplog.records if "default tactic" in r.getMessage()]) == 1
+
+
+def test_a_file_decode_miss_only_warns(monkeypatch, caplog):
+    # Catches: a change of the v1 (per-rank file) decode rule; a native
+    # multi-rank start serves the same file-loaded tactics.
+    _tactics(monkeypatch, "file", "/rank_tp0.json")
+    assert graph_ops.flashinfer_lookup_misses("bs4", _report(2), "target_decode") is None
     assert "2 lookups not in /rank_tp0.json" in caplog.text
 
 
@@ -221,7 +254,70 @@ def test_captures_without_tactics_look_nothing_up(monkeypatch):
     monkeypatch.setattr(graph_ops, "_capture_tactics", None)
     with graph_ops.flashinfer_capture_lookups() as report:
         assert report is None
-    assert graph_ops.flashinfer_lookup_misses("bs1", None) is None
+    assert graph_ops.flashinfer_lookup_misses("bs1", None, "prefill") is None
+
+
+def _lookups_reporting(monkeypatch, misses):
+    import contextlib
+
+    @contextlib.contextmanager
+    def lookups():
+        yield _report(misses)
+
+    monkeypatch.setattr(graph_ops, "flashinfer_capture_lookups", lookups)
+
+
+def test_decode_scope_store_miss_falls_back(scheduler, monkeypatch):
+    # Catches: the scope kind not reaching the rule (a decode capture taken
+    # for prefill would be archived with a default tactic).
+    adapter, cfg, _ = scheduler("save")
+    _tactics(monkeypatch, "store", "/store")
+    _lookups_reporting(monkeypatch, 1)
+    graph = _Graph()
+    monkeypatch.setattr(graph_ops, "capture_graph", lambda pool, stream, fn: (graph, fn()))
+    monkeypatch.setattr(graph_ops, "save_graph", lambda *a, **kw: pytest.fail("saved"))
+    with adapter.capture_scope(phase="decode", model=_model(_PrebuiltDispatcher())):
+        captured = adapter.capture_one(
+            shape_key=SimpleNamespace(attention_variant=None),
+            forward_fn=lambda: torch.zeros(1),
+            pool=None,
+            stream=None,
+        )
+    assert captured is None and graph in hooks._discarded_graphs
+    marker = _marker(cfg)
+    assert marker["step"] == "capture"
+    assert "target_decode" in marker["reason"] and "SAVE again" in marker["reason"]
+
+
+def test_full_prefill_store_miss_warns_and_archives(scheduler, monkeypatch, caplog):
+    # Catches: the Qwen3-30B-A3B-FP8 TP1 regression (a single-rank prefill
+    # miss disabling every SAVE).
+    import sglang.srt.runtime_context as runtime_context
+
+    adapter, cfg, _ = scheduler("save")
+    _tactics(monkeypatch, "store", "/store")
+    _lookups_reporting(monkeypatch, 2)
+    dp = SimpleNamespace(prefill_graph_has_dp_gather=False)
+    monkeypatch.setattr(runtime_context, "get_flags", lambda: SimpleNamespace(dp=dp))
+    monkeypatch.setattr(rt, "log_alloc_offset", lambda label: None)
+    monkeypatch.setattr(graph_ops, "capture_graph", lambda pool, stream, fn: (_Graph(), fn()))
+    saved, recorded = [], []
+    monkeypatch.setattr(graph_ops, "save_graph", lambda *a, **kw: saved.append(a))
+    monkeypatch.setattr(graph_ops, "save_prefill_graph_state", lambda **kw: recorded.append(kw))
+    with adapter.capture_scope(
+        phase="prefill", model=_model(_PrebuiltDispatcher()), req_slots=1
+    ):
+        captured = adapter.capture_one(
+            shape_key=SimpleNamespace(attention_variant=None),
+            forward_fn=lambda: torch.zeros(1),
+            pool=None,
+            stream=None,
+        )
+    assert captured is not None and len(saved) == 1 and len(recorded) == 1
+    assert adapter.enabled
+    assert not os.path.exists(os.path.join(cfg.workspace_root, rt._INVALID_FILE))
+    lines = [r for r in caplog.records if "default tactic" in r.getMessage()]
+    assert len(lines) == 1 and "prefill scope: 2 lookups" in lines[0].getMessage()
 
 
 # ---------------------------------------------------------------------------

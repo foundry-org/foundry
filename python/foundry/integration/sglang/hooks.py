@@ -543,8 +543,9 @@ def _save_capture(shape_key, variant, forward_fn, *, pool, stream, save=None):
         reason = str(refused) if refused is not None else None
         if reason is None:
             # A kernel captured with FlashInfer's default tactic where a native
-            # start would tune: this graph would differ from the native one.
-            reason = flashinfer_lookup_misses(shape_key, lookups)
+            # start would tune (a decode-type scope): this graph would differ
+            # from the native one. Prefill scopes keep the default, as native.
+            reason = flashinfer_lookup_misses(shape_key, lookups, _scope_kind())
         if created and refused is None:
             counts: dict[str, int] = {}
             for obj, name, _ in created:
@@ -723,6 +724,14 @@ def _decode_capture_scope(model, kind: str, flashinfer_tactics: str | None = Non
     rt.record_region_layout()
 
 
+def _scope_kind() -> str:
+    """The current capture scope as FlashInfer's tactics rule sees it:
+    ``"prefill"`` or the decode-type kind (``target_decode``, ...)."""
+    if _scope is None:
+        return "target_decode"  # outside any scope: the strict (refusing) rule
+    return "prefill" if _scope[0] == "prefill" else _scope[2]
+
+
 @contextlib.contextmanager
 def capture_scope(
     phase: str,
@@ -762,6 +771,10 @@ def capture_scope(
     try:
         with inner:
             yield
+        if get_graph_extension_mode() != CUDAGraphExtensionMode.LOAD:
+            from foundry.integration.sglang.graph_ops import log_flashinfer_default_lookups
+
+            log_flashinfer_default_lookups(_scope_kind())
     finally:
         _scope = None
         _snapshot_objects.clear()

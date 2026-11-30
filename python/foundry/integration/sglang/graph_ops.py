@@ -656,6 +656,10 @@ def bootstrap_collective_connections() -> None:
 _capture_tactics: tuple[str, str] | None = None
 # SAVE: lookups of the captured kernels so far (hits, misses, skipped ops).
 _capture_lookups = {"hit": 0, "miss": 0, "skipped": 0}
+# SAVE, current capture scope: lookups captured with FlashInfer's default
+# tactic because the native start does not tune their shapes (prefill scopes);
+# logged once per scope by log_flashinfer_default_lookups.
+_scope_defaults: dict = {"lookups": 0, "shapes": 0, "ops": []}
 
 _RETUNE_HINT = (
     "start the same configuration once without --cuda-graph-persistence (it tunes FlashInfer "
@@ -732,7 +736,8 @@ def bootstrap_flashinfer_tactics(tactics: str | None) -> None:
 
     - Managed store (a directory): SGLang attached it in replay mode at its
       warmup on both modes, so LOAD's eager kernels read it as natively. A
-      SAVE capture that misses a tactic falls back natively.
+      decode-type SAVE capture that misses a tactic falls back natively; a
+      prefill one keeps FlashInfer's default (:func:`flashinfer_lookup_misses`).
     - Per-rank file: SAVE keeps its content (installed by
       :func:`flashinfer_tactics_unsupported`) in the rank's
       ``warmup_state.json`` (section ``flashinfer_tactics``) and LOAD installs
@@ -832,10 +837,21 @@ def flashinfer_capture_lookups():
         yield report
 
 
-def flashinfer_lookup_misses(shape_key, report) -> str | None:
-    """SAVE, after one capture: why the captured graph must not be archived
-    (a lookup the managed store could not serve), or None. A per-rank file's
-    misses are logged only: a native start looks up the same tactics."""
+def flashinfer_lookup_misses(shape_key, report, scope: str) -> str | None:
+    """SAVE, after one capture in the capture scope ``scope`` (``"prefill"``,
+    or the decode-type kind: ``target_decode``, ``target_verify``,
+    ``draft_decode``, ``draft_extend``): why the captured graph must not be
+    archived, or None.
+
+    A native start tunes the decode-type shapes (its warm-up tuning pass, the
+    speculative draft passes, the tune-on-miss of its decode capture) but not
+    the prefill-sized ones (only with ``SGLANG_FLASHINFER_AUTOTUNE_EXTEND=1``
+    or a model's ``autotune_prefill_kernels``). So a prefill scope's misses
+    are captured with FlashInfer's default tactic, as a native start runs
+    them, on both routes, and counted for one warning per scope
+    (:func:`log_flashinfer_default_lookups`). A decode-type scope's miss
+    refuses the capture on the managed store; a per-rank file's misses are
+    logged only (a native multi-rank start looks up the same tactics)."""
     if report is None:
         return None
     _capture_lookups["hit"] += report.hits
@@ -843,9 +859,15 @@ def flashinfer_lookup_misses(shape_key, report) -> str | None:
     _capture_lookups["skipped"] += report.skipped
     if not report.misses:
         return None
-    missed = ", ".join(
-        f"{r['op']}{list(r['input_shapes'] or ())}" for r in report.records if r["status"] == "miss"
-    )
+    misses = [r for r in report.records if r["status"] == "miss"]
+    if scope == "prefill":
+        _scope_defaults["lookups"] += report.misses
+        _scope_defaults["shapes"] += 1
+        for r in misses:
+            if r["op"] not in _scope_defaults["ops"]:
+                _scope_defaults["ops"].append(r["op"])
+        return None
+    missed = ", ".join(f"{r['op']}{list(r['input_shapes'] or ())}" for r in misses)
     kind, where = _capture_tactics
     if kind == "file":
         logger.warning(
@@ -857,11 +879,38 @@ def flashinfer_lookup_misses(shape_key, report) -> str | None:
             missed,
         )
         return None
+    if scope == "target_decode":
+        # SGLang's native decode capture tunes each shape the store lacks.
+        then = (
+            "this start continues natively and tunes the missing decode shapes into the store: "
+            "SAVE again"
+        )
+    else:
+        then = f"this start continues natively; {_RETUNE_HINT}"
     return (
-        f"shape {shape_key}: {report.misses} FlashInfer lookups found no stored tactic in "
-        f"{where} ({missed}); this start continues natively and tunes the missing decode shapes "
-        "into the store: SAVE again"
+        f"shape {shape_key} ({scope}): {report.misses} FlashInfer lookups found no stored "
+        f"tactic in {where} ({missed}); {then}"
     )
+
+
+def log_flashinfer_default_lookups(scope: str) -> None:
+    """SAVE, after a capture scope: one warning for the lookups its captures
+    made with FlashInfer's default tactic (see :func:`flashinfer_lookup_misses`)."""
+    n = _scope_defaults["lookups"]
+    if n:
+        logger.warning(
+            "[Foundry] FlashInfer tactics: %s scope: %d lookups in %d captured shapes found no "
+            "tuned tactic in %s (ops: %s) and use FlashInfer's default tactic, as a native start "
+            "runs these shapes (it tunes decode-sized shapes only); "
+            "SGLANG_FLASHINFER_AUTOTUNE_EXTEND=1 on the plain start (and on SAVE and LOAD) "
+            "tunes prefill-sized shapes",
+            scope,
+            n,
+            _scope_defaults["shapes"],
+            _capture_tactics[1] if _capture_tactics is not None else "-",
+            ", ".join(_scope_defaults["ops"]),
+        )
+    _scope_defaults.update(lookups=0, shapes=0, ops=[])
 
 
 def log_flashinfer_lookups() -> None:
