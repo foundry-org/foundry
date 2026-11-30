@@ -5,8 +5,11 @@
 from __future__ import annotations
 
 import enum
+import hashlib
 import importlib.util
+import json
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,7 +40,10 @@ class CUDAGraphExtensionConfig:
     verbs_udev_wait_shim_path: str | None = None
     base_addr: int = 0x600000000000
     region_size: str = "512GB"
-    workspace_root: str = "foundry_archive"
+    # None: <SGLANG_CACHE_DIR>/foundry/archive/<key>, set by each scheduler
+    # (resolve_default_workspace_root) with the key's fields in workspace_key.
+    workspace_root: str | None = None
+    workspace_key: dict | None = None
     workspace_dir: str | None = None
     # SAVE: group same-topology graphs under one template with on-demand
     # members. False makes every graph its own template so LOAD rebuilds each
@@ -83,7 +89,7 @@ class CUDAGraphExtensionConfig:
             verbs_udev_wait_shim_path=verbs_udev_wait_shim_path,
             base_addr=base_addr,
             region_size=data.get("region_size", cls.region_size),
-            workspace_root=data.get("workspace_root", cls.workspace_root),
+            workspace_root=data.get("workspace_root"),
             graph_templates=bool(data.get("graph_templates", cls.graph_templates)),
         )
 
@@ -157,6 +163,62 @@ def get_workspace_root() -> str | None:
     if _config is None:
         return None
     return _config.workspace_root
+
+
+# Launch arguments, as given, that key the default archive directory: the
+# identity SGLang's FlashInfer autotune cache uses. SAVE and LOAD arguments
+# being identical otherwise is the user's contract.
+WORKSPACE_KEY_FIELDS = (
+    "model_path",
+    "dtype",
+    "quantization",
+    "moe_runner_backend",
+    "tp_size",
+    "pp_size",
+    "attn_dp_size",
+    "ep_size",
+)
+
+
+def workspace_key_fields(server_args, versions: dict | None = None) -> dict:
+    if versions is None:
+        import torch
+
+        from foundry import __version__
+
+        try:
+            from sglang.version import __version__ as sglang_version
+        except ImportError:
+            sglang_version = "unknown"
+        versions = {
+            "foundry_version": __version__,
+            "sglang_version": sglang_version,
+            "torch_version": torch.__version__,
+            "torch_cuda_version": torch.version.cuda,
+        }
+    fields = {name: getattr(server_args, name, None) for name in WORKSPACE_KEY_FIELDS}
+    return {**fields, **versions}
+
+
+def default_archive_parent(cache_dir: str) -> str:
+    return os.path.join(os.path.expanduser(cache_dir), "foundry", "archive")
+
+
+def default_workspace_root(cache_dir: str, fields: dict) -> str:
+    """``<cache_dir>/foundry/archive/<16 hex of the sha256 of the fields>``."""
+    blob = json.dumps(fields, sort_keys=True, default=str).encode()
+    return os.path.join(default_archive_parent(cache_dir), hashlib.sha256(blob).hexdigest()[:16])
+
+
+def resolve_default_workspace_root(server_args, cache_dir: str) -> bool:
+    """Without ``workspace_root`` in the TOML, take the keyed directory under
+    ``cache_dir`` (``SGLANG_CACHE_DIR``); returns whether it did."""
+    cfg = get_config()
+    if cfg is None or cfg.workspace_root is not None:
+        return False
+    cfg.workspace_key = workspace_key_fields(server_args)
+    cfg.workspace_root = default_workspace_root(cache_dir, cfg.workspace_key)
+    return True
 
 
 def get_hook_library_path() -> str | None:

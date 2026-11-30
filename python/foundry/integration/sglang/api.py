@@ -113,8 +113,8 @@ class Unsupported(Exception):
 def activate(*, mode: str, config_path: str | None = None) -> None:
     """Make this process a Foundry SAVE or LOAD process.
 
-    Loads the Foundry TOML at ``config_path`` (None: defaults, i.e. workspace
-    ``foundry_archive`` in the working directory and the hook library of this
+    Loads the Foundry TOML at ``config_path`` (None: defaults, i.e. archive
+    ``<SGLANG_CACHE_DIR>/foundry/archive/<key>`` and the hook library of this
     installation); ``mode`` replaces the TOML's ``mode``. Applies the
     environment pins that do not depend on the resolved server args.
     Idempotent for the same arguments; called in the launcher (at the first
@@ -158,7 +158,7 @@ def activate(*, mode: str, config_path: str | None = None) -> None:
     logger.info(
         "[Foundry] SGLang graph persistence active: mode=%s workspace=%s",
         get_graph_extension_mode().value,
-        get_workspace_root(),
+        get_workspace_root() or "default (SGLANG_CACHE_DIR/foundry/archive/<key>)",
     )
     # Logging is not configured yet in the launcher when resolution runs.
     print(

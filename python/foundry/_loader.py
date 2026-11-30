@@ -67,8 +67,7 @@ def check_torch_build() -> None:
         built = f", compiled with torch {info.TORCH_VERSION}" if info is not None else ""
         raise ImportError(
             f"foundry.ops needs torch >= {MIN_TORCH[0]}.{MIN_TORCH[1]} (its LibTorch Stable ABI "
-            f"target{built}), but torch {torch.__version__} is installed. Upgrade torch, or "
-            f"use a foundry-core release built for this torch. "
+            f"target{built}), but torch {torch.__version__} is installed. Upgrade torch. "
             f"Set {SKIP_ENV}=1 to skip this check."
         )
     if info is None:

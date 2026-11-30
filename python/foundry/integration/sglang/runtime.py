@@ -201,6 +201,9 @@ def setup_graph_extension(server_args, tp_rank: int, pp_rank: int, dp_rank: int 
         # A marker of an earlier SAVE; this SAVE writes its own only after the
         # ranks agreed at a capture scope, which every rank reaches after this.
         (Path(cfg.workspace_root) / _INVALID_FILE).unlink(missing_ok=True)
+        if cfg.workspace_key is not None and rank == 0:  # what this directory belongs to
+            key_json = json.dumps(cfg.workspace_key, indent=2)
+            (Path(cfg.workspace_root) / "key.json").write_text(key_json)
     t_bin = 0.0
     if cfg.mode == CUDAGraphExtensionMode.LOAD:
         cge.set_skip_fatbin_processing(True)
@@ -290,8 +293,12 @@ def mark_archive_invalid(step: str, reason: str) -> None:
         if directory is None:
             continue
         os.makedirs(directory, exist_ok=True)
-        with open(os.path.join(directory, _INVALID_FILE), "w") as f:
+        # Every rank writes the root marker: replace it whole, never interleave.
+        path = os.path.join(directory, _INVALID_FILE)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
             json.dump(payload, f, indent=2)
+        os.replace(tmp, path)
     logger.warning(
         "[Foundry] SAVE archive %s marked invalid (%s)", cfg.workspace_root, _INVALID_FILE
     )

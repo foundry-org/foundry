@@ -23,15 +23,15 @@ on torch 2.14 and every later torch with the same CUDA major (it links
 - **Every wheel** is attached to the GitHub Release and listed in the index of
   its CUDA, `https://foundry-org.github.io/foundry/whl/<cuda>/` (PEP 503, on
   the `gh-pages` branch; the links point at the Release assets with their
-  sha256). The per-torch indexes `whl/<cuda>/torch<A.B>/` of 0.1.0rc2-rc4 stay
+  sha256). The per-torch indexes `whl/<cuda>/torch<A.B>/` of 0.1.0rc2-rc5 stay
   as they are.
 - The **sdist** goes to PyPI and to the GitHub Release. It contains the native
   sources and the vendored Boost headers.
 
 | Release line | Build torch | Requires | Index | CPython | Platform |
 |---|---|---|---|---|---|
-| 0.1.x from 0.1.0rc5 | 2.14.1, cu130 | `torch>=2.14` | PyPI, `whl/cu130/` | >= 3.10 (one `py3-none` wheel) | manylinux_2_28 x86_64 |
-| 0.1.0rc2-rc4 | 2.14.1 / 2.13.0, cu130 | `torch==` build torch | PyPI / `whl/cu130/torch2.13/` | 3.10-3.13 | manylinux_2_28 x86_64 |
+| releases after 0.1.0rc5 | 2.14.1, cu130 | `torch>=2.14` | PyPI, `whl/cu130/` | >= 3.10 (one `py3-none` wheel) | manylinux_2_28 x86_64 |
+| 0.1.0rc2-rc5 | 2.14.1 / 2.13.0, cu130 | `torch==` build torch | PyPI / `whl/cu130/torch2.13/` | 3.10-3.13 | manylinux_2_28 x86_64 |
 
 SGLang depends on `foundry-core>=0.1.0rc2,<0.2` (the rc lower bound lets pip pick the release candidate; it becomes `>=0.1.0` with the final release).
 A torch bump in SGLang needs no foundry-core release; run the smoke checklist
@@ -135,7 +135,7 @@ create releases (the default for a repository).
 
    ```bash
    pip install "torch==2.14.1" --index-url https://download.pytorch.org/whl/cu130
-   pip install foundry-core==0.1.0rc5      # must print "Requirement already satisfied: torch>=2.14"
+   pip install foundry-core==<version>   # must print "Requirement already satisfied: torch>=2.14"
    python -c "import foundry, foundry.integration.sglang.api as a; print(foundry.__version__, a.INTEGRATION_API_VERSION)"
    # the same wheel next to every newer torch release (and the newest nightly): see
    # "New torch release" below
@@ -160,9 +160,10 @@ before SGLang moves its pin), in a fresh venv with that torch (cu13x):
    `capture_end` / `raw_cuda_graph()` / `pool()`, `Generator.philox_state`,
    `torch.cuda.MemPool` / `use_mem_pool`, the `torch.cuda.memory_snapshot()`
    fields (`segment_pool_id`, `blocks[].state/size/requested_size/address`,
-   `stream`), `torch._C._cuda_getCurrentBlasHandle` and
-   `TORCH_CUBLAS_WORKSPACE_CACHE` (cuBLAS workspace, version branch in
-   `csrc/binding.cpp`), and `torch._dynamo.config.disable`. Fix it with a
+   `stream`), `torch.cuda.get_allocator_backend`, the `TORCH_CUBLAS_WORKSPACE_CACHE` and
+   `TORCH_CUBLASLT_UNIFIED_WORKSPACE` semantics (cuBLAS workspace; the torch
+   version branch is in `foundry/ops.py`, `preallocate_cublas_workspaces`), and
+   `torch._dynamo.config.disable`. Fix it with a
    runtime capability check that raises "unsupported" where the behaviour is
    used, and release a patch version; do not add an upper bound.
 
