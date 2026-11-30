@@ -30,7 +30,7 @@ Every key is optional; `mode` comes from `--cuda-graph-persistence` (a `mode` ke
 flowchart TD
     INIT["Scheduler.__init__"]
     TORCH["bootstrap.init_parallel_runtime (head)<br/>api.before_parallel_init"]
-    TORCH_PRE["setup_graph_extension<br/>(LOAD: load recorded binaries;<br/>reserve VMM region, eager cuBLAS)"]
+    TORCH_PRE["setup_graph_extension<br/>(LOAD: load recorded binaries;<br/>reserve VMM region + RNG pool, eager cuBLAS)"]
     PREWARM["LOAD: capture-loop-version check<br/>+ start_exec_pool_prewarm"]
     TORCH_ORIG["upstream process-group bring-up<br/>+ load_model"]
     POOL["KVCacheConfigurator._resolve_memory_pool_config"]
@@ -98,6 +98,7 @@ Persisting the resolved `MemoryPoolConfig` (via `dataclasses.asdict`) and return
     - `cge.set_skip_fatbin_processing(True)`
     - `cge.load_cuda_modules_and_libraries(workspace_dir)` — the binary restore: restores the fatbins SAVE wrote, into device code memory
 - `cge.set_allocation_region(cfg.base_addr, parse_size(cfg.region_size))` — reserves a VMM address range; the cursor starts at `base_addr`
+- `foundry.reserve_rng_pool()` — the first 2 MiB segment of the RNG pool, at the same point on SAVE and LOAD ([`../rng.md`](../rng.md))
 - `torch._C._cuda_getCurrentBlasHandle()` — eager cuBLAS handle
 - creates the `CUDAGraphExtensionState` singleton
 

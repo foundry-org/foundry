@@ -114,7 +114,7 @@ The SAVE query is in `analyze_captured_graph` (CUDAGraph.cpp). If the first quer
 | Edges (ports, type; `cuGraphAddDependencies_v2`) | yes (CUDAGraph.cpp), binary v2 | SER, JT, BT (`add_graph_dependencies`), PW | `add_graph_dependencies` fails loudly | `core/test_graph_dependencies.py` |
 | Topology key (member grouping) | node type sequence + per kernel node the cluster dims and the cluster count per axis (grid / cluster dims) (`analyze_captured_graph`, CUDAGraph.cpp; LOAD fallback in CUDAGraphParallel.cpp) | n/a | **no** | **It excludes edges and ports, function identity, PSS, APW, deviceUpdatable, and whether priority / cooperative / carveout are set.** `save_graph_manifest` strips member deps without comparing them (graph.py). MEM leaves template values for anything the member does not set (sentinel -1) |
 | Node order / ids | yes | yes (`ordered_nodes`) | `updates.size()==num_nodes` check | |
-| RNG generator state (Philox seed and offset per graph) | yes (`generators`) | yes (`register_generator_state`, under `SuspendAllocationRegion`) | registry lookup | Torch-level, not driver, but also per-process implicit state |
+| RNG generator state (Philox seed and offset per graph) | yes (`generators`: the default generator's seed/offset buffer addresses and offset increment) | the buffers are mapped at the archived addresses; each replay takes (seed, offset) from torch's default generator ([`../rng.md`](../rng.md)) | `verify_native_rng` checks the buffers lie in replayed memory | Torch-level, not driver, but also per-process implicit state |
 | Output tensors | yes (metadata plus raw `data_ptr`) | `from_blob` at the recorded address | through the VMM address checks | |
 
 ## 5. Module / binary and per-process state
