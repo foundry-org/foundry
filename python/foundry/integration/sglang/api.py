@@ -30,6 +30,10 @@ natively; :func:`log_init_summary` closes the scheduler's init. 2.5: SGLang runs
 FlashInfer tuning pass while Foundry is active (it requires 2.5) and passes
 the managed store root as ``flashinfer_tactics`` where it uses that store;
 SAVE captures from the stored tactics and falls back natively on a miss.
+2.6 adds :func:`capture_one_breakable`, called by
+``BreakableCudaGraphBackend.capture_one``; the breakable prefill backend is
+accepted only when SGLang's adapter has that call (an older SGLang without it
+falls back).
 
 Call sites (SGLang side, in process order):
 
@@ -53,6 +57,8 @@ decode runner ``capture``                        :func:`capture_scope`
 prefill runner ``capture``                       :func:`capture_scope`
 ``FullCudaGraphBackend.capture_one``             :func:`capture_one` (replaces the body)
 ``run_scheduler_process``, after ``Scheduler``   :func:`log_init_summary` (2.4)
+``BreakableCudaGraphBackend.capture_one``       :func:`capture_one_breakable` (2.6;
+                                                 replaces warm-up + capture)
 ===============================================  =========================================
 
 Fallback (2.4). Outside the configurations Foundry supports, a detection point
@@ -83,7 +89,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-INTEGRATION_API_VERSION = (2, 5)
+INTEGRATION_API_VERSION = (2, 6)
 MODES = ("save", "load")
 FLAG = "--cuda-graph-persistence"
 # Set only around the spawns of a launcher that fell back (configure_subprocess),
@@ -365,3 +371,19 @@ def capture_one(shape_key: Any, forward_fn, *, pool: Any, stream: Any):
     from foundry.integration.sglang import hooks
 
     return hooks.capture_one(shape_key, forward_fn, pool=pool, stream=stream)
+
+
+def capture_one_breakable(shape_key: Any, capture):
+    """Replaces the warm-up and capture of ``BreakableCudaGraphBackend.capture_one``
+    (2.6, inside the prefill :func:`capture_scope`) and returns ``(graph,
+    output)`` for SGLang to store. ``capture(segment_graph_factory=...)`` is the
+    backend's capture body: SAVE calls it once, without warm-up forwards, with
+    foundry graphs for the segments, and archives the segments and the breaks;
+    LOAD does not call it, restores the segments and rebuilds the breaks, and
+    runs no forward. SAVE raises :class:`Unsupported` (``step="capture"``, on
+    every rank alike) as :func:`capture_one` does when the capture created an
+    attribute of a dispatcher or logits processor."""
+    _require_active()
+    from foundry.integration.sglang import hooks
+
+    return hooks.capture_one_breakable(shape_key, capture)
