@@ -287,7 +287,17 @@ def test_pins_decode_full_and_defaults_prefill_to_disabled(model_dir, persistenc
     assert cfg.decode.backend == Backend.FULL
     assert cfg.prefill.backend == Backend.DISABLED  # not breakable, the CUDA default
     assert resolution_result(sa, "enable_profile_cuda_graph") is False
-    assert resolution_result(sa, "disable_flashinfer_autotune") is True
+
+
+@pytest.mark.parametrize("min_minor, pinned", [(4, True), (5, False)])
+def test_flashinfer_autotune_is_pinned_off_only_where_sglang_would_tune(
+    model_dir, persistence, min_minor, pinned
+):
+    """An SGLang requiring API 2.5 runs no tuning pass under persistence and
+    keeps its tuned dispatch; an older one would tune inside SAVE."""
+    with mock.patch.object(persistence, "FOUNDRY_INTEGRATION_API_MIN_MINOR", min_minor):
+        sa = _resolve(model_dir)
+    assert resolution_result(sa, "disable_flashinfer_autotune") is pinned
 
 
 def test_explicit_full_prefill_is_honoured(model_dir, persistence):
