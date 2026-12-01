@@ -522,13 +522,11 @@ def _save_capture(shape_key, variant, forward_fn, *, pool, stream, save=None):
 
     from foundry.graph import CaptureUnsupported
     from foundry.integration.sglang.graph_ops import (
-        agree_unsupported,
         attribute_snapshot,
         capture_graph,
         created_attributes,
         flashinfer_capture_lookups,
         flashinfer_lookup_misses,
-        reset_created_attributes,
     )
 
     graph = out = None
@@ -547,26 +545,38 @@ def _save_capture(shape_key, variant, forward_fn, *, pool, stream, save=None):
             refused = e
             graph = getattr(e, "graph", None)
         created = created_attributes(_snapshot_objects, before)
-        reason = str(refused) if refused is not None else None
+        reason = str(refused) if refused is not None else _created_reason(created)
         if reason is None:
             # A kernel captured with FlashInfer's default tactic where a native
             # start would tune (a decode-type scope): this graph would differ
             # from the native one. Prefill scopes keep the default, as native.
             reason = flashinfer_lookup_misses(shape_key, lookups, _scope_kind())
-        if created and refused is None:
-            counts: dict[str, int] = {}
-            for obj, name, _ in created:
-                key = f"{type(obj).__name__}.{name}"
-                counts[key] = counts.get(key, 0) + 1
-            names = ", ".join(
-                key if n == 1 else f"{key} ({n} objects)" for key, n in counts.items()
-            )
-            reason = f"{names} created during graph capture"
         if reason is None and save is not None:
             try:
                 save(graph, out)
             except CaptureUnsupported as e:
                 reason = str(e)
+    _agree_capture_supported(reason, created, graph)
+    return graph, out
+
+
+def _created_reason(created: list) -> str | None:
+    if not created:
+        return None
+    counts: dict[str, int] = {}
+    for obj, name, _ in created:
+        key = f"{type(obj).__name__}.{name}"
+        counts[key] = counts.get(key, 0) + 1
+    names = ", ".join(key if n == 1 else f"{key} ({n} objects)" for key, n in counts.items())
+    return f"{names} created during graph capture"
+
+
+def _agree_capture_supported(reason: str | None, created: list, graph) -> None:
+    """SAVE, after one capture: the vote of :func:`graph_ops.agree_unsupported`;
+    on a fallback the created attributes are reset and ``graph`` is kept alive
+    (see ``_discarded_graphs``)."""
+    from foundry.integration.sglang.graph_ops import agree_unsupported, reset_created_attributes
+
     try:
         agree_unsupported("capture", reason)
     except Unsupported:
@@ -574,7 +584,6 @@ def _save_capture(shape_key, variant, forward_fn, *, pool, stream, save=None):
         if graph is not None:
             _discarded_graphs.append(graph)
         raise
-    return graph, out
 
 
 @contextlib.contextmanager
