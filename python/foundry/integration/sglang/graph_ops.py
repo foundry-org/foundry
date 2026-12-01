@@ -923,7 +923,8 @@ def log_flashinfer_lookups() -> None:
     if _capture_tactics is None:
         return
     logger.info(
-        "[Foundry] FlashInfer tactics of the captured graphs: %d stored, %d default, %d skipped (%s)",
+        "[Foundry] FlashInfer tactics of the captured graphs: %d stored, %d default, "
+        "%d skipped (%s)",
         _capture_lookups["hit"],
         _capture_lookups["miss"],
         _capture_lookups["skipped"],

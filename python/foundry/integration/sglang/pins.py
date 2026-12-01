@@ -10,9 +10,10 @@ integration, called through ``api.py`` from SGLang's resolution steps:
   2.5, which would tune under persistence (a tuning pass allocates
   timing-dependently inside the recorded sequence; SAVE captures from the
   tactics a plain start stored, see ``graph_ops.bootstrap_flashinfer_tactics``).
-  Conflicting flags are not overridden: they raise :class:`~foundry.integration.sglang.api.Unsupported`
-  before anything is declared, and SGLang continues natively. The same step
-  pins the flags that select state Foundry cannot replay (:data:`FIELD_PINS`,
+  Conflicting flags are not overridden: they raise
+  :class:`~foundry.integration.sglang.api.Unsupported` before anything is declared,
+  and SGLang continues natively. The same step pins the flags that select state
+  Foundry cannot replay (:data:`FIELD_PINS`,
   see "Pins" below).
 - ``validate_cuda_graph_persistence`` (``api.validate_resolved_server_args``,
   after ``handle_other_validations``): features Foundry does not support

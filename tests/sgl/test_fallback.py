@@ -305,9 +305,7 @@ def test_full_prefill_store_miss_warns_and_archives(scheduler, monkeypatch, capl
     saved, recorded = [], []
     monkeypatch.setattr(graph_ops, "save_graph", lambda *a, **kw: saved.append(a))
     monkeypatch.setattr(graph_ops, "save_prefill_graph_state", lambda **kw: recorded.append(kw))
-    with adapter.capture_scope(
-        phase="prefill", model=_model(_PrebuiltDispatcher()), req_slots=1
-    ):
+    with adapter.capture_scope(phase="prefill", model=_model(_PrebuiltDispatcher()), req_slots=1):
         captured = adapter.capture_one(
             shape_key=SimpleNamespace(attention_variant=None),
             forward_fn=lambda: torch.zeros(1),
@@ -504,11 +502,11 @@ def test_breakable_other_capture_error_is_not_a_fallback(scheduler, monkeypatch)
         raise ValueError("a bug in the capture body")
 
     key = SimpleNamespace(size=8, variant_label=None, attention_variant=None)
-    with pytest.raises(ValueError, match="a bug in the capture body"):
-        with adapter.capture_scope(
-            phase="prefill", model=_model(_PrebuiltDispatcher()), req_slots=1
-        ):
-            adapter.capture_one_breakable(shape_key=key, capture=capture)
+    with (
+        pytest.raises(ValueError, match="a bug in the capture body"),
+        adapter.capture_scope(phase="prefill", model=_model(_PrebuiltDispatcher()), req_slots=1),
+    ):
+        adapter.capture_one_breakable(shape_key=key, capture=capture)
 
 
 class _Segment:

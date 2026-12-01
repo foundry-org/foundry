@@ -645,7 +645,9 @@ def capture_one_breakable(shape_key, capture):
             # traceback: keep them alive like a discarded graph (pool use count).
             _discarded_graphs.append(exc)
         created = created_attributes(_snapshot_objects, before)
-        reason = f"shape {shape_key}: {refused}" if refused is not None else _created_reason(created)
+        reason = (
+            f"shape {shape_key}: {refused}" if refused is not None else _created_reason(created)
+        )
         if reason is None:
             reason = flashinfer_lookup_misses(shape_key, lookups, _scope_kind())
         entry = None
