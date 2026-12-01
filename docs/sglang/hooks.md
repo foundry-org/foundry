@@ -61,8 +61,8 @@ forward; `_begin_graph_layout`). Both attention layouts work with EP: DP attenti
 with its all-reduce through torch symmetric memory (validated attn-TP + EP rows up to attn-TP4 + EP8 in
 `recipe/sglang/README.md`).
 
-- **FlashInfer tactics** (`bootstrap_flashinfer_tactics`, both modes, host-only). The tuned tactics are installed from
-  SGLang's autotune cache file on SAVE (and kept in the rank's `warmup_state.json`) and from the archive on LOAD.
+- **FlashInfer tactics** (`bootstrap_flashinfer_tactics`, both modes, host-only). SAVE captures with the tactics in
+  SGLang's cache (per-rank file or managed store), LOAD's eager kernels read the same location; none are archived.
 - **sglang's own pre-capture state** (`capture_state_unsupported`, graph_ops; checked first, before the other
   bootstraps). sglang builds, in its EagerRunner warmup (`BaseRunner._prepare_capture_state`, before the first
   capture scope, both modes), the state its first forward would otherwise create lazily: every MoE dispatcher's
