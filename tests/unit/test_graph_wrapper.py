@@ -62,6 +62,7 @@ CUDAGRAPH_METHODS = {
     "finish_one_graph_load",
     "load",
     "loaded_events",
+    "num_nodes",
     "pool",
     "raw_cuda_graph",
     "replay",
