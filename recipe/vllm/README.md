@@ -206,7 +206,7 @@ The companion vLLM opt-in keeps `torch.compile` available for uncaptured
 prefill and mixed batches on LOAD. The restored graphs cover decode only.
 This configuration has been exercised with Qwen3-32B on two H20 GPUs;
 other models, TP sizes and collective paths need separate validation. See
-[the scoped validation record](../../docs/vllm/tp2-qwen3-32b-validation.md)
+[the validated configurations](../../docs/vllm/validated-configs.md)
 for the environment, correctness checks, startup and TPOT measurements.
 
 The two EP scripts (`*_ep.sh`) on top of the basic flags also set:
