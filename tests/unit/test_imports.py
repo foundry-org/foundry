@@ -26,6 +26,7 @@ PUBLIC_MODULES = [
     "foundry.integration.sglang",
     "foundry.integration.sglang.api",
     "foundry.integration.sglang.archive_check",
+    "foundry.integration.sglang.breakable_ops",
     "foundry.integration.sglang.config",
     "foundry.integration.sglang.graph_ops",
     "foundry.integration.sglang.hooks",

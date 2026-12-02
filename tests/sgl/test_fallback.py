@@ -64,6 +64,17 @@ def _model(dispatcher):
     return model
 
 
+def _prefill_key(**fields):
+    return SimpleNamespace(
+        **{"size": 8, "variant_label": None, "attention_variant": None, **fields}
+    )
+
+
+def _prefill_scope(adapter, dispatcher=None):
+    model = _model(dispatcher if dispatcher is not None else _PrebuiltDispatcher())
+    return adapter.capture_scope(phase="prefill", model=model, req_slots=1)
+
+
 class _Graph:
     resets = 0
 
@@ -305,7 +316,7 @@ def test_full_prefill_store_miss_warns_and_archives(scheduler, monkeypatch, capl
     saved, recorded = [], []
     monkeypatch.setattr(graph_ops, "save_graph", lambda *a, **kw: saved.append(a))
     monkeypatch.setattr(graph_ops, "save_prefill_graph_state", lambda **kw: recorded.append(kw))
-    with adapter.capture_scope(phase="prefill", model=_model(_PrebuiltDispatcher()), req_slots=1):
+    with _prefill_scope(adapter):
         captured = adapter.capture_one(
             shape_key=SimpleNamespace(attention_variant=None),
             forward_fn=lambda: torch.zeros(1),
@@ -410,8 +421,8 @@ def test_breakable_capture_that_creates_state_falls_back(scheduler, monkeypatch)
         dispatcher.cache = torch.zeros(1)
         return graph, torch.zeros(1)
 
-    key = SimpleNamespace(size=8, variant_label=None, attention_variant=None)
-    with adapter.capture_scope(phase="prefill", model=_model(dispatcher), req_slots=1):
+    key = _prefill_key()
+    with _prefill_scope(adapter, dispatcher):
         captured = adapter.capture_one_breakable(shape_key=key, capture=capture)
     assert captured is None
     assert graph.resets == 0 and graph in hooks._discarded_graphs
@@ -439,8 +450,8 @@ def test_breakable_break_foundry_cannot_archive_falls_back(scheduler, monkeypatc
     def capture(**kwargs):
         return graph, torch.zeros(1)
 
-    key = SimpleNamespace(size=8, variant_label=None, attention_variant=None)
-    with adapter.capture_scope(phase="prefill", model=_model(_PrebuiltDispatcher()), req_slots=1):
+    key = _prefill_key()
+    with _prefill_scope(adapter):
         captured = adapter.capture_one_breakable(shape_key=key, capture=capture)
     assert captured is None
     assert graph.resets == 0 and graph in hooks._discarded_graphs
@@ -457,8 +468,8 @@ def test_breakable_attention_variant_falls_back_before_capture(scheduler, monkey
     def capture(**kwargs):
         raise AssertionError("an attention graph variant was captured")
 
-    key = SimpleNamespace(size=8, variant_label=None, attention_variant="dual")
-    with adapter.capture_scope(phase="prefill", model=_model(_PrebuiltDispatcher()), req_slots=1):
+    key = _prefill_key(attention_variant="dual")
+    with _prefill_scope(adapter):
         captured = adapter.capture_one_breakable(shape_key=key, capture=capture)
     assert captured is None
     assert "graph variant" in _marker(cfg)["reason"]
@@ -483,8 +494,8 @@ def test_breakable_segment_capture_refusal_falls_back(scheduler, monkeypatch):
         except CaptureUnsupported:
             raise AttributeError("second capture_end of the same segment")  # noqa: B904
 
-    key = SimpleNamespace(size=8, variant_label=None, attention_variant=None)
-    with adapter.capture_scope(phase="prefill", model=_model(_PrebuiltDispatcher()), req_slots=1):
+    key = _prefill_key()
+    with _prefill_scope(adapter):
         captured = adapter.capture_one_breakable(shape_key=key, capture=capture)
     assert captured is None
     assert isinstance(hooks._discarded_graphs[-1], AttributeError)
@@ -501,10 +512,10 @@ def test_breakable_other_capture_error_is_not_a_fallback(scheduler, monkeypatch)
     def capture(**kwargs):
         raise ValueError("a bug in the capture body")
 
-    key = SimpleNamespace(size=8, variant_label=None, attention_variant=None)
+    key = _prefill_key()
     with (
         pytest.raises(ValueError, match="a bug in the capture body"),
-        adapter.capture_scope(phase="prefill", model=_model(_PrebuiltDispatcher()), req_slots=1),
+        _prefill_scope(adapter),
     ):
         adapter.capture_one_breakable(shape_key=key, capture=capture)
 
@@ -544,8 +555,8 @@ def test_breakable_segment_save_refusal_falls_back(scheduler, monkeypatch):
     def capture(**kwargs):
         return graph, torch.zeros(1)
 
-    key = SimpleNamespace(size=8, variant_label=None, attention_variant=None)
-    with adapter.capture_scope(phase="prefill", model=_model(_PrebuiltDispatcher()), req_slots=1):
+    key = _prefill_key()
+    with _prefill_scope(adapter):
         captured = adapter.capture_one_breakable(shape_key=key, capture=capture)
     assert captured is None
     assert first.saved and graph._segments[2].saved == []  # capture order, stops at the refusal
@@ -572,8 +583,8 @@ def test_breakable_empty_segment_without_allocation_is_kept_empty(scheduler, mon
     def capture(**kwargs):
         return graph, torch.zeros(1)
 
-    key = SimpleNamespace(size=8, variant_label=None, attention_variant=None)
-    with adapter.capture_scope(phase="prefill", model=_model(_PrebuiltDispatcher()), req_slots=1):
+    key = _prefill_key()
+    with _prefill_scope(adapter):
         captured = adapter.capture_one_breakable(shape_key=key, capture=capture)
     assert captured is not None
     entry = breakable_ops._saved_shapes[-1]
@@ -625,8 +636,8 @@ def test_breakable_store_miss_warns_and_archives(scheduler, monkeypatch, caplog)
         assert inside == [True]
         return graph, torch.zeros(1)
 
-    key = SimpleNamespace(size=8, variant_label=None, attention_variant=None)
-    with adapter.capture_scope(phase="prefill", model=_model(_PrebuiltDispatcher()), req_slots=1):
+    key = _prefill_key()
+    with _prefill_scope(adapter):
         captured = adapter.capture_one_breakable(shape_key=key, capture=capture)
     assert captured is not None and len(archived) == 1 and len(recorded) == 1
     assert adapter.enabled
