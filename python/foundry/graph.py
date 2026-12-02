@@ -131,9 +131,6 @@ class CaptureUnsupported(RuntimeError):
 
 
 _UNSUPPORTED_PREFIXES = ("foundry capture: unsupported:", "foundry save: unsupported:")
-# adopt_native_capture's analysis of a graph without nodes (csrc/CUDAGraph.cpp); raised
-# after adopt ended the record window.
-_NO_NODES = "Graph contains no nodes"
 
 
 def _as_capture_unsupported(e: BaseException) -> BaseException:
@@ -151,9 +148,9 @@ _CAPTURES_BEGUN: set[int] = set()  # devices where a Foundry capture began
 
 def _check_generator_contract(device: int) -> None:
     """LOAD takes (seed, offset) per replay from ``philox_state(inc)`` outside capture
-    (``foundry.ops.CUDAGraph.replay``): it must return the generator's current seed and offset and advance the
-    offset by exactly ``inc``. Checked once per device with public API; the generator's
-    offset is restored, so later draws are unchanged."""
+    (``foundry.ops.CUDAGraph.replay``): it must return the generator's current seed and
+    offset and advance the offset by exactly ``inc``. Checked once per device with public
+    API; the generator's offset is restored, so later draws are unchanged."""
     gen = torch.cuda.default_generators[device]
     offset = gen.get_offset()
     seed_t, offset_t, _ = gen.philox_state(4)
@@ -436,6 +433,13 @@ class CUDAGraph(ops.CUDAGraph):
             raise
 
     _adopted = False
+    _has_nodes = True
+
+    @property
+    def has_nodes(self) -> bool:
+        """False for a capture that launched no kernel: such a graph is not archived and
+        its ``save`` raises; LOAD has nothing to restore in its place."""
+        return self._has_nodes
 
     def _capture_end(self, native) -> None:
         device = torch.cuda.current_device()
@@ -502,18 +506,16 @@ class CUDAGraph(ops.CUDAGraph):
             }
             | {a for a in freed_live if a in now}
         )
-        try:
-            archived = super().adopt_native_capture(
-                native.raw_cuda_graph(), graph_pool, generators, candidates
-            )
-        except RuntimeError as e:
-            if _NO_NODES not in str(e):
-                raise
+        archived = super().adopt_native_capture(
+            native.raw_cuda_graph(), graph_pool, generators, candidates
+        )
+        self._adopted = True
+        self._has_nodes = self.num_nodes() > 0
+        if not self._has_nodes:
             # A capture without kernels (e.g. a breakable prefill segment between
-            # back-to-back breaks): adopt closed its record window and archives nothing; its
-            # save raises "has no nodes". Harmless unless the window allocated driver memory,
+            # back-to-back breaks): adopt closed its record window and there is nothing to
+            # archive (see has_nodes). Harmless unless the window allocated driver memory,
             # which LOAD (no graph to load) would never allocate.
-            self._adopted = True
             moved = ops.get_current_alloc_offset() - self._alloc_offset_before
             if moved:
                 raise CaptureUnsupported(
@@ -521,9 +523,7 @@ class CUDAGraph(ops.CUDAGraph):
                     f"window allocated {moved} bytes of driver memory (e.g. a new segment of "
                     "Foundry's RNG pool); an empty graph is not archived, so LOAD would not "
                     "make that allocation"
-                ) from e
-            archived = False
-        self._adopted = True
+                )
         self._capture_seq = _CAPTURE_SEQ[0]
         _CAPTURE_SEQ[0] += 1
         allocated = ops.get_current_alloc_offset() - self._alloc_offset_before

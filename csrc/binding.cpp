@@ -351,6 +351,10 @@ IntList graph_native_rng_increments(int64_t h) {
   return out;
 }
 
+int64_t graph_num_nodes(int64_t h) {
+  return static_cast<int64_t>(graph_of(h).num_nodes());
+}
+
 int64_t graph_native_rng_device(int64_t h) {
   return graph_of(h).native_rng_device();
 }
@@ -360,8 +364,8 @@ int64_t graph_native_rng_device(int64_t h) {
 void graph_set_native_rng_philox(int64_t h, int64_t i, int64_t seed, int64_t offset) {
   auto& g = graph_of(h);
   const size_t idx = as_size(i, "index");
-  FOUNDRY_CHECK(idx < g.native_rng_count(), "set_native_rng_philox: index ", idx,
-                " out of range (", g.native_rng_count(), " entries)");
+  FOUNDRY_CHECK(idx < g.native_rng_count(), "set_native_rng_philox: index ", idx, " out of range (",
+                g.native_rng_count(), " entries)");
   g.set_native_rng_philox(idx, static_cast<uint64_t>(seed), static_cast<uint64_t>(offset));
 }
 
@@ -533,6 +537,7 @@ STABLE_TORCH_LIBRARY(foundry, m) {
       "graph_adopt_native_capture(int h, int raw_graph, int[] pool, int[] generators, "
       "int[] rng_candidates) -> bool");
   m.def("graph_native_rng_increments(int h) -> int[]");
+  m.def("graph_num_nodes(int h) -> int");
   m.def("graph_native_rng_device(int h) -> int");
   m.def("graph_set_native_rng_philox(int h, int i, int seed, int offset) -> ()");
   m.def("graph_replay(int h) -> ()");
@@ -591,6 +596,7 @@ STABLE_TORCH_LIBRARY_IMPL(foundry, CompositeExplicitAutograd, m) {
   m.impl("graph_ptr", TORCH_BOX(&graph_ptr));
   m.impl("graph_adopt_native_capture", TORCH_BOX(&graph_adopt_native_capture));
   m.impl("graph_native_rng_increments", TORCH_BOX(&graph_native_rng_increments));
+  m.impl("graph_num_nodes", TORCH_BOX(&graph_num_nodes));
   m.impl("graph_native_rng_device", TORCH_BOX(&graph_native_rng_device));
   m.impl("graph_set_native_rng_philox", TORCH_BOX(&graph_set_native_rng_philox));
   m.impl("graph_replay", TORCH_BOX(&graph_replay));

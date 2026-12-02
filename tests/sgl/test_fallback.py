@@ -64,6 +64,17 @@ def _model(dispatcher):
     return model
 
 
+def _prefill_key(**fields):
+    return SimpleNamespace(
+        **{"size": 8, "variant_label": None, "attention_variant": None, **fields}
+    )
+
+
+def _prefill_scope(adapter, dispatcher=None):
+    model = _model(dispatcher if dispatcher is not None else _PrebuiltDispatcher())
+    return adapter.capture_scope(phase="prefill", model=model, req_slots=1)
+
+
 class _Graph:
     resets = 0
 
@@ -299,14 +310,13 @@ def test_full_prefill_store_miss_warns_and_archives(scheduler, monkeypatch, capl
     _lookups_reporting(monkeypatch, 2)
     dp = SimpleNamespace(prefill_graph_has_dp_gather=False)
     monkeypatch.setattr(runtime_context, "get_flags", lambda: SimpleNamespace(dp=dp))
+    monkeypatch.setattr(hooks, "_prefill_backend_is_breakable", lambda: False)
     monkeypatch.setattr(rt, "log_alloc_offset", lambda label: None)
     monkeypatch.setattr(graph_ops, "capture_graph", lambda pool, stream, fn: (_Graph(), fn()))
     saved, recorded = [], []
     monkeypatch.setattr(graph_ops, "save_graph", lambda *a, **kw: saved.append(a))
     monkeypatch.setattr(graph_ops, "save_prefill_graph_state", lambda **kw: recorded.append(kw))
-    with adapter.capture_scope(
-        phase="prefill", model=_model(_PrebuiltDispatcher()), req_slots=1
-    ):
+    with _prefill_scope(adapter):
         captured = adapter.capture_one(
             shape_key=SimpleNamespace(attention_variant=None),
             forward_fn=lambda: torch.zeros(1),
@@ -381,6 +391,260 @@ def test_capture_that_creates_nothing_is_saved(scheduler, monkeypatch):
     assert captured is not None and len(saved) == 1
     assert adapter.enabled
     assert not os.path.exists(os.path.join(cfg.workspace_root, rt._INVALID_FILE))
+
+
+def _breakable_scope(monkeypatch):
+    """The prefill scope with the breakable backend, without SGLang's runtime
+    context or a device."""
+    import sglang.srt.runtime_context as runtime_context
+
+    dp = SimpleNamespace(prefill_graph_has_dp_gather=False)
+    monkeypatch.setattr(runtime_context, "get_flags", lambda: SimpleNamespace(dp=dp))
+    monkeypatch.setattr(hooks, "_prefill_backend_is_breakable", lambda: True)
+    monkeypatch.setattr(rt, "log_alloc_offset", lambda label: None)
+
+
+def test_breakable_capture_that_creates_state_falls_back(scheduler, monkeypatch):
+    """As for full graphs: the breakable shape whose capture created
+    dispatcher state is not archived, its graph is kept aside, the attributes
+    are reset, the scope writes no record and the backend captures natively."""
+    from foundry.integration.sglang import breakable_ops
+
+    adapter, cfg, _ = scheduler("save")
+    _breakable_scope(monkeypatch)
+    recorded = []
+    monkeypatch.setattr(breakable_ops, "save_state", lambda **kw: recorded.append(kw))
+    graph = _Graph()
+    dispatcher = _PrebuiltDispatcher()
+
+    def capture(**kwargs):
+        dispatcher.cache = torch.zeros(1)
+        return graph, torch.zeros(1)
+
+    key = _prefill_key()
+    with _prefill_scope(adapter, dispatcher):
+        captured = adapter.capture_one_breakable(shape_key=key, capture=capture)
+    assert captured is None
+    assert graph.resets == 0 and graph in hooks._discarded_graphs
+    assert dispatcher.cache is None
+    assert recorded == []
+    marker = _marker(cfg)
+    assert marker["step"] == "capture"
+    assert "_PrebuiltDispatcher.cache" in marker["reason"]
+
+
+def test_breakable_break_foundry_cannot_archive_falls_back(scheduler, monkeypatch):
+    """A break Foundry cannot archive (here a closure that is not a
+    functools.partial) goes through the capture vote like created state: the
+    shape is not archived, its graph is kept aside and the backend captures
+    natively, instead of an UnsupportedBreak error at SAVE."""
+    from foundry.integration.sglang import breakable_ops
+
+    adapter, cfg, _ = scheduler("save")
+    _breakable_scope(monkeypatch)
+    recorded = []
+    monkeypatch.setattr(breakable_ops, "save_state", lambda **kw: recorded.append(kw))
+    graph = _Graph()
+    graph._break_fns = [lambda: None]
+
+    def capture(**kwargs):
+        return graph, torch.zeros(1)
+
+    key = _prefill_key()
+    with _prefill_scope(adapter):
+        captured = adapter.capture_one_breakable(shape_key=key, capture=capture)
+    assert captured is None
+    assert graph.resets == 0 and graph in hooks._discarded_graphs
+    assert recorded == []
+    marker = _marker(cfg)
+    assert marker["step"] == "capture"
+    assert "not a functools.partial" in marker["reason"]
+
+
+def test_breakable_attention_variant_falls_back_before_capture(scheduler, monkeypatch):
+    adapter, cfg, _ = scheduler("save")
+    _breakable_scope(monkeypatch)
+
+    def capture(**kwargs):
+        raise AssertionError("an attention graph variant was captured")
+
+    key = _prefill_key(attention_variant="dual")
+    with _prefill_scope(adapter):
+        captured = adapter.capture_one_breakable(shape_key=key, capture=capture)
+    assert captured is None
+    assert "graph variant" in _marker(cfg)["reason"]
+
+
+def test_breakable_segment_capture_refusal_falls_back(scheduler, monkeypatch):
+    """A segment capture Foundry refuses (CaptureUnsupported from its capture_end)
+    takes the capture vote, also when SGLang's capture __exit__ replaced the refusal
+    with its own error (the refusal is that error's context); the exception, and with
+    it the partial capture, is kept aside."""
+    from foundry.graph import CaptureUnsupported
+    from foundry.integration.sglang import breakable_ops
+
+    adapter, cfg, _ = scheduler("save")
+    _breakable_scope(monkeypatch)
+    recorded = []
+    monkeypatch.setattr(breakable_ops, "save_state", lambda **kw: recorded.append(kw))
+
+    def capture(**kwargs):
+        try:
+            raise CaptureUnsupported("foundry capture: unsupported: test refusal")
+        except CaptureUnsupported:
+            raise AttributeError("second capture_end of the same segment")  # noqa: B904
+
+    key = _prefill_key()
+    with _prefill_scope(adapter):
+        captured = adapter.capture_one_breakable(shape_key=key, capture=capture)
+    assert captured is None
+    assert isinstance(hooks._discarded_graphs[-1], AttributeError)
+    assert recorded == []
+    marker = _marker(cfg)
+    assert marker["step"] == "capture"
+    assert "foundry capture: unsupported: test refusal" in marker["reason"]
+
+
+def test_breakable_other_capture_error_is_not_a_fallback(scheduler, monkeypatch):
+    adapter, cfg, _ = scheduler("save")
+    _breakable_scope(monkeypatch)
+
+    def capture(**kwargs):
+        raise ValueError("a bug in the capture body")
+
+    key = _prefill_key()
+    with (
+        pytest.raises(ValueError, match="a bug in the capture body"),
+        _prefill_scope(adapter),
+    ):
+        adapter.capture_one_breakable(shape_key=key, capture=capture)
+
+
+class _Segment:
+    def __init__(self, error=None, has_nodes=True):
+        self.error = error
+        self.has_nodes = has_nodes
+        self.saved = []
+
+    def save(self, path, output_tensors=None):
+        if self.error is not None:
+            raise self.error
+        self.saved.append(os.path.basename(path))
+
+
+def test_breakable_segment_save_refusal_falls_back(scheduler, monkeypatch):
+    """A segment save Foundry refuses (e.g. an RNG pair outside the recorded
+    allocations) runs before the vote: the shape falls back on every rank instead
+    of crashing SAVE (peers would wait in the vote's collective)."""
+    from foundry.graph import CaptureUnsupported
+    from foundry.integration.sglang import breakable_ops
+
+    adapter, cfg, _ = scheduler("save")
+    _breakable_scope(monkeypatch)
+    recorded = []
+    monkeypatch.setattr(breakable_ops, "save_state", lambda **kw: recorded.append(kw))
+    graph = _Graph()
+    graph._break_fns = []
+    first = _Segment()
+    refusal = CaptureUnsupported(
+        "foundry save: unsupported: the default generator's capture RNG buffer 0x7f0000000000 "
+        "is not inside a driver allocation recorded in the window of this graph"
+    )
+    graph._segments = [first, _Segment(refusal), _Segment()]
+
+    def capture(**kwargs):
+        return graph, torch.zeros(1)
+
+    key = _prefill_key()
+    with _prefill_scope(adapter):
+        captured = adapter.capture_one_breakable(shape_key=key, capture=capture)
+    assert captured is None
+    assert first.saved and graph._segments[2].saved == []  # capture order, stops at the refusal
+    assert graph in hooks._discarded_graphs
+    assert recorded == []
+    marker = _marker(cfg)
+    assert marker["step"] == "capture"
+    assert "capture RNG buffer" in marker["reason"]
+
+
+def test_breakable_empty_segment_without_allocation_is_kept_empty(scheduler, monkeypatch):
+    """The common path: a segment without kernels whose window allocated nothing is
+    not archived (None in the record) and replays as a no-op."""
+    from foundry.integration.sglang import breakable_ops
+
+    adapter, cfg, _ = scheduler("save")
+    _breakable_scope(monkeypatch)
+    monkeypatch.setattr(breakable_ops, "save_state", lambda **kw: None)
+    monkeypatch.setattr(breakable_ops, "_saved_shapes", [])
+    graph = _Graph()
+    graph._break_fns = []
+    graph._segments = [_Segment(), _Segment(has_nodes=False), _Segment()]
+
+    def capture(**kwargs):
+        return graph, torch.zeros(1)
+
+    key = _prefill_key()
+    with _prefill_scope(adapter):
+        captured = adapter.capture_one_breakable(shape_key=key, capture=capture)
+    assert captured is not None
+    entry = breakable_ops._saved_shapes[-1]
+    assert entry["segments"][1] is None and entry["carrier"] == 0
+    assert entry["segments"][0] and entry["segments"][2]
+    assert isinstance(graph._segments[1], breakable_ops._EmptySegment)
+    assert not os.path.exists(os.path.join(cfg.workspace_root, rt._INVALID_FILE))
+
+
+def test_breakable_store_miss_warns_and_archives(scheduler, monkeypatch, caplog):
+    """The segments capture inside the FlashInfer replay-lookup context, as
+    full graphs do. A native start does not tune prefill-sized shapes, so a
+    lookup the managed store cannot serve keeps FlashInfer's default tactic:
+    the shape is archived and the scope logs one warning.
+    Catches: the Qwen3-30B-A3B-FP8 TP1 + breakable regression (a prefill
+    miss voting a capture fallback, so no SAVE could ever archive)."""
+    import contextlib
+
+    from foundry.integration.sglang import breakable_ops
+
+    adapter, cfg, _ = scheduler("save")
+    _breakable_scope(monkeypatch)
+    monkeypatch.setattr(graph_ops, "_capture_tactics", ("store", "/store"))
+    monkeypatch.setattr(graph_ops, "_capture_lookups", {"hit": 0, "miss": 0, "skipped": 0})
+    monkeypatch.setattr(graph_ops, "_scope_defaults", {"lookups": 0, "shapes": 0, "ops": []})
+    inside = []
+
+    @contextlib.contextmanager
+    def lookups():
+        inside.append(True)
+        yield _report(1)
+        inside.append(False)
+
+    monkeypatch.setattr(graph_ops, "flashinfer_capture_lookups", lookups)
+    archived = []
+    entry = {"segments": [], "tokens": 8, "chunks": 1, "breaks": [], "num_tensors": 0}
+
+    def archive(*a):
+        archived.append(a)
+        return entry
+
+    monkeypatch.setattr(breakable_ops, "archive_shape", archive)
+    recorded = []
+    monkeypatch.setattr(breakable_ops, "save_state", lambda **kw: recorded.append(kw))
+    graph = _Graph()
+    graph._segments = []
+
+    def capture(**kwargs):
+        assert inside == [True]
+        return graph, torch.zeros(1)
+
+    key = _prefill_key()
+    with _prefill_scope(adapter):
+        captured = adapter.capture_one_breakable(shape_key=key, capture=capture)
+    assert captured is not None and len(archived) == 1 and len(recorded) == 1
+    assert adapter.enabled
+    assert not os.path.exists(os.path.join(cfg.workspace_root, rt._INVALID_FILE))
+    lines = [r for r in caplog.records if "default tactic" in r.getMessage()]
+    assert len(lines) == 1
+    assert "prefill scope: 1 lookups in 1 captured shapes" in lines[0].getMessage()
 
 
 # ---------------------------------------------------------------------------

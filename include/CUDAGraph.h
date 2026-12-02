@@ -109,6 +109,8 @@ struct CUDAGraph {
   size_t native_rng_count() const { return native_rng_.size(); }
   uint64_t native_rng_increment(size_t i) const { return native_rng_.at(i).wholegraph_increment; }
   int native_rng_device() const { return capture_dev_; }
+  // Nodes of the captured (or loaded) graph; 0 for a capture that launched no kernel.
+  size_t num_nodes() const { return graph_nodes.size(); }
   void set_native_rng_philox(size_t i, uint64_t seed, uint64_t offset);
   void instantiate();
   void replay();
