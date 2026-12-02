@@ -362,6 +362,10 @@ class CUDAGraph:
             self._graph_handle, raw_graph, _pool(pool), flat, [_i64(a) for a in rng_candidates]
         )
 
+    def num_nodes(self) -> int:
+        """Nodes of the captured or loaded graph; 0 for a capture that launched no kernel."""
+        return _C.graph_num_nodes(self._graph_handle)
+
     def replay(self) -> None:
         rng = self._loaded_rng
         if rng is not None:

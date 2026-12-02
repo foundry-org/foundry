@@ -510,8 +510,9 @@ def test_breakable_other_capture_error_is_not_a_fallback(scheduler, monkeypatch)
 
 
 class _Segment:
-    def __init__(self, error=None):
+    def __init__(self, error=None, has_nodes=True):
         self.error = error
+        self.has_nodes = has_nodes
         self.saved = []
 
     def save(self, path, output_tensors=None):
@@ -566,8 +567,7 @@ def test_breakable_empty_segment_without_allocation_is_kept_empty(scheduler, mon
     monkeypatch.setattr(breakable_ops, "_saved_shapes", [])
     graph = _Graph()
     graph._break_fns = []
-    empty = RuntimeError("Graph hasn't been captured yet or has no nodes")
-    graph._segments = [_Segment(), _Segment(empty), _Segment()]
+    graph._segments = [_Segment(), _Segment(has_nodes=False), _Segment()]
 
     def capture(**kwargs):
         return graph, torch.zeros(1)

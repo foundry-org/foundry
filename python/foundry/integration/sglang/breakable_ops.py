@@ -9,7 +9,7 @@ hands its capture body to :func:`capture_one` (integration API 2.6):
 
 - SAVE runs the body once, without warm-up forwards, with every segment
   captured into a foundry graph. Each non-empty segment is archived as a graph
-  file of its own (``graph_<i>_BCG_t<tokens>_s<segment>_UX_pc<chunks>.json``),
+  file of its own (``graph_<i>_BCG<scope>_t<tokens>_s<segment>_UX_pc<chunks>.json``),
   in capture order, so LOAD replays the allocator events segment by segment.
   Each break is archived as data: the decorated function (module and
   qualified name), and its arguments as a structure whose leaves are tensors,
@@ -306,7 +306,6 @@ def archive_shape(key: Any, graph: Any, stored: Any) -> dict[str, Any]:
     (:class:`foundry.CaptureUnsupported`, e.g. an RNG pair outside the recorded
     allocations). A refused shape leaves segment files the record never names;
     after the fallback the archive is not valid anyway."""
-    from foundry.graph import CaptureUnsupported
     from foundry.integration.sglang.graph_ops import _flatten_prefill_output
 
     state = get_state()
@@ -321,19 +320,14 @@ def archive_shape(key: Any, graph: Any, stored: Any) -> dict[str, Any]:
     carrier = None
     for s, seg in enumerate(graph._segments):
         filename = f"graph_{state.capture_index}_BCG{_scope}_t{tokens}_s{s}_UX_pc{chunks}.json"
-        carry = carrier is None
-        try:
-            seg.save(os.path.join(ws, filename), list(tensors) if carry and tensors else None)
-        except CaptureUnsupported:
-            raise
-        except RuntimeError as exc:
-            # A segment that captured no kernels (back-to-back breaks) has no
-            # nodes and cannot be archived; LOAD replays nothing in its place.
-            # (One whose record window allocated was refused at its capture.)
-            if "has no nodes" not in str(exc):
-                raise
+        if not seg.has_nodes:
+            # A segment that captured no kernels (back-to-back breaks) is not
+            # archived; LOAD replays nothing in its place. (One whose record
+            # window allocated was refused at its capture.)
             segments.append(None)
             continue
+        carry = carrier is None
+        seg.save(os.path.join(ws, filename), list(tensors) if carry and tensors else None)
         state.capture_index += 1
         if carry:
             carrier = s

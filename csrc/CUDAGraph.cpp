@@ -908,7 +908,11 @@ void CUDAGraph::analyze_captured_graph() {
   size_t numNodes = 0;
   FOUNDRY_CU_CHECK(cuGraphGetNodes(cuGraph, nullptr, &numNodes));
 
-  FOUNDRY_CHECK(numNodes > 0, "Graph contains no nodes");
+  // A capture without kernels (e.g. a segment between two back-to-back breaks) leaves
+  // graph_nodes empty: num_nodes() == 0 tells the caller, and save() refuses such a graph.
+  if (numNodes == 0) {
+    return;
+  }
 
   std::vector<CUgraphNode> nodes(numNodes);
   FOUNDRY_CU_CHECK(cuGraphGetNodes(cuGraph, nodes.data(), &numNodes));
