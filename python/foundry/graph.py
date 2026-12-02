@@ -149,9 +149,8 @@ _CAPTURES_BEGUN: set[int] = set()  # devices where a Foundry capture began
 def _check_generator_contract(device: int) -> None:
     """LOAD takes (seed, offset) per replay from ``philox_state(inc)`` outside capture
     (``foundry.ops.CUDAGraph.replay``): it must return the generator's current seed and
-    offset and advance the
-    offset by exactly ``inc``. Checked once per device with public API; the generator's
-    offset is restored, so later draws are unchanged."""
+    offset and advance the offset by exactly ``inc``. Checked once per device with public
+    API; the generator's offset is restored, so later draws are unchanged."""
     gen = torch.cuda.default_generators[device]
     offset = gen.get_offset()
     seed_t, offset_t, _ = gen.philox_state(4)
