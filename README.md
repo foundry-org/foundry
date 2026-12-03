@@ -97,14 +97,16 @@ The SGLang adapter is part of upstream SGLang ([sgl-project/sglang#42254](https:
 
 ### Performance
 
-SGLang on 8×H100 (2 GPUs per run), all 256 decode graphs captured or restored,
-prefill graphs off on both sides, median TPOT of restored vs unmodified SGLang:
+SGLang with Qwen3.5-35B-A3B on 2×H100: seconds from launch to the first `/health`
+(dummy weights, without buffer-prep optimization).
 
-| Config | Model | Capture | Restore | Init to `/health`: SGLang → foundry LOAD | TPOT delta (bs 1 / 8 / 32 / 128) |
-|---|---|---:|---:|---:|---|
-| TP=2 (symm-mem) | Qwen3-32B | 26.7 s | 3.5 s | 63 s → 41 s | -0.4 / -0.3 / +0.0 / -0.7 % |
-| EP=2 (DeepEP LL) | Qwen3-30B-A3B | 38.0 s | 2.5 s | 75 s → 45 s | -0.0 / -0.0 / +0.1 / +0.6 % |
-| EP=2 (DeepEP v2, NCCL) | Qwen3-30B-A3B-FP8 | 56 s | 2.1 s | 93 s → 45 s | +0.0 / +0.0 / +0.2 / +0.2 % |
+| Config | SGLang | Foundry LOAD | Foundry LOAD + CRIU |
+|---|---:|---:|---:|
+| TP=2, 256 decode graphs | 60.8 s | 21.1 s | 10.2 s |
+| EP=2 (DeepEP), 256 decode graphs | 59.9 s | 22.5 s | 11.3 s |
+| TP=2, unified memory | 62.6 s | 21.8 s | 10.7 s |
+| TP=2, breakable prefill, MTP draft | 33.3 s | 22.8 s | 12.7 s |
+| EP=2, breakable prefill, MTP draft | 50.1 s | 24.4 s | 13.5 s |
 
 Restored graphs keep their programmatic-dependent-launch edges, so per-token
 latency matches the captured graphs within run-to-run noise
@@ -123,18 +125,18 @@ run-to-run nondeterminism for MoE.
 ## Installation
 
 Prebuilt wheels are published as **`foundry-core`** (the import name is
-`foundry`). From the release after 0.1.0rc5: one wheel per CUDA major for every
+`foundry`). From 0.1.0: one wheel per CUDA major for every
 CPython >= 3.10, requiring `torch>=2.14`. Install torch first (pip would
 otherwise resolve it from PyPI's default build):
 
 | foundry-core | torch | index | CPython | Platform |
 |---|---|---|---|---|
-| next release | >= 2.14, cu13x | PyPI, `whl/cu130/` | >= 3.10 | manylinux_2_28 x86_64 |
+| 0.1.0 and later | >= 2.14, cu13x | PyPI, `whl/cu130/` | >= 3.10 | manylinux_2_28 x86_64 |
 | 0.1.0rc2-0.1.0rc5 | `==2.14.1` (cu130) / `==2.13.0` (cu130) | PyPI / `whl/cu130/torch2.13/` | 3.10-3.13 | manylinux_2_28 x86_64 |
 
 ```bash
 pip install "torch==2.14.1" --index-url https://download.pytorch.org/whl/cu130
-pip install "foundry-core>=0.1.0rc5,<0.2"
+pip install "foundry-core>=0.1.0,<0.2"
 python -c "import foundry; print(foundry.__version__)"
 ```
 

@@ -16,7 +16,7 @@ esac
 source "$SCRIPT_DIR/set_env.sh"
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
 [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]] && export CUDA_VISIBLE_DEVICES=$(seq -s, 0 $((EP_SIZE - 1)))
-exec sglang serve \
+exec sglang serve --skip-server-warmup \
   --model-path "${SGL_MODEL:-Qwen/Qwen3-30B-A3B}" \
   --trust-remote-code --host 0.0.0.0 --port "${PORT:-12000}" \
   --tp-size "$EP_SIZE" --attn-dp-size "$EP_SIZE" --ep-size "$EP_SIZE" \

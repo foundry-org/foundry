@@ -41,7 +41,7 @@ esac
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 NVSHMEM_QP_DEPTH=2048
 source "$SCRIPT_DIR/set_env.sh"
 [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]] && export CUDA_VISIBLE_DEVICES=$(seq -s, 0 $((N - 1)))
-exec sglang serve \
+exec sglang serve --skip-server-warmup \
   --model-path "$MODEL_PATH" \
   --trust-remote-code --host 0.0.0.0 --port "${PORT:-12000}" \
   --disable-radix-cache --mem-fraction-static "${MEMFRAC:-0.7}" \

@@ -15,7 +15,7 @@ case "${2:-}" in
 esac
 source "$SCRIPT_DIR/set_env.sh"
 [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]] && export CUDA_VISIBLE_DEVICES=$(seq -s, 0 $((DP_SIZE - 1)))
-exec sglang serve \
+exec sglang serve --skip-server-warmup \
   --model-path "${SGL_MODEL:-Qwen/Qwen3-1.7B}" \
   --trust-remote-code --host 0.0.0.0 --port "${PORT:-12000}" \
   --tp-size 1 --dp-size "$DP_SIZE" --mem-fraction-static 0.6 --disable-radix-cache \

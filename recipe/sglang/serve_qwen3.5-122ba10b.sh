@@ -44,7 +44,7 @@ case "$CFG" in
 esac
 source "$SCRIPT_DIR/set_env.sh"
 [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]] && export CUDA_VISIBLE_DEVICES=$(seq -s, 0 $((N - 1)))
-exec sglang serve \
+exec sglang serve --skip-server-warmup \
   --model-path "$MODEL_PATH" \
   --trust-remote-code --host 0.0.0.0 --port "${PORT:-12000}" \
   --disable-radix-cache --mem-fraction-static "${MEMFRAC:-$MEMFRAC_DEFAULT}" \

@@ -20,7 +20,7 @@ MAXBS=${MAXBS:-256}; ATP=$EP_SIZE
 GRAPHS=(--cuda-graph-max-bs-decode $((MAXBS * ATP)) --cuda-graph-bs-decode $(seq -s' ' "$ATP" "$ATP" $((MAXBS * ATP)))
         --disable-cuda-graph-padding --cuda-graph-backend-prefill disabled)
 [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]] && export CUDA_VISIBLE_DEVICES=$(seq -s, 0 $((EP_SIZE - 1)))
-exec sglang serve \
+exec sglang serve --skip-server-warmup \
   --model-path "${SGL_MODEL:-Qwen/Qwen3-30B-A3B}" \
   --trust-remote-code --host 0.0.0.0 --port "${PORT:-12000}" \
   --tp-size "$EP_SIZE" --ep-size "$EP_SIZE" \
