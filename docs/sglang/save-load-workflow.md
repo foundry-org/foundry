@@ -33,7 +33,7 @@ sglang serve --skip-server-warmup \
 
 ### TOML
 
-One shared file, `recipe/sglang/foundry.toml`, for SAVE and LOAD (a `mode` key is ignored):
+One shared file, `recipe/sglang/foundry.toml`, for SAVE and LOAD (the flag's mode replaces a `mode` key):
 
 ```toml
 base_addr = 0x600000000000

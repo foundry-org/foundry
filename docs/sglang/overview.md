@@ -7,7 +7,7 @@ Foundry persists SGLang's CUDA graphs (decode, speculative-decoding verify / dra
 SGLang declares Foundry as an optional dependency (`pip install "sglang[foundry]"`) and carries the adapter itself (`sglang/srt/utils/foundry_adapter.py`). Nothing patches SGLang and no fork is needed.
 
 - `--cuda-graph-persistence {save,load}` switches it on. Without it every Foundry call site is a no-op and Foundry is not imported.
-- `--cuda-graph-persistence-config <toml>` names the Foundry TOML (optional). The flag's mode wins; a `mode` key in the TOML is ignored.
+- `--cuda-graph-persistence-config <toml>` names the Foundry TOML (optional). The flag's mode replaces a `mode` key in the TOML.
 - The adapter imports `foundry.integration.sglang.api` and checks `INTEGRATION_API_VERSION` (currently `(2, 6)`): same major, at least the minor the adapter asks for (`FOUNDRY_INTEGRATION_API_MIN_MINOR`). A missing Foundry or a mismatch stops SGLang at startup with an install hint.
 - Every call passes plain values (model, flags, pool config, shape key), never a runner or backend object.
 

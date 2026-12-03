@@ -15,7 +15,7 @@ workspace_root     = "foundry_archive"       # default: $SGLANG_CACHE_DIR/foundr
 graph_templates    = true                    # SAVE: group same-topology graphs under one template (default)
 ```
 
-Every key is optional; `mode` comes from `--cuda-graph-persistence` (a `mode` key in the TOML is ignored) and `scratch_space_size` is ignored with an INFO line (`config.py`).
+Every key is optional; `mode` comes from `--cuda-graph-persistence` (it replaces a `mode` key in the TOML) and `scratch_space_size` is ignored with an INFO line (`config.py`).
 
 - `base_addr` must not collide with model weights or PyTorch's heap; `0x600000000000` is a safe pick on x86_64.
 - `region_size` must exceed `final_alloc_offset`. It reserves address space only (physical memory is mapped per allocation).

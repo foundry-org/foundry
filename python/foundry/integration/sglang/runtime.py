@@ -76,8 +76,7 @@ _LAYOUT_FILE = "region_layout.json"
 # the last decode-type capture scope, recorded in _LAYOUT_FILE on SAVE and
 # required on LOAD.
 # 2: both modes run sglang's own decode capture loop and substitute only the
-# capture (1, unmarked: a FlashInfer metadata pre-pass before the loop, which
-# allocates the per-bs wrappers in another order; LOAD cannot replay it).
+# capture.
 CAPTURE_LOOP_VERSION = 2
 _layout_start_offset: int | None = None
 _final_alloc_offset: int = 0
@@ -126,9 +125,9 @@ def save_warmup_state(state: WarmupState) -> None:
 
     The memory pool config is per rank: ranks on the same node can see
     different free memory (the launcher / DP controller context sits on the
-    first visible GPU), so a single shared file forced the wrong KV pool size
-    onto the other rank on LOAD and its restored graphs read a pool shifted by
-    that difference (elastic-EP recover, 2026-09-07)."""
+    first visible GPU), so a single shared file would force the wrong KV pool
+    size onto the other rank on LOAD, and its restored graphs would read a pool
+    shifted by that difference."""
     workspace_root = _workspace_root()
     if workspace_root is None:
         return
@@ -331,8 +330,8 @@ def mark_layout_start() -> None:
     and every later allocation takes the same cuMemAlloc path on both sides.
     SAVE then records the cursor as the layout start. Everything SAVE allocates
     after this point is either replayed at recorded absolute offsets (graph
-    memory) or allocated at the same offset on both sides (the FlashInfer
-    metadata pre-pass); the pre-capture bootstraps run before it on both modes,
+    memory) or allocated at the same offset on both sides (the per-shape eager
+    work of the capture loop); the pre-capture bootstraps run before it on both modes,
     so LOAD's cursor equals the recorded start (a difference is a divergence
     and is logged as a warning by preallocate_for_load_mode)."""
     global _layout_start_offset
