@@ -102,11 +102,11 @@ SGLang with Qwen3.5-35B-A3B on 2×H100: seconds from launch to the first `/healt
 
 | Config | SGLang | Foundry LOAD | Foundry LOAD + CRIU |
 |---|---:|---:|---:|
-| TP=2, 256 decode graphs | 64.5 s | 23.7 s | 13.0 s |
-| EP=2 (DeepEP), 256 decode graphs | 62.8 s | 24.8 s | 13.0 s |
-| TP=2, unified memory | 65.0 s | 23.2 s | 12.9 s |
-| TP=2, breakable prefill, MTP draft | 35.0 s | 24.0 s | 15.1 s |
-| EP=2, breakable prefill, MTP draft | 49.8 s | 25.6 s | 15.8 s |
+| TP=2, 256 decode graphs | 60.8 s | 21.1 s | 10.2 s |
+| EP=2 (DeepEP), 256 decode graphs | 59.9 s | 22.5 s | 11.3 s |
+| TP=2, unified memory | 62.6 s | 21.8 s | 10.7 s |
+| TP=2, breakable prefill, MTP draft | 33.3 s | 22.8 s | 12.7 s |
+| EP=2, breakable prefill, MTP draft | 50.1 s | 24.4 s | 13.5 s |
 
 Restored graphs keep their programmatic-dependent-launch edges, so per-token
 latency matches the captured graphs within run-to-run noise
