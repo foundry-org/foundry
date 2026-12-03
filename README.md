@@ -100,7 +100,8 @@ The SGLang adapter is part of upstream SGLang ([sgl-project/sglang#42254](https:
 SGLang with Qwen3.5-35B-A3B on 2×H100, seconds from launch to the first `/health`.
 Dummy weights, so the times are start-up without the weight read; warm JIT caches;
 Foundry 0.1.0, without buffer-prep optimization: on LOAD, SGLang still prepares the buffers
-of each restored shape one by one (0.5 to 3 s of the LOAD times below).
+of each restored shape one by one (about 1.5 s of the LOAD time with 256 decode graphs, about
+3 s with prefill, verify and draft graphs).
 
 | Config | Graphs per rank | Capture → restore | SGLang | Foundry LOAD | LOAD from a process image |
 |---|---|---:|---:|---:|---:|
