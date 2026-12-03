@@ -19,7 +19,7 @@ source "$SCRIPT_DIR/set_env.sh"
 export SGLANG_DSV4_FP4_EXPERTS="${SGLANG_DSV4_FP4_EXPERTS:-0}"
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 NVSHMEM_QP_DEPTH=2048
 [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]] && export CUDA_VISIBLE_DEVICES=$(seq -s, 0 $((N - 1)))
-exec sglang serve \
+exec sglang serve --skip-server-warmup \
   --model-path "${SGL_MODEL:-sgl-project/DeepSeek-V4-Flash-FP8}" \
   --trust-remote-code --host 0.0.0.0 --port "${PORT:-12000}" \
   --disable-radix-cache --mem-fraction-static "${MEMFRAC:-0.7}" \

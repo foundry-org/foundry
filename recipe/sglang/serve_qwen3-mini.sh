@@ -12,7 +12,7 @@ case "${1:-}" in
   *) echo "Usage: $0 [--save|--load]"; exit 1 ;;
 esac
 source "$SCRIPT_DIR/set_env.sh"
-exec sglang serve \
+exec sglang serve --skip-server-warmup \
   --model-path "${SGL_MODEL:-Qwen/Qwen3-1.7B}" \
   --trust-remote-code --host 0.0.0.0 --port "${PORT:-12000}" \
   --tp-size 1 --mem-fraction-static 0.6 --disable-radix-cache \

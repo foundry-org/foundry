@@ -17,7 +17,7 @@ source "$SCRIPT_DIR/set_env.sh"
 CUDA_GRAPH_MAX_BS=${CUDA_GRAPH_MAX_BS:-256}   # decode graphs for every bs 1..256 per rank, no padding
 export SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK=${SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK:-$(( CUDA_GRAPH_MAX_BS > 128 ? CUDA_GRAPH_MAX_BS : 128 ))}
 [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]] && export CUDA_VISIBLE_DEVICES=$(seq -s, 0 $((EP_SIZE - 1)))
-exec sglang serve \
+exec sglang serve --skip-server-warmup \
   --model-path "${SGL_MODEL:-Qwen/Qwen3-30B-A3B-FP8}" \
   --trust-remote-code --host 0.0.0.0 --port "${PORT:-12000}" \
   --tp-size "$EP_SIZE" --attn-dp-size "$EP_SIZE" --ep-size "$EP_SIZE" \

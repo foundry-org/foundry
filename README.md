@@ -108,10 +108,6 @@ SGLang with Qwen3.5-35B-A3B on 2×H100: seconds from launch to the first `/healt
 | TP=2, breakable prefill, MTP draft | 35.0 s | 24.0 s | 15.1 s |
 | EP=2, breakable prefill, MTP draft | 49.8 s | 25.6 s | 15.8 s |
 
-The CRIU column restores the server processes from an image taken before the
-scheduler processes open the GPU driver, then runs the same LOAD (experimental,
-[sgl-project/sglang#54886](https://github.com/sgl-project/sglang/pull/54886)).
-
 Restored graphs keep their programmatic-dependent-launch edges, so per-token
 latency matches the captured graphs within run-to-run noise
 ([`docs/pdl-edge-batching.md`](docs/pdl-edge-batching.md)). Greedy completions

@@ -21,7 +21,7 @@ MAXBS=${MAXBS:-128}
 # The KDA (mamba-style) state pool is global across DP ranks: MAXBS slots per rank (MAMBA overrides).
 MAMBA=${MAMBA:-$((MAXBS * N))}
 [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]] && export CUDA_VISIBLE_DEVICES=$(seq -s, 0 $((N - 1)))
-exec sglang serve \
+exec sglang serve --skip-server-warmup \
   --model-path "${SGL_MODEL:-zai-org/GLM-5.3-Flash}" \
   --trust-remote-code --host 0.0.0.0 --port "${PORT:-12000}" \
   --disable-radix-cache --mem-fraction-static "${MEMFRAC:-0.8}" \
