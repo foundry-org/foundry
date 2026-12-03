@@ -775,8 +775,10 @@ def bootstrap_flashinfer_tactics(tactics: str | None) -> None:
         accepted, n = _load_flashinfer_tactics(tactics) if os.path.isfile(tactics) else (False, 0)
         if not accepted or n == 0:
             logger.warning(
-                "[Foundry] FlashInfer tactics: no usable tuned-tactics file at %s; the restored "
-                "graphs carry SAVE's, eager kernels use FlashInfer's default tactics",
+                "[Foundry] FlashInfer tactics: no usable tuned-tactics file at %s. The restored "
+                "graphs keep the tactics captured at SAVE; eager kernels of this rank run "
+                "FlashInfer's default tactics, so outputs can differ from a tuned native start. "
+                "Keep SGLANG_CACHE_DIR together with the archive to avoid this.",
                 tactics,
             )
             return

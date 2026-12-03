@@ -11,7 +11,7 @@ Every model and configuration that passed Foundry SAVE + LOAD with SGLang, with 
 
 ## foundry-core 0.1.0rc5, torch 2.14.1, 2x H100 (2026-11-17)
 
-Driver 580.126.20, SGLang `foundry-dep` (0c37a23905), real weights, default `region_size` (512GB), `TORCHDYNAMO_DISABLE=1` on every engine, warm JIT caches. Times are launch to the first `/health` 200. Output check: LOAD selected and top-3 logprobs of 20 greedy requests equal to native graph (sequential).
+Driver 580.126.20, real weights, default `region_size` (512GB), `TORCHDYNAMO_DISABLE=1` on every engine, warm JIT caches. Times are launch to the first `/health` 200. Output check: LOAD selected and top-3 logprobs of 20 greedy requests equal to native graph (sequential).
 
 | model | layout | weights | graphs per rank | native graph -> LOAD (s) | restore (s) |
 |---|---|---|---|---|---|
@@ -24,7 +24,7 @@ Driver 580.126.20, SGLang `foundry-dep` (0c37a23905), real weights, default `reg
 
 ## foundry-core 0.1.0rc4, torch 2.14.1, 2x / 1x H200 (2026-11-08)
 
-Driver 595.71.05, SGLang `foundry-dep` (9fccf82eda), real weights unless noted. Times are launch to the first `/health` 200; the 1-GPU rows run with `--skip-server-warmup` on every engine (256 decode graphs per set, no padding). Output check: LOAD greedy tokens, selected and top-3 logprobs identical to native over 20 sequential requests (TP2 also batched); EAGLE3 accept length identical to native.
+Driver 595.71.05, real weights unless noted. Times are launch to the first `/health` 200; the 1-GPU rows run with `--skip-server-warmup` on every engine (256 decode graphs per set, no padding). Output check: LOAD greedy tokens, selected and top-3 logprobs identical to native over 20 sequential requests (TP2 also batched); EAGLE3 accept length identical to native.
 
 | model | layout | weights | graphs per rank | native graph -> LOAD (s) | restore (s) |
 |---|---|---|---|---|---|
@@ -39,7 +39,7 @@ The 1-GPU rows are medians of 3.
 
 ## Dependency route, torch 2.14.1, 4xH200 (2026-10-11)
 
-sglang `--cuda-graph-persistence` (PR branch `d487b80da4` on upstream `234ccba7f6`) + foundry-core 0.1.0rc2 (`a7fe034`), torch 2.14.1 / cu130. Times are launch to the first `/health` 200 in the
+SGLang `--cuda-graph-persistence` + foundry-core 0.1.0rc2, torch 2.14.1 / cu130. Times are launch to the first `/health` 200 in the
 engine log; restore is prefill + decode graphs per rank. Output check: native graph, SAVE and LOAD agree on the
 selected and top-3 logprobs of 74 greedy requests.
 

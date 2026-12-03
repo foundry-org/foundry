@@ -69,7 +69,7 @@ flowchart LR
 
 ## Inference-Engine Integrations
 
-Foundry ships engine integrations under `foundry/python/foundry/integration/`. Per-engine setup instructions live under [`recipe/`](recipe/).
+Foundry ships engine integrations under `python/foundry/integration/`. Per-engine setup instructions live under [`recipe/`](recipe/).
 
 | Engine | Integration code | Documentation | Setup Instructions |
 |---|---|---|---|
@@ -91,9 +91,9 @@ SGLang TP uses torch symmetric-memory allreduce inside the decode graphs (TP=2/4
 SGLang EP covers DeepEP low-latency (NVSHMEM) and DeepEP v2 (NCCL symmetric
 windows). Every SGLang configuration is validated with the full decode-graph set
 (batch sizes 1..256) for restore time, per-token latency and greedy-output
-equality against unmodified SGLang; see [`recipe/sglang/README.md`](recipe/sglang/README.md#validation).
+equality against unmodified SGLang; see [`docs/sglang/validated-configs.md`](docs/sglang/validated-configs.md).
 
-The adapted SGLang fork is published at [`foundry-org/sglang`](https://github.com/foundry-org/sglang), branch `foundry-dep`: SGLang declares Foundry as an optional dependency (`sglang[foundry]`) and calls it through its in-tree adapter when `--cuda-graph-persistence` is set. See the [SGLang recipe](recipe/sglang/README.md) for the supported versions.
+The SGLang adapter is part of upstream SGLang ([sgl-project/sglang#42254](https://github.com/sgl-project/sglang/pull/42254)): SGLang declares Foundry as an optional dependency (`sglang[foundry]`) and calls it through its in-tree adapter when `--cuda-graph-persistence` is set. No fork is needed. See the [SGLang recipe](recipe/sglang/README.md) for the supported versions.
 
 ### Performance
 
@@ -111,10 +111,6 @@ latency matches the captured graphs within run-to-run noise
 ([`docs/pdl-edge-batching.md`](docs/pdl-edge-batching.md)). Greedy completions
 are identical to unmodified SGLang for dense TP and within SGLang's own
 run-to-run nondeterminism for MoE.
-
-## Roadmap
-
-See [ROADMAP.md](ROADMAP.md) for the full development plan and progress.
 
 ## Requirements
 
@@ -173,21 +169,12 @@ an existing environment: `pip install --no-build-isolation --no-binary foundry-c
 
 Release process (vendoring Boost, tagging, trusted publishing): [`docs/release.md`](docs/release.md).
 
-### Debugging
-
-Verbose C++ logging (allocator hook and graph replay) is gated behind a
-single compile-time flag, `FOUNDRY_DEBUG`. Uncomment the
-`// #define FOUNDRY_DEBUG` line at the top of `csrc/hook.cpp` or
-`csrc/CUDAGraph.cpp` (or build with `-DFOUNDRY_DEBUG`) and reinstall.
-With the flag on, every LOAD also logs a per-graph check that the restored
-edge records (PDL programmatic edges) survived insertion; see
-[`docs/pdl-edge-batching.md`](docs/pdl-edge-batching.md).
-
 ## Usage
 
 Foundry is used through an inference engine, not by calling its Python API
 directly. For SGLang, install `sglang[foundry]` and start the server with
 `--cuda-graph-persistence save` once, then `--cuda-graph-persistence load`;
+the archive goes under `SGLANG_CACHE_DIR` unless a Foundry TOML names one;
 ready-to-run scripts per model and topology are in the
 [SGLang recipe](recipe/sglang/README.md). For vLLM, see the
 [vLLM recipe](recipe/vllm/README.md).
@@ -200,17 +187,9 @@ Run the test suite:
 pytest tests/
 ```
 
-Unit and single-GPU tiers run by default; engine launches and multi-GPU tiers are opt-in
-(`pytest tests/unit` on a host without a GPU, `-m slow` for the SGLang engine tests,
-`-m "slow and multigpu"` for the 2-GPU ones). See [tests/README.md](tests/README.md).
-
-## Setting up clangd
-
-```
-conda install -c conda-forge libstdcxx-ng libgcc-ng
-conda install -c conda-forge bear
-bear -- python setup.py build_ext --inplace
-```
+The unit, core (1 GPU), multi-GPU (2 GPUs) and SGLang tiers run by default and skip what the host
+lacks; engine launches are opt-in (`pytest tests/unit` on a host without a GPU, `-m slow` for the
+SGLang engine tests, `-m "slow and multigpu"` for the 2-GPU ones). See [tests/README.md](tests/README.md).
 
 ## Contributors
 
