@@ -21,6 +21,15 @@ pre-commit install
 stages — every `git commit` will then run the linters on the staged files and
 auto-append a `Signed-off-by:` trailer (DCO style).
 
+## Debug logging
+
+Verbose C++ logging (allocator hook and graph replay) is gated behind the
+compile-time flag `FOUNDRY_DEBUG`: build with `FOUNDRY_DEBUG=1 pip install -e . --no-build-isolation`
+(or uncomment `// #define FOUNDRY_DEBUG` at the top of `csrc/hook.cpp` and
+`csrc/CUDAGraph.cpp`). Every LOAD then also logs a per-graph check that the
+restored PDL edges survived insertion; see
+[`docs/pdl-edge-batching.md`](docs/pdl-edge-batching.md).
+
 ## What runs on commit
 
 The full list lives in `.pre-commit-config.yaml`. Highlights:
@@ -95,9 +104,9 @@ disguised as a cosmetic cleanup. Two layers protect against this:
 pytest tests/
 ```
 
-Unit and single-GPU tiers run by default; engine launches and multi-GPU tiers are opt-in
-(`pytest tests/unit` on a host without a GPU, `-m slow` for the SGLang engine tests,
-`-m "slow and multigpu"` for the 2-GPU ones). See [tests/README.md](tests/README.md).
+The unit, core (1 GPU), multi-GPU (2 GPUs) and SGLang tiers run by default and skip what the host
+lacks; engine launches are opt-in (`pytest tests/unit` on a host without a GPU, `-m slow` for the
+SGLang engine tests, `-m "slow and multigpu"` for the 2-GPU ones). See [tests/README.md](tests/README.md).
 
 C++ side test build comes from CMake; see `CMakeLists.txt` and `README.md`.
 

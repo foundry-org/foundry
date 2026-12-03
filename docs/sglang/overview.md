@@ -2,7 +2,7 @@
 
 Foundry persists SGLang's decode (and optionally prefill) CUDA graphs to disk on SAVE and restores them on LOAD, skipping graph capture, kernel warmup, and the per-batch-size attention metadata setup costs.
 
-SGLang declares Foundry as an optional dependency (`sglang[foundry]`, fork branch `foundry-dep`) and calls
+SGLang declares Foundry as an optional dependency (`sglang[foundry]`; the adapter is in upstream SGLang) and calls
 `foundry.integration.sglang.api` from its own call sites ([`hooks.md`](hooks.md)):
 `--cuda-graph-persistence {save,load}` switches it on and `--cuda-graph-persistence-config <TOML>` names the
 Foundry TOML (optional; the flag's mode wins over the TOML's `mode`). The pins and rejects are in `pins.py`, the

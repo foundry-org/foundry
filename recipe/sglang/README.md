@@ -8,13 +8,12 @@ integration.
 These recipes use the **dependency route**: SGLang declares Foundry as an optional
 dependency (`sglang[foundry]`) and switches it on with its own server arguments
 `--cuda-graph-persistence {save,load}` (plus optional `--cuda-graph-persistence-config`).
-That is the route in the foundry-org SGLang branch `foundry-dep` and in upstream SGLang
-once the Foundry adapter lands there.
+The adapter is part of upstream SGLang (sgl-project/sglang#42254); no fork is needed.
 
 | Component | Version | Notes |
 |---|---|---|
-| SGLang | branch `foundry-dep` (adapter `sglang.srt.utils.foundry_adapter`) | Requires Foundry integration API **2.x** with minor >= 4 (`FOUNDRY_INTEGRATION_API_MIN_MINOR`); without `--cuda-graph-persistence` every Foundry call site is a no-op. |
-| Foundry | `foundry-core 0.1.0rc5` (this branch, `INTEGRATION_API_VERSION = (2, 4)`) | `pip install "sglang[foundry]"`, or `pip install -e .` from this repo. Wheels after 0.1.0rc5 require torch >= 2.14 with the wheel's CUDA major (SGLang pins torch 2.14.1 / cu130); 0.1.0rc5 and earlier wheels match one torch/CUDA pair (see the top-level README). |
+| SGLang | upstream SGLang (adapter `sglang.srt.utils.foundry_adapter`) | Requires Foundry integration API **2.x** with the minor its adapter asks for (`FOUNDRY_INTEGRATION_API_MIN_MINOR`); without `--cuda-graph-persistence` every Foundry call site is a no-op. |
+| Foundry | `foundry-core 0.1.0rc5` (this tree: `INTEGRATION_API_VERSION = (2, 6)`) | `pip install "sglang[foundry]"`, or `pip install -e .` from this repo. Wheels after 0.1.0rc5 require torch >= 2.14 with the wheel's CUDA major (SGLang pins torch 2.14.1 / cu130); 0.1.0rc5 and earlier wheels match one torch/CUDA pair (see the top-level README). |
 
 All scripts share one `foundry.toml` (`workspace_root = "foundry_archive"`); its `mode`
 key, if present, is ignored — the flag's mode wins. Pick a script for your model +
@@ -66,7 +65,7 @@ bash serve_glm-5.3-flash.sh            <epN>       [--save|--load]
 Without `--save`/`--load` a script runs plain SGLang (the baseline). `SGL_EXTRA_ARGS`
 appends extra `sglang serve` flags verbatim, e.g.
 `SGL_EXTRA_ARGS="--cuda-graph-backend-prefill disabled"` to give a baseline the same
-prefill-graph policy as a foundry LOAD (foundry restores decode graphs only).
+prefill-graph policy as a foundry LOAD that persists no prefill graphs (the default).
 
 The scripts use `--cuda-graph-max-bs-decode`; the pre-0.5.18 alias `--cuda-graph-max-bs` was
 removed upstream, so they no longer run on the 0.0.2-era fork branch as-is.
@@ -165,7 +164,7 @@ means the flag was not passed (SGLang ran natively).
 
 ## Installation
 
-The recipes assume SGLang (with the Foundry adapter, branch `foundry-dep`) and Foundry
+The recipes assume SGLang (with the Foundry adapter) and Foundry
 are **pip-installed** in the same venv (editable is fine). Foundry is an optional SGLang
 dependency — `pip install "sglang[foundry]"` pulls the matching `foundry-core` wheel;
 the scripts set no `LD_PRELOAD` themselves (Foundry sets it around each scheduler spawn
@@ -174,10 +173,9 @@ from the vLLM env so kernel pins don't clash:
 
 ```bash
 python3.12 -m venv venv && source venv/bin/activate
-# SGLang with the Foundry adapter (foundry-org/sglang branch foundry-dep), editable;
-# this also pulls the kernel stack as wheels (sglang-kernel, sgl-deep-ep, sgl-deep-gemm).
-pip install -e sglang/python
-pip install "sglang[foundry]"        # foundry-core >=0.1.0rc5,<0.2, API 2.4
+# SGLang pulls the kernel stack as wheels (sglang-kernel, sgl-deep-ep, sgl-deep-gemm);
+# the [foundry] extra adds foundry-core.
+pip install "sglang[foundry]"
 # ...or Foundry from this repo instead of the wheel:
 # pip install "cmake>=4.0" ninja wheel pytest
 # pushd foundry && pip install -e . --no-build-isolation && popd
@@ -492,36 +490,62 @@ are small. Every script except `serve_qwen3-mini.sh` now captures all 256 decode
 the TP-attention EP rows the sizes are multiples of the attention TP size), where restore saves 25–50 s per engine
 start (see the top-level README's Performance table).
 
-## Prefill CUDA graphs (experimental)
+## Prefill CUDA graphs
 
-By default Foundry persists decode graphs only, and SAVE/LOAD run with prefill graphs disabled. To persist them, pass
-`--cuda-graph-backend-prefill full` (plus the same `--cuda-graph-bs-prefill` list) on **both SAVE and LOAD**. The
-results below were measured on the fork branch **`foundry-prefill`** (`4f018fd052`) with foundry `coldstart`
-`608193b` (in-tree route).
+The scripts run SAVE / LOAD with prefill graphs disabled. To persist them, pass the backend and the same bucket
+list on **both SAVE and LOAD** (and on the plain baseline):
 
-- SAVE records the prefill graphs through the same capture hook as decode.
-- LOAD runs sglang's own prefill capture loop and swaps each capture for the archived graph, with an order/shape
-  check.
-- A LOAD without the flag of an archive that has prefill graphs is rejected.
+```bash
+# breakable prefill graphs (SGLang's CUDA default backend): attention runs eagerly between graph segments
+SGL_EXTRA_ARGS="--cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 64 128 256 512 1024" \
+    bash serve_qwen3.5-35ba3b.sh tp2 --save
+# full prefill graphs
+SGL_EXTRA_ARGS="--cuda-graph-backend-prefill full --attention-backend flashinfer --cuda-graph-bs-prefill 64 128 256 512 1024" \
+    bash serve_qwen3-mini.sh --save
+```
 
-Validated on 4xH200 (dummy weights; identical SAVE/LOAD allocation offsets, parity OK, decode-only path unchanged):
+Where a script sets `--cuda-graph-backend-prefill disabled` itself, `SGL_EXTRA_ARGS` comes after it and wins.
 
-- Qwen3-1.7B single GPU;
-- Qwen3-30B-A3B EP4 (DP attention + DeepEP LL) at 4 prefill + 128 decode graphs: input throughput 3.3-4.0k ->
-  8.1-16.2k tok/s at 1024-token prompts, TTFT 3-6x lower, TPOT unchanged, LOAD to `/health` 57 s vs 66 s native;
-- Qwen3-30B-A3B TP4+EP4 at 6 + 16 graphs.
+- `breakable` needs Foundry integration API 2.6 and an SGLang whose breakable backend hands its capture to Foundry
+  (sgl-project/sglang#54256); with another SGLang the request falls back to native capture with a
+  `[Foundry] unsupported at server args` line. A breakable graph is archived as its graph segments plus the list of
+  eager breaks between them; LOAD restores the segments and runs no forward.
+- `full` graphs go through the same capture hook as decode graphs. Plain SGLang cannot capture full prefill graphs
+  for every model: the Qwen3.5 hybrids and DeepSeek-V4-Flash fail natively; use `breakable` for those.
+- A LOAD of an archive saved with another prefill backend or bucket list is refused: re-SAVE with the flags LOAD uses.
+- Graph dedup (`SGLANG_ENABLE_CUDA_GRAPH_DEDUP`) is not supported together with persisted breakable graphs; keep it
+  at `0`.
 
-Under DP attention the per-rank prefill chunk is `chunked_prefill_size / dp`, and only buckets up to it replay
-(64 tokens for Qwen3-30B at chunk 256, dp 4). Larger buckets are captured and restored but never used, so end the
-bucket list there. Under TP attention every bucket up to the chunk replays.
+Validated with breakable prefill graphs on 2x H100 / 2x H200 (real weights; identical SAVE / LOAD allocation offsets,
+outputs equal native): Qwen3-1.7B with the fa3, fa4, trtllm_mha and flashinfer attention backends; Qwen3-30B-A3B-FP8
+TP2 and attention-DP 2 + EP2 + DeepEP; Qwen3.5-35B-A3B TP2, TP2 + EP2, and TP2 with MTP speculative decoding.
 
-Not usable in plain sglang on Hopper, because the native engine already fails to capture FULL prefill graphs
-(report finding 21):
+Under DP attention the per-rank prefill chunk is `chunked_prefill_size / dp`, and only buckets up to it replay.
+Larger buckets are captured and restored but never used, so end the bucket list there. Under TP attention every
+bucket up to the chunk replays.
 
-- Qwen3.5 hybrids: `hybrid_linear_attn_backend.py:665` IndexError, since the GDN state indices are initialized only
-  by the decode runner;
-- DeepSeek-V4-Flash: the dsv4 backend does not support EXTEND;
-- Inkling: the triton backend rejects EXTEND capture, and fa3 is not allowed for the model.
+## Unified memory
+
+`--enable-unified-memory` (one KV arena shared by the attention and linear-attention pools) works with SAVE / LOAD
+on an SGLang that carries sgl-project/sglang#54257; other SGLang versions reject the flag under
+`--cuda-graph-persistence` and fall back natively. Pass it on the baseline, SAVE and LOAD alike:
+
+```bash
+SGL_EXTRA_ARGS="--enable-unified-memory" bash serve_qwen3.5-35ba3b.sh tp2            # baseline
+SGL_EXTRA_ARGS="--enable-unified-memory" bash serve_qwen3.5-35ba3b.sh tp2 --save
+SGL_EXTRA_ARGS="--enable-unified-memory" bash serve_qwen3.5-35ba3b.sh tp2 --load
+```
+
+- SAVE records the budget the arena was sized from; LOAD rebuilds the same plan from that record instead of
+  measuring free memory again, so the arena has the same size and position on both sides. Check it in the logs:
+  `KVArena allocated: total_bytes=...` must be equal on SAVE and LOAD.
+- The arena under SAVE / LOAD is slightly smaller than in the baseline (0.2 to 0.5 GB per rank on H100 / H200): the
+  budget comes from the memory that is free after the weights are loaded, and the flags Foundry pins leave a little
+  less of it.
+
+Validated (identical SAVE / LOAD allocation offsets and arena size, outputs equal the baseline): Qwen3.5-35B-A3B TP2
+with the commands above (2x H100), Qwen3.5-2B TP1 / TP2, and Qwen3.5-35B-A3B attention-DP 2 + EP2 with MTP and
+breakable prefill graphs (2x H200).
 
 ## DeepEP v2 (NCCL)
 
@@ -564,7 +588,7 @@ foundry_archive/
 ├── warmup_state.json              # KV-block sizing + MemoryPoolConfig (rank 0's copy)
 └── rank_<N>/
     ├── graph_*.json + .cugraph    # one pair per captured graph
-    ├── warmup_state.json          # per-rank copy (wins on LOAD); also FlashInfer tactics
+    ├── warmup_state.json          # per-rank copy (wins on LOAD)
     ├── graph_manifest.json        # topology groups + template assignments
     ├── fatbin_image_packed.img    # packed CUDA modules
     └── region_layout.json         # per-rank layout: start offset, watermark, live ranges
