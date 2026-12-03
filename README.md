@@ -91,7 +91,7 @@ SGLang TP uses torch symmetric-memory allreduce inside the decode graphs (TP=2/4
 SGLang EP covers DeepEP low-latency (NVSHMEM) and DeepEP v2 (NCCL symmetric
 windows). Every SGLang configuration is validated with the full decode-graph set
 (batch sizes 1..256) for restore time, per-token latency and greedy-output
-equality against unmodified SGLang; see [`recipe/sglang/README.md`](recipe/sglang/README.md#validation).
+equality against unmodified SGLang; see [`docs/sglang/validated-configs.md`](docs/sglang/validated-configs.md).
 
 The SGLang adapter is part of upstream SGLang ([sgl-project/sglang#42254](https://github.com/sgl-project/sglang/pull/42254)): SGLang declares Foundry as an optional dependency (`sglang[foundry]`) and calls it through its in-tree adapter when `--cuda-graph-persistence` is set. No fork is needed. See the [SGLang recipe](recipe/sglang/README.md) for the supported versions.
 
@@ -111,10 +111,6 @@ latency matches the captured graphs within run-to-run noise
 ([`docs/pdl-edge-batching.md`](docs/pdl-edge-batching.md)). Greedy completions
 are identical to unmodified SGLang for dense TP and within SGLang's own
 run-to-run nondeterminism for MoE.
-
-## Roadmap
-
-See [ROADMAP.md](ROADMAP.md) for the full development plan and progress.
 
 ## Requirements
 
