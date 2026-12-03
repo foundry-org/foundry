@@ -65,7 +65,10 @@ Without `--save`/`--load` a script runs plain SGLang (the baseline). `SGL_EXTRA_
 appends extra `sglang serve` flags verbatim, e.g.
 `SGL_EXTRA_ARGS="--cuda-graph-backend-prefill disabled"` to give a baseline the same
 prefill-graph policy as a foundry LOAD that persists no prefill graphs (the default).
-Every script passes `--skip-server-warmup`, so `/health` answers without SGLang's warm-up request.
+Every script passes `--skip-server-warmup`: SGLang's warm-up request is not needed once the prefill
+graphs are persisted too (see [Prefill CUDA graphs](#prefill-cuda-graphs)), because the first request then
+replays restored graphs for prefill and decode. With prefill graphs disabled (the scripts' default) the
+first request runs its prefill eagerly and pays that first-call cost itself.
 
 A single SAVE pass is enough — SGLang has no startup profile-forward, so there is no
 non-determinism that requires a two-pass save (unlike the vLLM recipe).
