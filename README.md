@@ -97,25 +97,20 @@ The SGLang adapter is part of upstream SGLang ([sgl-project/sglang#42254](https:
 
 ### Performance
 
-SGLang with Qwen3.5-35B-A3B on 2×H100, seconds from launch to the first `/health`.
-Dummy weights, so the times are start-up without the weight read; warm JIT caches;
-Foundry 0.1.0, without buffer-prep optimization: on LOAD, SGLang still prepares the buffers
-of each restored shape one by one (about 1.5 s of the LOAD time with 256 decode graphs, about
-3 s with prefill, verify and draft graphs).
+SGLang with Qwen3.5-35B-A3B on 2×H100: seconds from launch to the first `/health`
+(dummy weights, without buffer-prep optimization).
 
-| Config | Graphs per rank | Capture → restore | SGLang | Foundry LOAD | LOAD from a process image |
-|---|---|---:|---:|---:|---:|
-| TP=2 | 256 decode | 43.5 → 1.1 s | 64.5 s | 23.7 s | 13.0 s |
-| EP=2 (DP attention, DeepEP) | 256 decode | 40.6 → 1.0 s | 62.8 s | 24.8 s | 13.0 s |
-| TP=2, unified memory | 256 decode | 43.7 → 1.1 s | 65.0 s | 23.2 s | 12.9 s |
-| TP=2, breakable prefill, MTP draft | 5 prefill + 48 verify; draft 5 + 48 + 48 | 13.7 → 0.3 s | 35.0 s | 24.0 s | 15.1 s |
-| EP=2, breakable prefill, MTP draft | 3 prefill + 128 verify; draft 3 + 128 + 128 | 28.8 → 0.7 s | 49.8 s | 25.6 s | 15.8 s |
+| Config | SGLang | Foundry LOAD | Foundry LOAD + CRIU |
+|---|---:|---:|---:|
+| TP=2, 256 decode graphs | 64.5 s | 23.7 s | 13.0 s |
+| EP=2 (DeepEP), 256 decode graphs | 62.8 s | 24.8 s | 13.0 s |
+| TP=2, unified memory | 65.0 s | 23.2 s | 12.9 s |
+| TP=2, breakable prefill, MTP draft | 35.0 s | 24.0 s | 15.1 s |
+| EP=2, breakable prefill, MTP draft | 49.8 s | 25.6 s | 15.8 s |
 
-"LOAD from a process image" restores the server processes from a CRIU image taken
-before the scheduler processes open the GPU driver, then runs the same LOAD; the time is from
-`criu restore` to `/health` (median of 3 to 6 restores). It is experimental: it needs
-the checkpoint stop point of
-[sgl-project/sglang#54886](https://github.com/sgl-project/sglang/pull/54886).
+The CRIU column restores the server processes from an image taken before the
+scheduler processes open the GPU driver, then runs the same LOAD (experimental,
+[sgl-project/sglang#54886](https://github.com/sgl-project/sglang/pull/54886)).
 
 Restored graphs keep their programmatic-dependent-launch edges, so per-token
 latency matches the captured graphs within run-to-run noise
