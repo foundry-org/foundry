@@ -13,7 +13,7 @@ The adapter is part of upstream SGLang (sgl-project/sglang#42254); no fork is ne
 | Component | Version | Notes |
 |---|---|---|
 | SGLang | upstream SGLang (adapter `sglang.srt.utils.foundry_adapter`) | Requires Foundry integration API **2.x** with the minor its adapter asks for (`FOUNDRY_INTEGRATION_API_MIN_MINOR`); without `--cuda-graph-persistence` every Foundry call site is a no-op. |
-| Foundry | `foundry-core 0.1.0rc5` (this tree: `INTEGRATION_API_VERSION = (2, 6)`) | `pip install "sglang[foundry]"`, or `pip install -e .` from this repo. Wheels after 0.1.0rc5 require torch >= 2.14 with the wheel's CUDA major (SGLang pins torch 2.14.1 / cu130); 0.1.0rc5 and earlier wheels match one torch/CUDA pair (see the top-level README). |
+| Foundry | `foundry-core 0.1.0` (`INTEGRATION_API_VERSION = (2, 6)`) | `pip install "sglang[foundry]"`, or `pip install -e .` from this repo. Wheels from 0.1.0 require torch >= 2.14 with the wheel's CUDA major (SGLang pins torch 2.14.1 / cu130); 0.1.0rc5 and earlier wheels match one torch/CUDA pair (see the top-level README). |
 
 All scripts share one `foundry.toml` (`workspace_root = "foundry_archive"`); its `mode`
 key, if present, is ignored — the flag's mode wins. Pick a script for your model +
@@ -177,7 +177,7 @@ pip install "sglang[foundry]"
 # pushd foundry && pip install -e . --no-build-isolation && popd
 ```
 
-Wheels after 0.1.0rc5 require `torch>=2.14` and load on any later torch of their CUDA major. For
+Wheels from 0.1.0 require `torch>=2.14` and load on any later torch of their CUDA major. For
 another CUDA major, add its index, e.g. `--extra-index-url https://foundry-org.github.io/foundry/whl/cu128/`.
 
 Foundry uses Boost header-only, so neither install needs a Boost runtime library or an
@@ -363,6 +363,8 @@ Where a script sets `--cuda-graph-backend-prefill disabled` itself, `SGL_EXTRA_A
 - A LOAD of an archive saved with another prefill backend or bucket list is refused: re-SAVE with the flags LOAD uses.
 - Graph dedup (`SGLANG_ENABLE_CUDA_GRAPH_DEDUP`) is not supported together with persisted breakable graphs; keep it
   at `0`.
+- The `ep2` recipe with the MTP draft needs `MAXBS=128`: with 256 the capture exceeds DeepEP's per-rank dispatch
+  limit (`SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK`) and fails in plain SGLang too.
 
 Validated with breakable prefill graphs on 2x H100 / 2x H200 (real weights; identical SAVE / LOAD allocation offsets,
 outputs equal native): Qwen3-1.7B with the fa3, fa4, trtllm_mha and flashinfer attention backends; Qwen3-30B-A3B-FP8

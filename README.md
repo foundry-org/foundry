@@ -97,14 +97,23 @@ The SGLang adapter is part of upstream SGLang ([sgl-project/sglang#42254](https:
 
 ### Performance
 
-SGLang on 8×H100 (2 GPUs per run), all 256 decode graphs captured or restored,
-prefill graphs off on both sides, median TPOT of restored vs unmodified SGLang:
+SGLang with Qwen3.5-35B-A3B on 2×H100, seconds from launch to the first `/health`.
+Dummy weights, so the times are start-up without the weight read; warm JIT caches;
+Foundry 0.1.0.
 
-| Config | Model | Capture | Restore | Init to `/health`: SGLang → foundry LOAD | TPOT delta (bs 1 / 8 / 32 / 128) |
-|---|---|---:|---:|---:|---|
-| TP=2 (symm-mem) | Qwen3-32B | 26.7 s | 3.5 s | 63 s → 41 s | -0.4 / -0.3 / +0.0 / -0.7 % |
-| EP=2 (DeepEP LL) | Qwen3-30B-A3B | 38.0 s | 2.5 s | 75 s → 45 s | -0.0 / -0.0 / +0.1 / +0.6 % |
-| EP=2 (DeepEP v2, NCCL) | Qwen3-30B-A3B-FP8 | 56 s | 2.1 s | 93 s → 45 s | +0.0 / +0.0 / +0.2 / +0.2 % |
+| Config | Graphs per rank | Capture → restore | SGLang | Foundry LOAD | LOAD from a process image |
+|---|---|---:|---:|---:|---:|
+| TP=2 | 256 decode | 43.5 → 1.1 s | 64.5 s | 23.7 s | 13.0 s |
+| EP=2 (DP attention, DeepEP) | 256 decode | 40.6 → 1.0 s | 62.8 s | 24.8 s | 13.0 s |
+| TP=2, unified memory | 256 decode | 43.7 → 1.1 s | 65.0 s | 23.2 s | 12.9 s |
+| TP=2, breakable prefill, MTP draft | 5 prefill + 48 verify; draft 5 + 48 + 48 | 13.7 → 0.3 s | 35.0 s | 24.0 s | 15.1 s |
+| EP=2, breakable prefill, MTP draft | 3 prefill + 128 verify; draft 3 + 128 + 128 | 28.8 → 0.7 s | 49.8 s | 25.6 s | 15.8 s |
+
+"LOAD from a process image" restores the server processes from a CRIU image taken
+before the scheduler processes open the GPU driver, then runs the same LOAD; the time is from
+`criu restore` to `/health` (median of 3 to 6 restores). It is experimental: it needs
+the checkpoint stop point of
+[sgl-project/sglang#54886](https://github.com/sgl-project/sglang/pull/54886).
 
 Restored graphs keep their programmatic-dependent-launch edges, so per-token
 latency matches the captured graphs within run-to-run noise
@@ -123,18 +132,18 @@ run-to-run nondeterminism for MoE.
 ## Installation
 
 Prebuilt wheels are published as **`foundry-core`** (the import name is
-`foundry`). From the release after 0.1.0rc5: one wheel per CUDA major for every
+`foundry`). From 0.1.0: one wheel per CUDA major for every
 CPython >= 3.10, requiring `torch>=2.14`. Install torch first (pip would
 otherwise resolve it from PyPI's default build):
 
 | foundry-core | torch | index | CPython | Platform |
 |---|---|---|---|---|
-| next release | >= 2.14, cu13x | PyPI, `whl/cu130/` | >= 3.10 | manylinux_2_28 x86_64 |
+| 0.1.0 and later | >= 2.14, cu13x | PyPI, `whl/cu130/` | >= 3.10 | manylinux_2_28 x86_64 |
 | 0.1.0rc2-0.1.0rc5 | `==2.14.1` (cu130) / `==2.13.0` (cu130) | PyPI / `whl/cu130/torch2.13/` | 3.10-3.13 | manylinux_2_28 x86_64 |
 
 ```bash
 pip install "torch==2.14.1" --index-url https://download.pytorch.org/whl/cu130
-pip install "foundry-core>=0.1.0rc5,<0.2"
+pip install "foundry-core>=0.1.0,<0.2"
 python -c "import foundry; print(foundry.__version__)"
 ```
 
