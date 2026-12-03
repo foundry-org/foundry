@@ -596,6 +596,13 @@ foundry_archive/
 
 For DP / EP each rank gets its own `rank_<N>/`.
 
+**Moving an archive to another machine:** move `SGLANG_CACHE_DIR` with it. The archive holds the
+graphs, not the JIT kernel caches or the FlashInfer tuned tactics, which stay in SGLang's
+cache. Without the caches LOAD rebuilds the eager kernels on first use; without a rank's
+tactics file LOAD logs a warning and that rank's eager kernels (for example an eager prefill)
+run FlashInfer's default tactics, so outputs can differ from a tuned native start. The
+restored graphs keep the tactics captured at SAVE either way.
+
 **Archive format note (LOAD template build).** A `.cugraph` written by the current SAVE carries the header flag
 `FLAG_COMPLETE_KERNEL_ATTRS` when it holds every kernel-node attribute the JSON records (per-node programmatic stream
 serialization and device-updatable live in spare node-table space; an access-policy window, or those attributes in the
