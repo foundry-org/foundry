@@ -1,4 +1,11 @@
 {
+ "foundry_core-0.1.0-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl": {
+  "cuda": "cu130",
+  "sha256": "e11116b3372d821bc519b207ac4b7c95e4f07f5f7a9bf9ed56f778be468a4e29",
+  "torch": "",
+  "url": "https://github.com/foundry-org/foundry/releases/download/v0.1.0/foundry_core-0.1.0-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+  "version": "0.1.0"
+ },
  "foundry_core-0.1.0rc2+cu130.torch2.13-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl": {
   "cuda": "cu130",
   "sha256": "0f570bd16edf6a66befcf3046efd6cc933db94a63c37d73694ff796737df1ad0",
