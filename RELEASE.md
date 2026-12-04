@@ -1,9 +1,81 @@
-# Foundry 0.1.0rc5
+# Foundry 0.1.0
+
+First release of the 0.1 line. Against 0.1.0rc5: one wheel for every CPython and
+every torch >= 2.14, exact RNG on LOAD, FlashInfer tactics without tuning under
+persistence, and persisted breakable prefill graphs (SGLang integration API 2.6).
+
+## Highlights
+
+- **One wheel per CUDA major.** `foundry.ops` is built on the LibTorch Stable
+  ABI (target torch 2.14) and registers torch custom ops instead of a pybind11
+  module, so the wheel is `py3-none`: it loads on every CPython >= 3.10 and on
+  torch 2.14 and every later torch of the same CUDA major. torch 2.13 is no
+  longer supported.
+- **RNG state in a Foundry MemPool.** torch's capture RNG state is allocated
+  from a pool Foundry places, so LOAD allocates nothing for RNG and in-graph
+  random ops replay with the state SAVE recorded. A capture whose RNG use
+  cannot be routed falls back natively.
+- **FlashInfer tactics without tuning under persistence** (API 2.5). SAVE
+  captures with the tuned tactics a plain SGLang start stored (FlashInfer's
+  managed store or the per-rank file); no tuning pass runs inside SAVE or LOAD.
+  A missing tactic in a decode-type scope is a logged native fallback (the
+  plain start tunes it; SAVE again); in a prefill scope the graph keeps
+  FlashInfer's default tactic, as a native start does. The archive holds no
+  tactics: restored graphs keep the tactic fixed at capture, and LOAD installs
+  the per-rank file for eager kernels when it exists.
+- **Breakable prefill graphs are persisted** (API 2.6): the graph segments are
+  archived and restored, the breaks between them (attention, DeepEP
+  all-to-all) run eagerly, and LOAD runs no forward. Validated with the fa3,
+  fa4, trtllm_mha and flashinfer attention backends, with MTP / EAGLE3 drafts,
+  TP2, EP2 with DeepEP and TP2 + EP2.
+- **Default archive directory.** Without a configured workspace the archive
+  goes under `$SGLANG_CACHE_DIR/foundry/archive/<key>`, keyed by the
+  deployment identity.
+- **Smaller fixes.** The invalid-archive marker is written atomically; an empty
+  capture is refused only when its record window allocated.
+- **Recipes and docs.** The SGLang recipes pass `--skip-server-warmup`; new
+  recipe sections for prefill graphs and unified memory; the SGLang docs are
+  rewritten against the current code.
+
+## Validation
+
+2x H100 (driver 580.126.20, torch 2.14.1 / cu130, FlashInfer 0.7.5.post1),
+2026-12-02 to 2026-12-04:
+
+- SGLang main (4a8d6c4701) CI tests of `--cuda-graph-persistence`, run as CI
+  runs them with a wheel built from this tree: adapter unit test, 1-GPU,
+  2-GPU (TP2, EP2, TP2 + EP2) and nightly end-to-end files, 32 passed.
+- Foundry unit, core, SGLang, multi-GPU and end-to-end suites green.
+- SAVE and LOAD allocation offsets equal on every rank and outputs equal to
+  native on: Qwen3-1.7B (four attention backends), Qwen3.5-2B TP1 / TP2,
+  nvidia/Llama-3.1-8B-Instruct-FP8 TP1 / TP2 (tuned tactics),
+  Qwen3-30B-A3B-FP8 TP2, EP2 + DeepEP and TP2 + EP2, Qwen3.5-35B-A3B TP2,
+  EP2, with MTP, with breakable prefill and with unified memory.
+- Start-up times: see the Performance table in `README.md`.
+
+## Upgrading
+
+- **Save again.** Archives written by a release candidate must be saved again with
+  0.1.0.
+- torch >= 2.14 is required. Install torch first; the wheel declares
+  `torch>=2.14` without an upper bound.
+- The integration API is (2, 6). An SGLang whose adapter asks for 2.4 keeps
+  working: FlashInfer autotune stays pinned off and prefill graphs are `full`
+  or `disabled`, as with rc5. Tuned tactics need an SGLang that passes its
+  tactics location (API 2.5), breakable prefill graphs one whose breakable
+  backend hands its capture to Foundry (API 2.6).
+- `warmup_state.json` no longer carries FlashInfer tactics. When moving an
+  archive to another machine, move `SGLANG_CACHE_DIR` with it.
+- `scratch_space_size` in the Foundry TOML is ignored (logged).
+
+## Previous Releases
+
+## Foundry 0.1.0rc5
 
 Fifth release candidate of 0.1.0 (same wheel pairs and index layout as rc2).
 A small release for the SGLang `--cuda-graph-persistence` review round.
 
-## Highlights
+### Highlights
 
 - **Default `region_size` is 512GB** (was 64GB). The region is an address-space
   reservation; memory is mapped per allocation, so the larger default costs
@@ -21,7 +93,7 @@ A small release for the SGLang `--cuda-graph-persistence` review round.
   and draft run the decode runner in target-verify mode). DSPARK's sampling
   draft needs `SGLANG_DSPARK_USE_GREEDY_DRAFT=1`.
 
-## Validation
+### Validation
 
 2x H100 (driver 580.126.20, torch 2.14.1 / cu130), 2026-11-16/17, SGLang
 `foundry-dep` (0c37a23905) and its rebase onto upstream main (df5a1178aa),
@@ -32,15 +104,13 @@ v2 + EAGLE3: SAVE and LOAD allocation offsets equal on every rank and equal to
 rc4's, LOAD logprobs identical to native (sequential check); the three
 failures above provoked, each with its message and a scheduler exit.
 
-## Upgrading
+### Upgrading
 
 - A TOML without `region_size` now reserves 512GB of address space per
   scheduler; an explicit `region_size` is unchanged.
 - An engine that rc4 kept running after the region overflowed or could not be
   reserved now exits with the messages above.
 - The integration API stays (2, 4).
-
-## Previous Releases
 
 ## Foundry 0.1.0rc4
 
