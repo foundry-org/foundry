@@ -1,51 +1,39 @@
 # SGLang Save / Load Workflow
 
-## Serve scripts
+SAVE captures the graphs once and writes the archive; LOAD restores them instead of capturing. Both run `sglang serve` with the same model, flags, environment and GPU type.
 
-Key knobs (1.7B example):
+## Commands
+
+Foundry is switched on by SGLang's own flags; the recipe scripts append them for `--save` / `--load` and run plain SGLang without a mode:
 
 ```bash
-MODEL_NAME="Qwen/Qwen3-1.7B"
-HOST="0.0.0.0"
-PORT=12000
-MEM_FRACTION_STATIC=0.6
-
-# No LD_PRELOAD / PYTHONPATH here: sglang (with the Foundry adapter) and foundry
-# (sglang[foundry]) are pip-installed in one venv, and Foundry sets LD_PRELOAD
-# around every worker at spawn time (libcuda_hook.so auto-detected).
-
-# Foundry is switched on by sglang's own flags; the mode is the flag's, not the TOML's.
-sglang serve \
-    --model-path "$MODEL_NAME" \
-    --trust-remote-code \
-    --host "$HOST" --port "$PORT" \
-    --tp-size 1 \
-    --mem-fraction-static "$MEM_FRACTION_STATIC" \
-    --disable-radix-cache \
-    --attention-backend flashinfer \
-    --cuda-graph-max-bs-decode 512 \
-    --cuda-graph-persistence save \
-    --cuda-graph-persistence-config recipe/sglang/foundry.toml
+sglang serve --model-path Qwen/Qwen3-1.7B --cuda-graph-persistence save   # first start
+sglang serve --model-path Qwen/Qwen3-1.7B --cuda-graph-persistence load   # later starts
 ```
 
-The recipe scripts are exactly this shape: `--save` / `--load` appends the two
-`--cuda-graph-persistence` arguments above, no mode runs plain SGLang. If Foundry is not
-installed (or its integration API major mismatches), SGLang stops at startup with the
-reason instead of running natively; see
-[`recipe/sglang/README.md`](../../recipe/sglang/README.md#activation---cuda-graph-persistence).
+`--cuda-graph-persistence-config <toml>` is optional. Without it the archive is `$SGLANG_CACHE_DIR/foundry/archive/<key>` (the key, listed in `key.json`, covers the model, dtype, quantization, MoE runner backend, parallel sizes and versions). Foundry must be installed (`pip install "sglang[foundry]"`); otherwise SGLang stops at startup with an install hint. To check an install before serving:
 
-On SAVE / LOAD, Foundry's resolution steps pin the configs that select unreplayable state
-(NCCL registration / cuMem / NVLS, DeepGEMM precompile, and the rest) and stop the launch
-if one was set to the contrary ([`overview.md`](overview.md#what-foundry-pins-and-why));
-the multi-GPU scripts pass the collective flags (`--disable-custom-all-reduce --enable-torch-symm-mem`)
-in every mode so baseline, SAVE and LOAD capture the same graph set, and all scripts source `set_env.sh`.
+```bash
+python -P -m foundry.integration.sglang.preflight --toml recipe/sglang/foundry.toml --save   # or --load
+```
 
-`--cuda-graph-max-bs-decode 512` is the closest analogue to vLLM's `--max-num-seqs 512` — it drives `capture_bs` to span a similar range of decode batch sizes (52 batch sizes from 1 → 512).
+The recipe scripts (`recipe/sglang/serve_*.sh`) pass the model and topology flags and source `set_env.sh`; see [`recipe/sglang/README.md`](../../recipe/sglang/README.md) for each script. The single-GPU script:
 
-## TOML configs
+```bash
+sglang serve --skip-server-warmup \
+  --model-path Qwen/Qwen3-1.7B \
+  --trust-remote-code --host 0.0.0.0 --port 12000 \
+  --tp-size 1 --mem-fraction-static 0.6 --disable-radix-cache \
+  --attention-backend flashinfer --cuda-graph-max-bs-decode 512 \
+  --cuda-graph-persistence save \
+  --cuda-graph-persistence-config recipe/sglang/foundry.toml
+```
 
-One shared `recipe/sglang/foundry.toml` for SAVE and LOAD (the mode comes from
-`--cuda-graph-persistence`; a `mode` key in the TOML is ignored on that route):
+`--cuda-graph-max-bs-decode` drives the decode batch-size list that is captured. Multi-GPU scripts also pass `--disable-custom-all-reduce --enable-torch-symm-mem` in every mode so a baseline, SAVE and LOAD capture the same graph set. Foundry pins the configs that select state a restored graph cannot replay; see [`overview.md`](overview.md#what-foundry-pins-and-why).
+
+### TOML
+
+One shared file, `recipe/sglang/foundry.toml`, for SAVE and LOAD (the flag's mode replaces a `mode` key):
 
 ```toml
 base_addr = 0x600000000000
@@ -53,135 +41,131 @@ region_size = "256GB"
 workspace_root = "foundry_archive"
 ```
 
-See [`memory-lifecycle.md`](memory-lifecycle.md) for the field semantics.
+`workspace_root` is the archive directory (relative to the launch directory), `base_addr` / `region_size` the address range of the VMM region (default `512GB`). Optional keys: `nvshmem_host_path`, `verbs_udev_wait_shim_path`, `hook_library_path`, `graph_templates`. See [`memory-lifecycle.md`](memory-lifecycle.md) for the region.
 
-## Run sequence
+### Run sequence
 
 ```bash
-cd /path/to/foundry/recipe/sglang
+cd recipe/sglang
+rm -rf foundry_archive                       # clean any prior archive
 
-# 1. Clean any prior workspace
-rm -rf foundry_archive
+bash serve_qwen3-mini.sh --save              # wait for "Application startup complete", then SIGTERM
+bash serve_qwen3-mini.sh --load              # leave running
 
-# 2. SAVE
-bash serve_qwen3-mini.sh --save
-# wait for "Application startup complete", then Ctrl-C / SIGTERM
-
-# 3. LOAD
-bash serve_qwen3-mini.sh --load
-# wait for "Application startup complete"
-
-# 4. Query
 curl -s http://0.0.0.0:12000/v1/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"Qwen/Qwen3-1.7B","prompt":"The capital of France is",
        "max_tokens":12,"temperature":0}'
 ```
 
-For Qwen3-1.7B, expected output:
+Warm the JIT caches (Triton, DeepGEMM, FlashInfer) once per machine and model before the first SAVE by running the script without a mode, as described in the recipe README. One SAVE is enough; there is no second pass. Remove the archive before a SAVE of another model or topology: one `workspace_root` holds one archive. An archive whose `capture_loop_version` differs from the code's is refused at LOAD; re-SAVE with the version you load with.
 
+Multi-GPU example (Qwen3.5-35B-A3B, TP2):
+
+```bash
+rm -rf foundry_archive
+bash serve_qwen3.5-35ba3b.sh tp2 --save
+bash serve_qwen3.5-35ba3b.sh tp2 --load
 ```
-" Paris. The capital of the United States is Washington, D"
-```
 
-A single SAVE pass is sufficient. SGLang does not run a profile-forward at startup (only `_profile_available_bytes` samples free GPU memory), so there is no allocation non-determinism that a second SAVE pass would need to mask.
-
-## Per-rank workspace layout
+## Archive layout
 
 ```
 foundry_archive/
-  warmup_state.json                       # shared copy (first rank to write it); MemoryPoolConfig + final_alloc_offset
-  rank_0/
-    warmup_state.json                     # per-rank (wins on LOAD): MemoryPoolConfig, context overrides, final_alloc_offset, FlashInfer tactics
-    decode_graphs.json                    # decode-type scope kinds in capture order + output structures
-    prefill_graphs.json                   # prefill graphs on: request slots, DP-gather flag, output structures
-    graph_{0..N-1}_FULL_t{bs}_r{bs}_UX_pcN.json       # one per captured graph
-    graph_{0..N-1}_FULL_t{bs}_r{bs}_UX_pcN.cugraph    # binary cuGraph blob
-    graph_manifest.json                   # topology groups for template + on-demand linking
-    region_layout.json                    # per-rank layout: start offset, watermark, live ranges
-    fatbin_image_packed.img               # packed kernel fatbins
-    fatbin_entrypoint_packed.txt          # fatbin entry-point index
+  key.json                                  # only with the default location: what the key covers
+  warmup_state.json                         # shared copy: MemoryPoolConfig, context overrides, final_alloc_offset
+  invalid.json                              # only when SAVE fell back to native capture
+  rank_0/                                   # one directory per rank (rank_1, ...)
+    warmup_state.json                       # per rank (wins on LOAD)
+    graph_<i>_FULL_t<bs>_r<bs>_UX_pcN.json  # one per decode graph, i = SAVE order
+    graph_<i>_FULL_t<bs>_r<bs>_UX_pcN.cugraph  # binary graph blob
+    graph_manifest.json                     # topology groups for template + on-demand linking
+    region_layout.json                      # start offset, final_alloc_offset, live ranges, capture_loop_version
+    decode_graphs.json                      # decode-type scope kinds in capture order, output structures
+    fatbin_image_packed.img                 # packed kernel binaries
+    fatbin_entrypoint_packed.txt            # their entry-point index
 ```
 
-Filename scheme (defined in `graph_ops._graph_filename`):
+Other graph files, written when the configuration has them (names from `graph_ops.py`, `breakable_ops.py`):
 
-```
-graph_{state.capture_index}_FULL_t{bs}_r{bs}_UX_pcN.json
-```
+| Graphs | File name | Record |
+|---|---|---|
+| decode-type scope other than the plain target decode (speculative decoding) | `graph_<i>_DECODE-<kind>_t<size>_UX_pcN[_v<variant>].json` | `decode_graphs.json` |
+| full prefill | `graph_<i>_PREFILL_t<tokens>_r<slots>_UX_pc<chunks>.json` | `prefill_graphs.json` |
+| breakable prefill (one file per segment) | `graph_<i>_BCG<scope>_t<tokens>_s<segment>_UX_pc<chunks>.json` | `breakable_graphs.json` (`breakable_graphs_<scope>.json` for scope > 0) |
 
-`state.capture_index` increments per `save_graph` call so files sort in SAVE-time order. `_GRAPH_FILENAME_RE` in `graph_ops.py` parses them on LOAD. Other decode-type scopes (EAGLE / EAGLE3) and prefill graphs use `graph_{i}_DECODE-{kind}_t{size}_UX_pcN[_v{variant}].json` and `graph_{i}_PREFILL_t{tokens}_r{slots}_UX_pc{chunks}.json`.
-
-**Archive format note (LOAD template build).** A `.cugraph` written by the current SAVE carries the header flag
-`FLAG_COMPLETE_KERNEL_ATTRS` when it holds every kernel-node attribute the JSON records (per-node programmatic stream
-serialization and device-updatable live in spare node-table space; an access-policy window, or those attributes in the
-common set, leave the flag unset). LOAD then builds each template's graph from the binary node table only; without the flag it builds from the JSON copy.
+Each graph has a `.cugraph` beside its `.json`. The index `<i>` increments per saved graph, so files sort in SAVE order. FlashInfer tactics are not part of the archive.
 
 ## Expected logs
 
-SAVE (success):
+Real lines from Qwen3.5-35B-A3B TP2 on 2x H100 (dummy weights, `--cuda-graph-max-bs-decode 256 --disable-cuda-graph-padding`, prefill graphs disabled); rank 1 repeats rank 0's lines.
+
+### Activation and pins
+
+The launcher prints the env pins, then each process says it is active:
 
 ```
-[Foundry] SGLang graph persistence active: mode=save workspace=foundry_archive_qwen_1.7b
-[Foundry] SGLang rank=0 (tp_rank=0 pp_rank=0 dp_rank=… replica=0 attention_dp=False) workspace_dir=foundry_archive_qwen_1.7b/rank_0
-[Foundry] SGLang graph extension setup completed in 0.x s (binary restore 0.000 s, region reserve …, cuBLAS handle …)
-[Foundry] Saved SGLang warmup state to foundry_archive_qwen_1.7b/rank_0/warmup_state.json
-[Foundry] SGLang layout start offset=…
-…
-[Foundry] Saved SGLang CUDA graph graph_0_FULL_t512_r512_UX_pcN.json key=512
-…
-[Foundry] Saved SGLang CUDA graph graph_51_FULL_t1_r1_UX_pcN.json key=1
-[foundry] Saved graph_manifest.json (templates=on): 9 topology groups (9 templates, 43 on-demand, 43 stripped)
-[Foundry] SAVE packed the recorded binaries in … ms
-[Foundry] SGLang region layout: … live ranges (… MB) in the region, …
-[Foundry] Saved SGLang warmup state to foundry_archive_qwen_1.7b/warmup_state.json
-[Foundry] SGLang final_alloc_offset=22785556480
-…
+[Foundry] pin: NCCL_GRAPH_REGISTER=0 (was unset): NCCL registers the user buffers of graph-captured collectives on the host at capture time; a restored graph replays the kernels without the registration
+[Foundry] SGLang graph persistence active: mode=save workspace=foundry_archive
+[Foundry] cuda graph persistence active: pid=<pid> mode=save config=<path>/foundry.toml
+[Foundry] pin: disable_custom_all_reduce=True (as given): custom all-reduce (v1 and v2) registers the graphs' buffers over CUDA IPC when graph_capture() exits, outside the recorded region
+[Foundry] pin: cuda_graph_backend_decode='full' (was None)
+[Foundry] pin: NCCL_CUMEM_ENABLE=0 (was unset): NCCL's cuMem buffers (P2P, NVLS) are mapped with driver flags Foundry's VMM region does not carry; the plain allocator keeps them at deterministic offsets
+```
+
+No activation line means the flag was not passed (SGLang ran natively). The full set of pin lines is in the table in [`overview.md`](overview.md#what-foundry-pins-and-why).
+
+### SAVE
+
+```
+[TP0] [Foundry] SGLang rank=0 (tp_rank=0 pp_rank=0 dp_rank=None replica=0 attention_dp=False) workspace_dir=foundry_archive/rank_0
+[TP0] [Foundry] SGLang graph extension setup completed in 0.005 s (binary restore 0.000 s, region reserve 0.001 s, cuBLAS handle 0.003 s)
+[TP0] [Foundry] SGLang alloc_offset[before_memory_pool_config]=36846960640 (35140.00 MB) free=45429 MB
+[TP0] [Foundry] Saved SGLang warmup state to foundry_archive/rank_0/warmup_state.json
+[TP0] [Foundry] SGLang collective connections bootstrapped in 0.208s: tp:0(ws=2) + WORLD(ws=2)
+[TP0] [Foundry] SGLang lazy runtimes bootstrapped in 0.000s
+[TP0] [Foundry] SGLang layout start offset=69677875200
+[TP0] [Foundry] Saved SGLang CUDA graph graph_0_FULL_t256_r256_UX_pcN.json key=ShapeKey(size=256, variant_label=None, attention_variant=None, logits_variant=None)
+...
+[TP0] [Foundry] SGLang alloc_offset[save_after_target_decode_capture]=70120374272 (66872.00 MB) free=12921 MB
+[foundry] Saved graph_manifest.json (templates=on): 118 topology groups (118 templates, 138 on-demand, 138 stripped)
+[TP0] [Foundry] SAVE packed the recorded binaries in 98.3 ms
+[TP0] [Foundry] SGLang region layout: 548 live ranges (65522 MB) in the region, 422 MB of them above the layout start; span to the watermark 422 MB
+[TP0] [Foundry] SGLang final_alloc_offset=70120374272
+[TP0] [Foundry] init summary: cuda-graph persistence save, 256 graphs saved (foundry_archive/rank_0)
 INFO:     Application startup complete.
 ```
 
-LOAD (success):
+Graphs are captured shape by shape in SGLang's own capture loop (`Capturing batches` progress bar); each saved graph logs one `Saved SGLang CUDA graph` line. With breakable prefill graphs each shape logs, for example, `[Foundry] Saved SGLang breakable prefill graph t=1024 pc=0: 41 segments (0 empty), 40 breaks, 161 tensors`.
+
+### LOAD
 
 ```
-[Foundry] SGLang graph persistence active: mode=load workspace=foundry_archive_qwen_1.7b
-[Foundry] SGLang graph extension setup completed in 0.x s (binary restore …, region reserve …, cuBLAS handle …)
-[Foundry] SGLang reused saved memory pool config (0 context overrides replayed)
-[Foundry] SGLang alloc_offset[before_preallocate]=… (… MB)
-[Foundry] LOAD memory restore: … live ranges (… MB) mapped in … ms
-[Foundry] SGLang alloc_offset[after_preallocate]=… (… MB)
-[foundry] Using graph_manifest.json (9 topology groups)
-[foundry] Phase 1: 52 graphs parsed in 0.x ms (…), 9 topologies, 4 threads, 52 binary + 0 json
-[foundry BUILD] Template 0 (...): N nodes, done in X.X ms
-…
-[foundry] Phase 2: 9 templates + 43 on-demand = 52 graphs built in xx.x ms (…)
-[Foundry] SGLang alloc_offset[before_target_decode_restore]=… (… MB)
-[Foundry] Loaded 52 SGLang graphs in 0.0xs (builds 0.0xs, handover 0.00xs)
-[Foundry] SGLang decode capture loop on LOAD: 0.xs (52 shapes, restore 0.0xs, per-shape prep 0.xs)
-[Foundry] SGLang alloc_offset[after_load_target_decode_graphs]=22785556480 (… MB)
-[Foundry] SGLang alloc_offset[after_load_all_graphs]=22785556480 (… MB)
-…
+[Foundry] SGLang graph persistence active: mode=load workspace=foundry_archive
+[TP0] [Foundry] SGLang graph extension setup completed in 0.217 s (binary restore 0.212 s, region reserve 0.001 s, cuBLAS handle 0.003 s)
+[foundry] exec pool prewarm: 256 graphs, 261309 nodes, 1997.8 ms (read 127.3, build 335.4, instantiate 1323.7); start 1796274297.900 end 1796274299.898 (epoch s); device free 80447 -> 78295 at peak -> 78295 MB after destroy; RSS 1486 -> 4030 -> 4033 MB
+[TP0] [Foundry] SGLang reused saved memory pool config (1 context overrides replayed)
+[TP0] [Foundry] SGLang collective connections bootstrapped in 0.132s: tp:0(ws=2) + WORLD(ws=2)
+[TP0] [Foundry] SGLang alloc_offset[before_preallocate]=69677875200 (66450.00 MB) free=12409 MB
+[TP0] [Foundry] LOAD memory restore: 13 live ranges (422 MB) mapped in 0.6 ms
+[TP0] [Foundry] SGLang alloc_offset[after_preallocate]=69677875200 (66450.00 MB) free=11987 MB
+[foundry] Using graph_manifest.json (118 topology groups)
+[foundry] Phase 1: 256 graphs parsed in 34.4 ms (parse: 27.8, shell: 1.1), 118 topologies, 4 threads, 256 binary + 0 json
+[foundry] Phase 2: 118 templates + 138 on-demand = 256 graphs built in 1123.3 ms (members: 138 execs instantiated, param/attr rewrite 105.1 ms, instantiate 625.8 ms, 290766 attribute calls), pipeline: ...
+[TP0] [Foundry] Loaded 256 SGLang graphs in 1.190s (builds 1.182s, handover 0.008s)
+[TP0] [Foundry] SGLang decode capture loop on LOAD: 1.606s (256 shapes, restore 1.190s, per-shape prep 0.860s)
+[TP0] [Foundry] SGLang alloc_offset[after_load_all_graphs]=70120374272 (66872.00 MB) free=11765 MB
+[TP0] [Foundry] init summary: cuda-graph persistence load, 256 graphs restored (foundry_archive/rank_0)
 INFO:     Application startup complete.
 ```
 
-The `after_load_all_graphs` value **must** equal SAVE's `final_alloc_offset`. If it doesn't, see [`memory-consistency.md`](memory-consistency.md).
-The build lines (`[foundry] Phase 1/2`) come from the background build thread and may interleave with the offset lines.
-The graphs are finished one per shape inside sglang's capture loop. The two timing lines, logged once per runner
-(decode above; the prefill runner logs `Loaded N SGLang prefill graphs in ...` and `SGLang prefill capture loop on
-LOAD: ...` the same way when prefill graphs are on), mean:
+Checks:
 
-- `Loaded N ... in X s`: only Foundry's restore work. `builds` is the time from the start of this runner's restore
-  (the builds being launched) to the last build / instantiate
-  finishing (Phase 1 + Phase 2). `handover` is the part of the per-shape `restore_next_*` calls after the builds
-  finished (allocator replay, output reconstruction). A call's wait for the builds is counted once, in `builds`.
-  X = builds + handover.
-- `capture loop on LOAD: Y s`: the wall time of sglang's own `capture()` on LOAD. `per-shape prep` is Y minus the time
-  spent inside the restore calls: sglang's work around the restores (the run-once kernel `warmup()`, the two
-  `gc.collect()` of `freeze_gc`, and per shape the dummy batch and the attention metadata). The builds run on the
-  background thread while the loop runs, so restore + prep can exceed Y.
+- `after_load_all_graphs` must equal SAVE's `final_alloc_offset` (here 70120374272 on both sides). A mismatch means SAVE and LOAD took different allocation paths; see [`memory-lifecycle.md`](memory-lifecycle.md).
+- `Loaded N ... in X s` is Foundry's restore work only: `builds` is the time until the last build finished (Phase 1 + Phase 2 run on a background thread), `handover` the per-shape allocator replay and output reconstruction after the builds. `capture loop on LOAD: Y s` is the wall time of SGLang's own capture loop; `per-shape prep` is Y minus the time inside restore calls (SGLang's kernel warm-up, GC freeze, dummy batch and attention metadata per shape). The builds overlap the loop, so restore + prep can exceed Y.
+- Every runner logs its own lines. With breakable prefill graphs and MTP speculative decoding (same model, TP2): `Loaded 5 SGLang breakable prefill graphs (205 segments) in 0.006s; capture loop on LOAD 0.780s (per-shape prep 0.773s)`, `Loaded 48 SGLang target_verify graphs in 0.253s (builds 0.251s, handover 0.002s)`, `SGLang target_verify capture loop on LOAD: 0.632s (48 shapes, restore 0.253s, per-shape prep 0.470s)`, then the `draft_decode` and `draft_extend` sets. Full prefill graphs log `Loaded N SGLang prefill graphs in ...` the same way.
+- Every scheduler ends its init with the `init summary` line, or, after a fallback, `[Foundry] init summary: cuda-graph persistence <mode> disabled at <step> (<reason>); graphs captured natively`.
 
-On Qwen3-1.7B (FlashInfer, prefill 8-64 + decode 1-8, one H200) Phase 2 took ~11 ms (prefill) and ~19 ms (decode),
-so the restore is tens of milliseconds per runner, while the loops take ~1.1 s (prefill, which also runs the run-once
-`warmup()`) and ~0.7 s (decode).
+## Failure and fallback
 
-An archive saved by older code (no `capture_loop_version` in `region_layout.json`) is refused at setup, before the
-weights load: `Foundry archive ... has capture_loop_version=None, this code needs 2: re-SAVE with the current code`.
-Re-run SAVE.
+A configuration Foundry cannot persist logs `[Foundry] unsupported at <step>: <reason>; cuda-graph persistence disabled, continuing natively` and starts natively; a SAVE that fell back writes `invalid.json` and its LOAD falls back at `archive`. The steps are listed in [`overview.md`](overview.md#unsupported-configurations-native-fallback). After LOAD starts restoring graphs a failure is an error. A LOAD with the default archive location and no archive there stops with `no archive at <path> ... run --cuda-graph-persistence save with these arguments first`.

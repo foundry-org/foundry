@@ -262,7 +262,7 @@ all-reduce through torch symmetric memory, the same path the TP recipes use; wit
 that all-reduce (NCCL LL kernels do replay from restored graphs; the flag keeps the collective path uniform).
 Communication state that sglang used to build lazily on the first eager forward (the DeepEP buffer, the logits
 all-gather's symmetric-memory state) is built by sglang's own warmup before capture, at the same point on SAVE and
-LOAD; Foundry only checks that it exists (`check_capture_state_prebuilt`); see `docs/sglang/hooks.md`.
+LOAD; Foundry only checks that it exists (`graph_ops.capture_state_unsupported`); see `docs/sglang/hooks.md`.
 
 ## Qwen3.5 and DeepSeek
 

@@ -1,207 +1,123 @@
-# What a CUDA graph needs to be rebuilt in another process: a driver-API checklist against Foundry
+# Driver-API checklist: what a CUDA graph needs to be rebuilt in another process
 
-Branch `sglang-registry` at `6d5bec5` (includes the cluster opt-in fix `8298912`). Local reading only: nothing
-here was compiled or run. File:line refers to `foundry/` in the workspace. Claims about driver behaviour come from
-the CUDA driver API documentation as I know it. They are marked **[doc]** where the code does not show them, and
-**[unverified]** where I could not confirm them from either source.
+The driver side of [graph-state-checklist.md](graph-state-checklist.md): every piece of state a CUDA graph node
+or its function depends on at the driver level, and whether Foundry records, applies and detects it. The SGLang
+side is [graph-state-checklist-sglang.md](graph-state-checklist-sglang.md). Code references are to the Foundry
+repository (`csrc/`, `include/`, `python/foundry/`). Statements about driver behaviour that the code does not
+show are marked **[doc]** (from the CUDA driver API documentation) or **[unverified]**.
 
-Legend for each row:
+Columns: **Rec** = SAVE writes it to the archive; **App** = LOAD applies it before or while it adds the node;
+**Det** = a missing or mismatched item fails loudly instead of silently.
 
-- **Rec**: SAVE writes it to the archive.
-- **App**: LOAD applies it before or while it adds the node.
-- **Det**: a missing or mismatched item fails loudly (at SAVE or at LOAD) rather than silently.
-- **Test**: a test in `foundry/tests` covers it.
+Load paths: **SER** is the serial JSON path (`CUDAGraph::load`); **JT** the JSON template builder
+(`build_graph_from_parsed`); **BT** the binary template builder (`build_template_graph_binary`); **MEM** the
+member rewrite (`prepare_on_demand_graph[_binary]`, applied by `apply_on_demand_updates` before the member's
+own instantiate, or at each switch in exec-share mode); **PW** the exec-pool prewarm graph, which sets no node
+attributes on purpose. See [../graph-templates.md](../graph-templates.md).
 
-The load paths are named explicitly, because a fact that holds on one path is often false on another:
+## 0. Root cause of the function-level class
 
-- **SER**: `CUDAGraph::load`, the serial JSON path. Exposed as `foundry.graph.CUDAGraph.load`
-  (python/foundry/graph.py).
-- **JT**: `build_graph_from_parsed`, the JSON template builder (CUDAGraphParallel.cpp). Used when a graph has
-  no `.cugraph` file or no `FLAG_COMPLETE_KERNEL_ATTRS`.
-- **BT**: `build_template_graph_binary`, the binary template builder (CUDAGraphParallel.cpp).
-- **MEM**: the member rewrite. `prepare_on_demand_graph[_binary]` (CUDAGraphParallel.cpp) prepares it,
-  and `apply_on_demand_updates` (CUDAGraph.cpp) applies it before each member's own `cudaGraphInstantiate`
-  (CUDAGraph.cpp).
-- **PW**: `build_prewarm_graph` (CUDAGraphParallel.cpp). It builds a kernel-only pool-warming graph and sets
-  no node attributes on purpose.
-
-## 0. The root cause of the whole class
-
-On LOAD, the hook passes every module and library load straight through (`skip_fatbin_processing`, set from
-`FOUNDRY_MODE=load` in `init_hook`, and checked in each load hook, e.g. `cuLibraryLoadData`). `load_cuda_modules_and_libraries` (hook.cpp) then loads a second, separate copy of every
-archived binary. Graph nodes resolve to that copy (`query_function_handle`, hook.cpp).
-
-As a result, all per-module and per-function state lives on the copy the process's own eager code uses (cudart's
-registration, or the library's own `cuModuleLoadData`). That state never reaches the functions and module globals the
-rebuilt graph launches:
-
-- `cudaFuncSetAttribute`;
-- `cudaMemcpyToSymbol` / `__device__` and `__constant__` initialisation;
-- `cuFuncSetCacheConfig`;
-- NVSHMEM's device state.
-
-This is true even when the LOAD process runs exactly the same init code as SAVE. So every such item has to be
-recorded and re-applied (or derived) by Foundry itself. Today Foundry does that for four items:
-
-- dynamic smem cap;
-- carveout;
-- the non-portable cluster opt-in, which is derived rather than recorded;
-- NVSHMEM device state (`init_nvshmem_for_loaded_modules`, hook.cpp).
+On LOAD the hook passes every module and library load through and then loads a second, separate copy of every
+archived binary (`load_cuda_modules_and_libraries`, `hook.cpp`). Graph nodes resolve to that copy
+(`query_function_handle`). State the process or a library sets on its own handles never reaches that copy, even
+when LOAD runs exactly the same init code: `cudaFuncSetAttribute`, `cudaMemcpyToSymbol` and `__device__` /
+`__constant__` initialisation, `cuFuncSetCacheConfig`, NVSHMEM's device state. Foundry therefore re-applies
+four items itself: the dynamic shared-memory cap, the carveout, the non-portable cluster opt-in (derived, not
+recorded) and NVSHMEM device state (`init_nvshmem_for_loaded_modules`, called by the SGLang integration at the
+start of each decode, prefill and breakable restore, after SGLang's pre-capture build created the DeepEP
+buffer).
 
 ## 1. Function-level state (CUfunction / CUkernel)
 
-| Item | Rec | App | Det | Test | Notes / code |
-|---|---|---|---|---|---|
-| `MAX_DYNAMIC_SHARED_SIZE_BYTES` (opt-in above 48 KB) | yes: `func_attrs.max_dynamic_shared_size_bytes`, floored at the node's `sharedMemBytes` (CUDAGraph.cpp). BinKernelNode `max_dynamic_shared_size_bytes` | yes, on all paths: `apply_saved_function_attributes` (CUDAGraph.cpp; SER, JT CUDAGraphParallel.cpp, member JSON, binary) plus the per-node `ensure_dynamic_smem_optin` in `add_restored_kernel_node` (CUDAGraph.cpp) and MEM. High-water mark per handle, and on the CUkernel **and** its per-context CUfunction | partly: a failed set is only logged; `cuGraphAddKernelNode` then fails loudly | no unit test; model runs only | Correct design: recording the node's own smem as the cap was an earlier bug (comment) |
-| `PREFERRED_SHARED_MEMORY_CARVEOUT` (function attribute) | yes | yes, `C10_CUDA_DRIVER_CHECK` so fatal on error | yes (fatal) | no | Set on the CUkernel only, not on `cuKernelGetFunction`'s per-context function, unlike smem and the cluster opt-in. ClusterOptIn.h says a per-context function does not inherit the CUkernel's value. Performance hint only |
-| `CLUSTER_SCHEDULING_POLICY_PREFERENCE` (function) | yes | **no**, on purpose (comment: fails with invalid-cluster-size) | n/a | no | Hint only. The node-level attribute of the same name is applied (section 2) |
-| `REQUIRED_CLUSTER_WIDTH/HEIGHT/DEPTH` | yes, binary `required_cluster_*` | not set on the function. Merged into the node's `CLUSTER_DIMENSION` on every path (SER, JT, BT `apply_binary_kernel_attrs`, MEM prep) | yes: `add_kernel_node_cluster_optin` retries from the driver's compiled dims on 912 | `core/test_cluster_optin.py` cases 2-3 | **[doc]** these are settable at runtime when not fixed at compile time (NOT_PERMITTED otherwise). A runtime-set value is recorded and replayed as a node cluster dim, which gives the same launch shape |
-| `NON_PORTABLE_CLUSTER_SIZE_ALLOWED` | no (derived) | yes, all LOAD paths plus MEM, via ClusterOptIn.h `ensure_cluster_size_optin` when the cluster has more than 8 blocks (CUkernel + per-context function + CUfunction) | yes (912 retry and log) | `core/test_cluster_optin.py` 1-5 | **Gap:** non-portable *common* (graph-wide) cluster dims are not opted in (dsv4_cluster_fix.md). They would fail at the batch `cuGraphKernelNodeSetAttribute` (CUDAGraphParallel.cpp) |
-| `cuFuncSetCacheConfig` / `cuCtxSetCacheConfig` (L1/shared preference) | **no** | no | no | no | Performance only. Superseded by the carveout on sm_70+ **[doc]** |
-| `cuFuncSetSharedMemConfig` (bank size) | no | no | no | no | Deprecated, no effect on current GPUs **[doc]** |
-| Read-only attributes (`MAX_THREADS_PER_BLOCK`, `NUM_REGS`, `LOCAL_SIZE_BYTES`, `PTX/BINARY_VERSION`, `CACHE_MODE_CA`, `CLUSTER_SIZE_MUST_BE_SET`) | no | n/a | not compared | no | They follow from the binary, which is identical by hash. They would only matter if LOAD picked different SASS (other GPU or driver; section 5) |
-| CUkernel vs CUfunction semantics (`cuKernelSetAttribute(dev)` vs the per-context function) | n/a | handled for smem and the cluster opt-in (both handles). Carveout sets the CUkernel only | n/a | cluster test only | MEM retries `cuGraphKernelNodeSetParams` with the per-context function when the kern-based call is refused (CUDAGraph.cpp) |
-| Lazy loading (`CUDA_MODULE_LOADING=LAZY`), `cuKernelGetFunction` | not recorded | implicit: the per-context function is created at `cuKernelGetFunction` / node add | failures logged | no | Correctness-neutral as long as attributes are applied to both handles (smem and the opt-in are; the carveout is not) |
-| **Any other `cudaFuncSetAttribute` the capturing process made** (the general class) | **no** | **no** | **no** until the driver refuses the node (912 was this) | no | Foundry derives three attributes instead of snapshotting what was set. See the gap list, item 1 |
+| item | Rec | App | Det |
+|---|---|---|---|
+| `MAX_DYNAMIC_SHARED_SIZE_BYTES` | `func_attrs.max_dynamic_shared_size_bytes`, raised to at least the node's `sharedMemBytes` | every path: `apply_saved_function_attributes` and `ensure_dynamic_smem_optin` before each node add / params update; high-water mark per handle; set on the CUkernel and its per-context CUfunction | a failed set is logged, then the node add fails |
+| `PREFERRED_SHARED_MEMORY_CARVEOUT` (function) | yes | on the handle the node uses (a CUkernel's per-context function does not get it); `FOUNDRY_CU_CHECK`, fatal | fatal |
+| `CLUSTER_SCHEDULING_POLICY_PREFERENCE` (function) | yes | no, on purpose: a hint that fails with an invalid cluster size when it differs from the compiled one; the node attribute is applied | n/a |
+| `REQUIRED_CLUSTER_WIDTH/HEIGHT/DEPTH` | yes | not set on the function; merged with the node's cluster-dimension attribute on every path | `add_kernel_node_cluster_optin` retries from the compiled dims on 912 (`tests/core/test_cluster_optin.py`) |
+| `NON_PORTABLE_CLUSTER_SIZE_ALLOWED` | no, derived | every load path including MEM: `ensure_cluster_size_optin` (`include/ClusterOptIn.h`) when the merged cluster exceeds 8 blocks, on the CUkernel, its per-context function and the CUfunction. The graph-wide common cluster dimension is set with `cuGraphKernelNodeSetAttribute` and gets no opt-in | 912 retry and log |
+| cache config, shared-memory bank config | no | no | no; performance only on sm70+ **[doc]** |
+| read-only attributes (`NUM_REGS`, `MAX_THREADS_PER_BLOCK`, ...) | no | n/a | not compared; they follow from the binary, identical by hash |
+| any other attribute the capturing process set on its own handles | no | no | only when the driver refuses the node |
 
 ## 2. Launch attributes on kernel nodes
 
-The SAVE query is in `analyze_captured_graph` (CUDAGraph.cpp). If the first query
-(`CLUSTER_DIMENSION`) fails, SAVE raises unless `FOUNDRY_ALLOW_ATTR_QUERY_FAILURE=1`, which saves the node with
-`attr_query_available=false` and every other attribute skipped; every tolerated query failure is counted in one
-`[foundry] <json>:` line per graph at save, and LOAD warns once per graph that has such nodes.
+SAVE queries them in `analyze_captured_graph`. A failure of the first query (`CLUSTER_DIMENSION`) raises unless
+`FOUNDRY_ALLOW_ATTR_QUERY_FAILURE=1`, which saves the node with `attr_query_available=false`; tolerated failures
+are counted in one `[foundry] <json>:` line per graph.
 
-| Attribute | Rec (JSON) | Binary node table | Applied: SER / JT / BT / MEM | Notes |
-|---|---|---|---|---|
-| `CLUSTER_DIMENSION` | yes when any dim > 0, an explicit 1x1x1 included | `KNA_CLUSTER_DIM` | yes / yes / yes / yes (MEM first resets to 1x1x1) | In the topology key (with the cluster count per axis) unless `FOUNDRY_TOPOLOGY_KEY_CLUSTER_VALUES=0` |
-| `PREFERRED_CLUSTER_DIMENSION` | yes | `KNA_PREFERRED_CLUSTER_DIM` | yes / yes / yes / yes | |
-| `CLUSTER_SCHEDULING_POLICY_PREFERENCE` | yes | yes | yes / yes / yes / yes | |
-| `COOPERATIVE` | yes | yes | yes / yes / yes / yes (only when the member has a value; sentinel -1 keeps the template's) | |
-| `PRIORITY` | yes | yes | yes / yes / yes / yes (same sentinel) | Only effective with `INSTANTIATE_FLAG_USE_NODE_PRIORITY`, which no path uses (section 4) **[doc]** |
-| `MEM_SYNC_DOMAIN`, `MEM_SYNC_DOMAIN_MAP` | yes | yes | yes / yes / yes / yes | |
-| `PREFERRED_SHARED_MEMORY_CARVEOUT` (node) | yes | yes | yes / yes / yes / yes | |
-| `ACCESS_POLICY_WINDOW` | yes, per node, with the raw `base_ptr` | **no** (clears `FLAG_COMPLETE_KERNEL_ATTRS`, BinaryGraphIO.cpp) | yes / per node yes, **common no** / n/a (falls back to JT) / **no** | No effect without an L2 persisting set-aside, which is not recorded (section 5). The pointer is in the VMM region if the window was |
-| `DEVICE_UPDATABLE_KERNEL_NODE` | flag yes. `devNode` handle recorded in memory only, not written | `KNX_DEVICE_UPDATABLE` (ext) | yes / per node yes, **common no** / yes / **no** | The `CUgraphDeviceNode` handle the app keeps for device-side updates changes at LOAD. Not handled. Not detected |
-| `PROGRAMMATIC_STREAM_SERIALIZATION` (PDL) | **not queried**: a launch-only attribute (`CUlaunchAttributeID`: "Valid for launches"), a graph node never reports it; PDL is captured as edge data (next row) | `KNX_PROGRAMMATIC_STREAM_SERIALIZATION` (ext, never written) | the readers (JT per node and common, BT per node) stay for the key but no archive carries it | The topology key does not contain it |
-| `PROGRAMMATIC_EVENT`, `LAUNCH_COMPLETION_EVENT` | captured as edge data (programmatic / launch-order ports) **[doc]** | `BinDependency` v2 ports and type | yes on SER, JT and BT (`add_graph_dependencies`). MEM: deps are **stripped** from member files (`save_graph_manifest`, graph.py), so the template's edges are used | `core/test_graph_dependencies.py` |
-| `IGNORE`-style / newer attributes (`NVLINK_UTIL_CENTRIC_SCHEDULING`, portable-cluster-size mode) **[unverified names/versions]** | no | no | no | Not queried at SAVE: a node carrying one would be rebuilt without it, silently |
-| Node params: grid, block, `sharedMemBytes`, `kernelParams` bytes, `extra` arg buffer | yes | yes | yes on all paths | `kernelParams` sizes come from `cuFuncGetParamInfo(params.func, …)`. **[unverified]** If a node reports only `kern` (func NULL), this returns no params and the node is saved with none. `cuKernelGetParamInfo` would be the kern-side call |
-| `CUDA_KERNEL_NODE_PARAMS.ctx` | read, not written | no | LOAD uses the current context | See green contexts (section 5) |
+| attribute | Rec | applied SER / JT / BT / MEM |
+|---|---|---|
+| `CLUSTER_DIMENSION` (an explicit 1x1x1 included) | yes | yes on all four; MEM first resets to 1x1x1. In the topology key with the cluster count per axis (`FOUNDRY_TOPOLOGY_KEY_CLUSTER_VALUES=0` keys only whether a cluster is used) |
+| `PREFERRED_CLUSTER_DIMENSION`, `CLUSTER_SCHEDULING_POLICY_PREFERENCE`, `COOPERATIVE`, `PRIORITY`, `MEM_SYNC_DOMAIN`, `MEM_SYNC_DOMAIN_MAP`, `PREFERRED_SHARED_MEMORY_CARVEOUT` (node) | yes (JSON and binary) | yes on all four; MEM only for values the member has (sentinel -1 keeps the template's). `PRIORITY` takes effect only with an instantiate flag no path uses **[doc]** |
+| `ACCESS_POLICY_WINDOW` | JSON, per node with the raw base pointer; the binary form cannot carry it (clears the complete-attributes flag, so the graph goes through JT) | per node: SER, JT; not common, not MEM |
+| `DEVICE_UPDATABLE_KERNEL_NODE` | flag in JSON and binary extension | per node: SER, JT, BT; not common, not MEM; the `CUgraphDeviceNode` handle of the capturing process is not restored |
+| `PROGRAMMATIC_STREAM_SERIALIZATION` | not queried: a launch-only attribute; PDL is captured as edge data (below) | the readers remain for archives that carry it |
+| `PROGRAMMATIC_EVENT`, `LAUNCH_COMPLETION_EVENT` | captured as edge data (programmatic and launch-order ports) | SER, JT, BT through `add_graph_dependencies`; MEM: member files carry no dependencies, the template's edges are used. The expected and actual programmatic edge counts are compared (`include/GraphDependencies.h`) |
+| newer attributes (for example NVLink-utilisation scheduling) **[unverified names]** | not queried | rebuilt without them, silently |
+| node params: grid, block, `sharedMemBytes`, `kernelParams` bytes, `extra` buffer | yes | yes on all paths; `kernelParams` sizes come from `cuFuncGetParamInfo` **[unverified]**: a node that reports only `kern` would be saved without params |
+| `CUDA_KERNEL_NODE_PARAMS.ctx` | read, not written | LOAD uses the current context |
 
 ## 3. Node types
 
-| Node type | Handling | How an unsupported one fails |
-|---|---|---|
-| Kernel | supported (all of the above) | |
-| Memcpy (`CUDA_MEMCPY3D`, 1D/2D/3D, pitch, offsets) | supported, device to device. The context comes from the current one at LOAD | Arrays, host pointers and `reserved*` are rejected by `TORCH_CHECK` in `save()` (CUDAGraph.cpp), i.e. at SAVE, after capture. **Not detected:** a copy recorded with `CU_MEMORYTYPE_UNIFIED`/DEVICE whose address is pinned host memory under UVA **[unverified whether capture reports srcHost or a UVA device pointer]**. LOAD would copy from whatever lives at that address |
-| Memset | supported | |
-| Event record / wait | supported *structurally*. SER, JT and BT create a new event per `event_id` per graph, with the creation flags SAVE recorded (`event_flags`; `CU_EVENT_DEFAULT` for older archives) (CUDAGraph.cpp, CUDAGraphParallel.cpp) | **Silent:** these nodes exist only for external events (`cudaEventRecordWithFlags(External)` / `cudaStreamWaitEvent(External)`) **[doc]**. Their purpose is a link to something outside the graph (host code, another stream or another graph), and LOAD's private event breaks that link. A wait node on a never-recorded event completes at once, so the result is a race, not an error. |
-| Empty | supported | |
-| Host (`cudaLaunchHostFunc` in capture) | rejected | SAVE: `TORCH_CHECK(false, "Graph contains unsupported node type!")` (CUDAGraph.cpp), raised in `analyze_captured_graph`. The message gives no type number and no neighbouring kernel |
-| Child graph | rejected | same (SAVE) |
-| Mem alloc / free (graph-owned, `cudaMallocAsync` in capture) | rejected | same (SAVE). Instantiate flags diverge anyway: the template uses `AutoFreeOnLaunch` (CUDAGraph.cpp), members use 0 |
-| Conditional (if/while/switch, 12.3+) | rejected | same (SAVE) |
-| External semaphore signal / wait | rejected | same (SAVE) |
-| Batch mem-op (`cuStreamWaitValue`/`WriteValue` in capture) | rejected | same (SAVE) |
-| Unknown future types | rejected | same (SAVE) |
+| type | handling |
+|---|---|
+| kernel, memset, empty | supported |
+| memcpy (1D/2D/3D, pitch, offsets) | supported, device to device. Array endpoints and host pointers are rejected when the graph is saved (`dstHost` / `srcHost` must be null). A copy whose host memory is reported as a UVA device pointer is not detected |
+| event record / wait | supported. SER, JT and BT create an event per `event_id` per graph with the recorded flags (`event_flags`); MEM sets the member's event at each switch. The event is private to the loaded graph: `graph.loaded_events()` exposes it and `graph.bind_events()` rebinds a node's events to host events. An external link (record/wait against host code or another stream) is lost unless bound, and a wait on a never-recorded event completes at once |
+| host function, child graph, memory alloc / free, conditional, external semaphore, batch mem-op, unknown | rejected at SAVE: `Graph contains unsupported node type!` in `analyze_captured_graph`, naming neither the type nor a neighbour |
+
+A refusal Foundry raises as `foundry capture: unsupported:` / `foundry save: unsupported:` is a
+`foundry.CaptureUnsupported`; the SGLang integration turns it into the native fallback.
 
 ## 4. Graph level
 
-| Item | Rec | App | Det | Notes |
-|---|---|---|---|---|
-| Instantiate flags | no | template exec: `AutoFreeOnLaunch` when the driver is >= 11.4 (CUDAGraph.cpp). Member exec: 0 | n/a | Matches torch's capture-time flags for the template. `USE_NODE_PRIORITY`, `DEVICE_LAUNCH` and `UPLOAD` are never used. A graph meant for device launch, or whose node priorities matter, would behave differently **[doc]**. No upload: the first launch pays it |
-| Common kernel attributes ("applied last") | yes: extracted only when **all** kernel nodes have identical attributes (CUDAGraph.cpp) | JT and BT apply them, SER merges them under each node's attrs. JT's common block skips `accessPolicyWindow` and `deviceUpdatable` | no | The binary writer sends common PSS / deviceUpdatable / APW graphs to JT (BinaryGraphIO.cpp). JT applies common PSS but drops common APW and deviceUpdatable silently |
-| Edges (ports, type; `cuGraphAddDependencies_v2`) | yes (CUDAGraph.cpp), binary v2 | SER, JT, BT (`add_graph_dependencies`), PW | `add_graph_dependencies` fails loudly | `core/test_graph_dependencies.py` |
-| Topology key (member grouping) | node type sequence + per kernel node the cluster dims and the cluster count per axis (grid / cluster dims) (`analyze_captured_graph`, CUDAGraph.cpp; LOAD fallback in CUDAGraphParallel.cpp) | n/a | **no** | **It excludes edges and ports, function identity, PSS, APW, deviceUpdatable, and whether priority / cooperative / carveout are set.** `save_graph_manifest` strips member deps without comparing them (graph.py). MEM leaves template values for anything the member does not set (sentinel -1) |
-| Node order / ids | yes | yes (`ordered_nodes`) | `updates.size()==num_nodes` check | |
-| RNG generator state (Philox seed and offset per graph) | yes (`generators`: the default generator's seed/offset buffer addresses and offset increment) | the buffers are mapped at the archived addresses; each replay takes (seed, offset) from torch's default generator ([`../rng.md`](../rng.md)) | `verify_native_rng` checks the buffers lie in replayed memory | Torch-level, not driver, but also per-process implicit state |
-| Output tensors | yes (metadata plus raw `data_ptr`) | `from_blob` at the recorded address | through the VMM address checks | |
+| item | Rec | App | Det |
+|---|---|---|---|
+| instantiate flags | no | template exec: `AutoFreeOnLaunch`; member exec: 0 | n/a; device launch, node priority and upload are never used |
+| common kernel attributes | only when all kernel nodes carry identical attributes | JT and BT apply them, SER merges them under the node's own; JT's common block has no access-policy window or device-updatable | no |
+| edges (ports, type; `cuGraphAddDependencies_v2`) | yes, binary v2 | SER, JT, BT, PW | `add_graph_dependencies` fails loudly (`tests/core/test_graph_dependencies.py`) |
+| topology key (member grouping) | node-type sequence, plus per kernel node the cluster dims and the cluster count per axis | n/a | no: it excludes edges and ports, function identity, access-policy window, device-updatable, and whether priority / cooperative / carveout are set; member dependencies are dropped without comparison |
+| node order and ids | yes | `ordered_nodes`, `updates.size() == num_nodes` | checked |
+| RNG | the default generator's seed/offset buffer addresses and offset increment, in Foundry's RNG pool (`reserve_rng_pool`) | each replay takes (seed, offset) from torch's default generator ([../rng.md](../rng.md)) | SAVE refuses RNG it cannot persist (`CaptureUnsupported`) |
+| output tensors | metadata and raw `data_ptr` | `from_blob` at the recorded address | through the address checks |
 
-## 5. Module / binary and per-process state
+## 5. Modules, binaries and per-process state
 
-| Item | Rec | App | Det | Notes |
-|---|---|---|---|---|
-| Code image the node needs (fatbin / cubin / PTX, by CRC64 hash + mangled name) | yes: hooks on `cuModuleLoadData(Ex)`, `cuModuleLoadFatBinary`, `cuModuleLoad`, `cuLibraryLoadData`, `cuLibraryLoadFromFile` (hook.cpp). JIT options and library options are recorded | loaded by `load_cuda_modules_and_libraries` (hook.cpp) with the same options | SAVE: a node whose module came through an unhooked entry point aborts in `query_binary_hash` ("handle not found"). LOAD: missing hash or name aborts in `query_function_handle`. Function-count mismatch aborts | JIT-produced cubins (Triton, DeepGEMM, nvrtc, flashinfer, inductor) are covered because they arrive through `cuModuleLoadData`/`cuLibraryLoad*` |
-| Multi-segment device-linked fatbins (`FATBINC_LINK_VERSION`, rdc, NVSHMEM) | segments recorded | `cuLink*` at pack time (`prelink_fatbin_segments`, hook.cpp) or at LOAD | a link failure is a warning with fallback | The link result depends on the driver's JIT linker, so a compat-driver change can change it |
-| PTX inputs | stored as PTX | re-JITted at LOAD | no | Different driver means possibly different SASS, and a JIT cost at LOAD |
-| GPU arch / SM count / driver version / compat driver / `CUDA_MODULE_LOADING` | integration `warmup_state.json` stores `gpu_name` and `cuda_version` (`create_warmup_state` in the sglang and vllm integrations' runtime.py) | **never compared at LOAD** | only indirectly (no SASS: module load fails; cluster occupancy differs: 912, etc.) | A different driver can pick different SASS or PTX-JIT output. A different SM count changes occupancy-derived grids that are baked into params |
-| `__device__` / `__constant__` globals written from the host before capture (`cudaMemcpyToSymbol`, `cuModuleGetGlobal` + copy) | **no** | **no** (LOAD's archive copy of the module starts from the ELF initialisers, see section 0) | **no** | Exception: NVSHMEM's `nvshmemi_device_state_d`, detected at SAVE by symbol probe (hook.cpp) and initialised at LOAD by `init_nvshmem_for_loaded_modules`, which the sglang integration calls at the start of each graph restore (`start_decode_graph_restore`, `start_prefill_graph_restore`), after sglang's warmup built the DeepEP buffer |
-| Addresses of module globals passed as kernel params (`cudaGetSymbolAddress`) | raw bytes only | replayed raw | **no** | Module globals are allocated by the driver at module load, not through the hooked `cuMemAlloc_v2`, so the LOAD copy's addresses differ **[unverified that no model hits this]** |
-| Texture / surface objects (64-bit handles in params) | raw bytes | replayed raw | **no** | Handles are per-process. Not hooked |
-| `cuFuncSetAttribute` calls (history) | no | no | no | See section 1 |
-| Device limits: `cudaLimitMallocHeapSize` (device `malloc`), `StackSize`, `PrintfFifoSize`, `DevRuntimePendingLaunchCount`, `PersistingL2CacheSize` | no | no | no | Only the heap size can break correctness (device malloc returns NULL). The L2 set-aside makes recorded access-policy windows no-ops |
-| Contexts: green contexts / exec affinity (`cuCtxCreate_v3/v4` are hooked for context bookkeeping only, hook.cpp), MPS | node `ctx` not written | LOAD adds nodes in the current primary context | no | SM partitioning of the capturing context is lost |
-| Stream priorities | n/a | graphs launch on the framework's current stream | n/a | Same framework code in SAVE and LOAD |
-| Peer access (legacy `cudaDeviceEnablePeerAccess`) | no | region memory is granted to the local device only (hook.cpp) | no | Multi-GPU pointers come through the VMM IPC path instead: `cuIpcOpenMemHandle` maps a peer's chunk at the exporter's original VA (hook.cpp) |
-| NVSHMEM / DeepEP buffers | reserve events (`type: reserve`) replayed as a pointer advance (hook.cpp) | NVSHMEM maps its own buffers later; module init as above | reserve-address mismatch aborts | `multigpu/test_deepep.py` |
-| torch symm-mem / multicast (NVLS) | integration | integration re-rendezvous | integration validates the rendezvous before replay | `multigpu/test_symm_mem.py` (two_shot / multimem / one_shot) |
-| NCCL communicators / NCCL-registered buffers | outside Foundry (the integration re-inits the communicators) | — | — | Graph kernels embed communicator device pointers. They are correct only if NCCL's allocations replay into the region at the same addresses |
+| item | Rec | App | Det |
+|---|---|---|---|
+| code images (fatbin / cubin / PTX by CRC64 and mangled name) | hooks on `cuModuleLoadData(Ex)`, `cuModuleLoadFatBinary`, `cuModuleLoad`, `cuLibraryLoadData`, `cuLibraryLoadFromFile`, with JIT and library options | loaded by `load_cuda_modules_and_libraries` with the same options | SAVE: a node whose module came through an unhooked entry point aborts (`query_binary_hash`); LOAD: a missing hash or name aborts (`query_function_handle`) |
+| device-linked multi-segment fatbins (rdc, NVSHMEM) | segments | `cuLink*` at pack time (`prelink_fatbin_segments`) or at LOAD | a link failure is a warning with fallback |
+| PTX inputs | stored as PTX | re-JITted at LOAD | no |
+| GPU architecture, SM count, driver / compat version, `CUDA_MODULE_LOADING` | the integration's `warmup_state.json` stores `gpu_name` and `cuda_version` | never compared | only indirectly (no SASS: module load fails; occupancy-dependent grids: 912) |
+| `__device__` / `__constant__` globals written by the host before capture | no | no | no; NVSHMEM's `nvshmemi_device_state_d` is detected at SAVE by a symbol probe and initialised at LOAD |
+| module-global addresses, texture / surface handles in params | raw bytes | replayed raw | no |
+| device limits (malloc heap, stack, L2 set-aside), green contexts, MPS | no | no | no |
+| peer access, NVSHMEM / DeepEP buffers | reserve events replayed as a pointer advance; `cuIpcOpenMemHandle` maps a peer chunk at the exporter's VA | NVSHMEM maps its own buffers; module init as above | a reserve-address mismatch aborts (`tests/multigpu/test_deepep.py`) |
+| torch symmetric memory / multicast | integration | the integration re-rendezvouses | validated before replay (`tests/multigpu/test_symm_mem.py`) |
+| NCCL communicators | outside Foundry; the SGLang integration connects them before capture | | graph kernels embed communicator device pointers and are right only if NCCL's allocations replay at the same addresses |
 
 ## 6. Memory
 
-| Item | Rec | App | Det | Notes |
-|---|---|---|---|---|
-| `cuMemAlloc_v2` / `cuMemAllocPitch_v2` inside the VMM region (torch caching-allocator segments and graph pool included) | alloc/free event log per graph (`allocator_events`), plus `start_base_addr` | replayed in order (hook.cpp) | LOAD: `Memory offset mismatch` abort and `Allocation address mismatch` abort | `core/test_allocation_region.py`, `core/test_save_load.py` |
-| `cuMemAddressReserve` (expandable segments, symm-mem, NVSHMEM) | reserve events | pointer advance | mismatch abort | |
-| Allocation that lands outside the region | — | — | `[HOOK] ERROR: Allocated address … is outside allocation region` (hook.cpp). **Printed only, not fatal** | |
-| Pointers in kernel params / memcpy / memset that were **never** in the region: memory from before `set_allocation_region`, `cuMemAllocAsync` / `cudaMallocAsync` pools, `cuMemAllocManaged`, `cuMemHostAlloc` / pinned or zero-copy host memory, driver-internal allocations | raw bytes | replayed raw | **no** | None of these entry points is hooked. There is no SAVE-time scan of param words. LOAD works only if the same object happens to sit at the same address |
-| Device memory **contents** the graph reads but does not produce (weights, warm-up-initialised workspaces, lookup tables, split-k semaphores, TMA descriptors stored in memory) | no | no | no | Correct only if 2nd SAVE and LOAD run identical init (CLAUDE.md rule). Nothing checks it |
-| Host-pinned buffers used by memcpy nodes | rejected when reported as host (section 3) | — | partly | |
-| Unified memory | no | no | no | |
+| item | Rec | App | Det |
+|---|---|---|---|
+| `cuMemAlloc_v2` / `cuMemAllocPitch_v2` inside the region (caching-allocator segments and the graph pool) | alloc/free event log per graph, `start_base_addr` | replayed in order | `Memory offset mismatch` and `Allocation address mismatch` abort (`tests/core/test_allocation_region.py`, `tests/core/test_save_load.py`) |
+| `cuMemAddressReserve` (expandable segments, symmetric memory, NVSHMEM) | reserve events | pointer advance | mismatch aborts |
+| an allocation outside the region | n/a | n/a | `[HOOK] ERROR: Allocated address ... is outside allocation region`; printed, not fatal |
+| pointers never in the region (pre-region memory, async pools, managed memory, pinned or zero-copy host memory, driver-internal allocations) | raw bytes | replayed raw | no scan of kernel params at SAVE; none of these entry points is hooked. `FOUNDRY_SGLANG_CHECK_ARCHIVE=1` (or `python -m foundry.integration.sglang.archive_check`) scans a saved archive for in-region pointers that lie outside the recorded layout |
+| device memory contents the graph reads but does not write | no | no | correct only if SAVE and LOAD run identical init; not checked |
+| unified memory (CUDA managed memory) | no | no | no; this is distinct from SGLang's `--enable-unified-memory` KV arena, which lives in the region and is supported |
 
-## Ranked gaps (likelihood x blast radius for sglang/vLLM serving)
+## 7. Not covered
 
-1. **Function attributes in general.** Foundry derives smem, the carveout and the non-portable opt-in, but it
-   neither records nor diffs what the capturing process set. The next `cudaFuncSetAttribute`-style bug fails the same
-   way 912 did, or silently. How to detect at SAVE: for every function a node uses, query all settable attributes
-   (`cuKernelGetAttribute` for the CUkernel **and** for the per-context function) and store them in `func_attrs`. At
-   LOAD, after adding the node, re-query the resolved handle and log a one-line diff for any attribute that differs.
-   Cheap and generic. Also set the carveout on the per-context function too.
-2. **Module globals / `__constant__` written by the host before capture.** LOAD's archive module copy never sees
-   those writes (section 0). Only NVSHMEM's state is handled. Result: silent wrong results. How to detect at SAVE:
-   list the `STT_OBJECT` symbols of each used binary from the ELF symbol table, read them at capture end with
-   `cuModuleGetGlobal`/`cuLibraryGetGlobal` and D2H, and store any that differ from the image's initialiser. At
-   LOAD, write them into the archive copy. Alternatively, hook `cuModuleGetGlobal` + `cuMemcpyHtoD*` to flag writes.
-3. **The topology key (node types, cluster dims and cluster counts) ignores edges, ports and the attributes MEM does not rewrite.** Those attributes are PSS,
-   APW, deviceUpdatable, and whether priority / cooperative / carveout are set. Member deps are stripped unchecked
-   (`save_graph_manifest`, graph.py), so a member can run with the template's ordering, silently. How to detect at SAVE: add a hash
-   of (deps + ports + types) and of those attributes to `topology_key`, or compare member deps to the template's in
-   `save_graph_manifest` before stripping.
-4. **Pointers outside the VMM region.** The sources are async pools, managed memory, pinned or zero-copy host
-   memory, pre-region allocations and symbol addresses. The out-of-region message is non-fatal, and nothing scans
-   params. How to detect at SAVE: scan 8-byte-aligned words of each node's params, memcpy and memset addresses. For
-   each word that `cuPointerGetAttribute(CU_POINTER_ATTRIBUTE_RANGE_START_ADDR)` accepts, check that it is inside the
-   region (or a known IPC/NVSHMEM range), and warn with the kernel name and param index.
-5. **Device memory contents not produced by the graph.** Warm-up-initialised workspaces and tables rely on SAVE2 and
-   LOAD taking the same init path. Nothing verifies it. How to detect: a debug mode that checksums the live region
-   ranges (`get_live_region_ranges`, hook.cpp) right before the first replay, in SAVE and in LOAD, and diffs
-   them.
-6. **External event record / wait nodes.** Each is rebuilt with a private new event, so the external link is lost
-   and a wait becomes a no-op race. Event flags are lost too. How to detect at SAVE: fail, or at least warn, on any
-   event node whose partner is not in the same graph. Better, record the event's creator or site.
-7. **Path divergence.**
-   - JT drops *common* APW and deviceUpdatable.
-   - MEM never applies APW or deviceUpdatable.
-   - Non-portable common cluster dims get no opt-in.
-
-   Fix: route all paths through one attribute-apply helper, and give it one unit test that runs the JSON builder
-   and the binary builder on the same archive.
-8. **Environment identity is never checked at LOAD.** That covers GPU CC and SM count, driver and compat version,
-   and PTX-JIT or cuLink output. `warmup_state.json` already stores `gpu_name` and `cuda_version` but does not
-   compare them. How to detect: record `cuDriverGetVersion`, CC, name, multiprocessor count and
-   `CUDA_MODULE_LOADING` in the archive, and refuse with a clear message on a mismatch.
-9. **SAVE-time diagnostics for unsupported nodes.** The error is a generic "unsupported node type!" with no type
-   and no neighbouring kernel. The host-memcpy rejection only happens in `save()`. A UNIFIED/UVA memcpy to pinned
-   host memory is not detected. How to improve: print the `CUgraphNodeType` and the preceding kernel's name, and
-   check `cuPointerGetAttribute(MEMORY_TYPE)` on memcpy endpoints.
-10. **Rare per-process context state.**
-    - green contexts / exec affinity (node `ctx` is dropped);
-    - device limits (malloc heap, stack, L2 set-aside);
-    - texture and surface objects;
-    - `CUgraphDeviceNode` handles;
-    - device-launch or node-priority instantiate flags;
-    - **[unverified]** kern-only nodes losing their params through `cuFuncGetParamInfo(func=NULL)`.
-
-    How to detect at SAVE: hook `cuTexObjectCreate`/`cuSurfObjectCreate`/`cuCtxSetLimit`/green-context creation and
-    warn if any was called before or during capture. Assert `params.func != nullptr || num_params > 0` for every
-    kernel node that has `kernelParams`.
+1. Function attributes other than the four re-applied ones. Detection idea: query every settable attribute of
+   each used function at SAVE (CUkernel and per-context function) and diff after LOAD.
+2. Host-written module globals and `__constant__` data.
+3. Template grouping by topology only; the access-policy window and device-updatable attributes for common
+   attributes and members; a graph-wide non-portable cluster opt-in.
+4. Pointers outside the region and device memory contents that depend on identical init paths.
+5. External event nodes: the link to host code is lost unless the integration binds the events.
+6. GPU, driver and PTX-JIT identity is not compared at LOAD.
+7. Unsupported-node errors name neither the node type nor a neighbouring kernel.
+8. Rare per-process state: green contexts, device limits, texture objects, `CUgraphDeviceNode` handles,
+   device-launch / node-priority instantiate flags.

@@ -285,7 +285,7 @@ def reject_unsupported_features(server_args: Any) -> None:
 @dataclass(frozen=True)
 class FieldPin:
     """A ServerArgs field Foundry declares to ``value``. ``default`` is
-    sglang's default (fa090f7755): a raw value other than the pin and the
+    sglang's default: a raw value other than the pin and the
     default can only come from the user, and raises. ``strict`` pins are
     re-checked after the later resolution steps; a non-strict one may be
     turned off by sglang (the fallback is still replayable)."""
