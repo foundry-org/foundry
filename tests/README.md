@@ -7,6 +7,7 @@
 | `multigpu/` | `gpu`, `multigpu` | 2 GPUs; `deep_ep` + `nvidia-nvshmem` wheel for `test_deepep.py` |
 | `sgl/` | `sglang` | sglang installed, no GPU |
 | `sgl/e2e/` | `sglang`, `gpu`, `slow` (+ `multigpu`, `xlarge` per case) | GPUs, model weights or configs from the HF cache / network |
+| `vllm/` | none | vLLM installed, no GPU |
 
 `slow` and `xlarge` are deselected by default (`pyproject.toml` addopts); a `-m` on the command line replaces that default.
 Missing GPUs skip; missing sglang / deep_ep / triton / nvcc skip.
@@ -19,6 +20,7 @@ pytest tests/unit                               # host without a GPU
 pytest tests/core                               # 1 GPU
 pytest tests/multigpu                           # 2 GPUs
 pytest tests/sgl                             # sglang, no engines
+pytest tests/vllm                            # vLLM integration, no GPU
 pytest tests/sgl/e2e/test_save_load_1gpu.py -m slow -v -s
 pytest tests/sgl/e2e -m "slow and multigpu and not xlarge" -v -s     # Qwen3.5-35B-A3B on 2 GPUs
 pytest tests/sgl/e2e -m slow -k q35_ep2 -v -s                       # one case
