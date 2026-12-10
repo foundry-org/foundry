@@ -4787,6 +4787,43 @@ static ParsedOptions parse_function_and_options(const std::string& func_line) {
   return result;
 }
 
+// Writes the bytes of a module or library that SAVE saw loaded from a file into a new private
+// temp file outside the archive directory, and returns its path. Each restore gets its own file
+// (mkstemp, mode 0600), so processes restoring from one archive directory never share a file, and
+// a read-only archive directory works.
+static fs::path write_restore_temp_file(const char* kind, unsigned long long hash, const void* data,
+                                        size_t size) {
+  std::error_code ec;
+  fs::path dir = fs::temp_directory_path(ec);
+  if (ec)
+    dir = "/tmp";
+  std::string path = (dir / str(boost::format("foundry_%s_%016llx_XXXXXX") % kind % hash)).string();
+  int fd = mkstemp(path.data());
+  if (fd < 0) {
+    fprintf(stderr, "[HOOK] ERROR: Failed to create temporary file for %s loading: %s\n", kind,
+            strerror(errno));
+    abort();
+  }
+  const char* p = static_cast<const char*>(data);
+  size_t left = size;
+  while (left > 0) {
+    ssize_t n = write(fd, p, left);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0) {
+      fprintf(stderr, "[HOOK] ERROR: Failed to write temporary file %s: %s\n", path.c_str(),
+              strerror(errno));
+      close(fd);
+      fs::remove(path, ec);
+      abort();
+    }
+    p += n;
+    left -= static_cast<size_t>(n);
+  }
+  close(fd);
+  return path;
+}
+
 void load_cuda_modules_and_libraries(const std::string& archive_dir) {
   if (binary_loaded.load()) {
     fprintf(stderr, "[HOOK] ERROR: Binaries already loaded\n");
@@ -5388,15 +5425,8 @@ void load_cuda_modules_and_libraries(const std::string& archive_dir) {
           abort();
         }
 
-        const fs::path temp_file_path =
-            fs::path(archive_dir) / str(boost::format("temp_module_%016llx.bin") % binary.hash);
-        std::ofstream temp_file(temp_file_path.string(), std::ios::binary);
-        if (!temp_file) {
-          fprintf(stderr, "[HOOK] ERROR: Failed to create temporary file for module loading\n");
-          abort();
-        }
-        temp_file.write(reinterpret_cast<const char*>(bin_ptr(binary)), bin_size(binary));
-        temp_file.close();
+        const fs::path temp_file_path = write_restore_temp_file(
+            "module", (unsigned long long)binary.hash, bin_ptr(binary), bin_size(binary));
 
         CUmodule module = nullptr;
         CUresult res = module_load(&module, temp_file_path.string().c_str());
@@ -5417,15 +5447,8 @@ void load_cuda_modules_and_libraries(const std::string& archive_dir) {
           abort();
         }
 
-        const fs::path temp_file_path =
-            fs::path(archive_dir) / str(boost::format("temp_library_%016llx.bin") % binary.hash);
-        std::ofstream temp_file(temp_file_path.string(), std::ios::binary);
-        if (!temp_file) {
-          fprintf(stderr, "[HOOK] ERROR: Failed to create temporary file for library loading\n");
-          abort();
-        }
-        temp_file.write(reinterpret_cast<const char*>(bin_ptr(binary)), bin_size(binary));
-        temp_file.close();
+        const fs::path temp_file_path = write_restore_temp_file(
+            "library", (unsigned long long)binary.hash, bin_ptr(binary), bin_size(binary));
 
         CUlibrary library = nullptr;
         CUjit_option* jit_opts =
