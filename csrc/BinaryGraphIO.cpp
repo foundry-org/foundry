@@ -4,12 +4,16 @@
 #include "CUDAGraph.h"
 #include "BinaryGraphFormat.h"
 #include "CUDAGraphInternal.h"
+#include "ParamPatch.h"
 #include <boost/json.hpp>
 #include <fstream>
 #include <sstream>
 #include <iomanip>
 #include <unordered_map>
 #include <cstring>
+#include <atomic>
+#include <memory>
+#include <mutex>
 
 namespace foundry {
 
@@ -787,27 +791,84 @@ boost::json::value read_and_parse_binary_graph(const std::string& bin_path) {
 // No JSON construction. Used for direct-access in prepare_on_demand_graph.
 // ============================================================================
 
+// ============================================================================
+// Kernel-parameter patches (include/ParamPatch.h): set once before the graph
+// loads start, read by every load thread.
+// ============================================================================
+
+namespace {
+std::mutex g_param_patches_mu;
+std::shared_ptr<const param_patch::PatchSet> g_param_patches;
+std::atomic<uint64_t> g_patched_files{0};
+std::atomic<uint64_t> g_patched_words{0};
+
+std::shared_ptr<const param_patch::PatchSet> active_param_patches() {
+  std::lock_guard<std::mutex> lock(g_param_patches_mu);
+  return g_param_patches;
+}
+}  // namespace
+
+void set_param_patches(std::vector<ParamPatch> patches) {
+  std::shared_ptr<const param_patch::PatchSet> set;
+  if (!patches.empty())
+    set = std::make_shared<const param_patch::PatchSet>(std::move(patches));
+  std::lock_guard<std::mutex> lock(g_param_patches_mu);
+  g_param_patches = std::move(set);
+  g_patched_files = 0;
+  g_patched_words = 0;
+  if (g_param_patches)
+    fprintf(stderr, "[foundry] param patches: %zu set\n", g_param_patches->size());
+}
+
+bool param_patches_active() {
+  return active_param_patches() != nullptr;
+}
+
+std::pair<uint64_t, uint64_t> param_patch_counts() {
+  return {g_patched_files.load(), g_patched_words.load()};
+}
+
 BinaryGraphFile read_binary_graph_file(const std::string& bin_path) {
   namespace bf = binary_format;
   BinaryGraphFile result;
+  // With patches set, a .cugraph that cannot be read is refused: the caller would otherwise
+  // build the graph from its JSON twin, which the patches do not reach.
+  const auto patches = active_param_patches();
 
   std::ifstream in(bin_path, std::ios::binary | std::ios::ate);
-  if (!in.is_open())
+  if (!in.is_open()) {
+    if (patches)
+      param_patch::refuse(bin_path, "cannot be opened");
     return result;
+  }
 
   size_t file_size = in.tellg();
-  if (file_size < sizeof(bf::FileHeader))
+  if (file_size < sizeof(bf::FileHeader)) {
+    if (patches)
+      param_patch::refuse(bin_path, "is shorter than a header");
     return result;
+  }
 
   in.seekg(0);
   result.data.resize(file_size);
   in.read(reinterpret_cast<char*>(result.data.data()), file_size);
+  const bool read_ok = static_cast<bool>(in);
   in.close();
+  if (patches && !read_ok)
+    param_patch::refuse(bin_path, "could not be read");
 
   memcpy(&result.header, result.data.data(), sizeof(bf::FileHeader));
   if (!bf::validate_header(result.header)) {
+    if (patches)
+      param_patch::refuse(bin_path, "has an invalid header");
     result.data.clear();
     return result;
+  }
+
+  if (patches) {
+    const size_t words = patches->apply(bin_path, result.data);
+    g_patched_files++;
+    g_patched_words += words;
   }
 
   result.sections =

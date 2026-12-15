@@ -19,6 +19,7 @@
 #include <vector>
 #include "hook.h"
 #include "BinaryGraphFormat.h"
+#include "ParamPatch.h"
 #include "GraphDependencies.h"
 #include "ExecShare.h"
 
@@ -1993,6 +1994,10 @@ void warn_attr_query_unavailable(const std::string& graph_path, size_t count) {
 // save_binary is implemented in BinaryGraphIO.cpp
 
 GraphLoadResult CUDAGraph::load(const std::string& json_path, MempoolId_t pool) {
+  // This path builds the graph from its JSON, which kernel-parameter patches do not reach.
+  FOUNDRY_CHECK(!param_patches_active(), "CUDAGraph::load(", json_path,
+                "): kernel-parameter patches are set and apply only to .cugraph reads; "
+                "LOAD this archive with start_graph_builds");
   std::ifstream file(json_path);
   FOUNDRY_CHECK(file.is_open(), "Failed to open file for reading: ", json_path);
 

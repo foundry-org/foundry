@@ -32,6 +32,7 @@
 
 #include "CUDAGraph.h"
 #include "CUDAGraphInternal.h"
+#include "ParamPatch.h"
 #include "hook.h"
 
 namespace {
@@ -283,6 +284,35 @@ void load_cuda_modules_and_libraries(std::string archive_dir) {
   std::lock_guard<std::mutex> lock(g_binary_steps_mutex);
   ::foundry::load_cuda_modules_and_libraries(archive_dir);
 }
+// Shared archives (include/ParamPatch.h): per patch its file and kernel, and six ints
+// [param, offset, width, value, expect, node] (value, expect: uint64 bit patterns).
+void set_param_patches(std::vector<std::string> files, std::vector<std::string> kernels,
+                       IntList fields) {
+  FOUNDRY_CHECK(kernels.size() == files.size() && fields.size() == 6 * files.size(),
+                "set_param_patches: ", files.size(), " files, ", kernels.size(), " kernels, ",
+                fields.size(), " ints (6 per patch)");
+  std::vector<::foundry::ParamPatch> patches(files.size());
+  for (size_t i = 0; i < files.size(); ++i) {
+    const int64_t* f = fields.data() + 6 * i;
+    for (int j = 0; j < 3; ++j)
+      FOUNDRY_CHECK(f[j] >= 0 && f[j] <= int64_t{UINT32_MAX}, "set_param_patches: patch ", i,
+                    " field ", j, " = ", f[j]);
+    auto& p = patches[i];
+    p.graph_file = std::move(files[i]);
+    p.kernel = std::move(kernels[i]);
+    p.param = static_cast<uint32_t>(f[0]);
+    p.offset = static_cast<uint32_t>(f[1]);
+    p.width = static_cast<uint32_t>(f[2]);
+    p.value = static_cast<uint64_t>(f[3]);
+    p.expect = static_cast<uint64_t>(f[4]);
+    p.node = f[5];
+  }
+  ::foundry::set_param_patches(std::move(patches));
+}
+std::tuple<int64_t, int64_t> param_patch_counts() {
+  const auto [files, words] = ::foundry::param_patch_counts();
+  return {static_cast<int64_t>(files), static_cast<int64_t>(words)};
+}
 // torch >= 2.15 (foundry/ops.py reads torch.__version__).
 void preallocate_cublas_workspaces(bool torch_has_workspace_cache_flag) {
   ::foundry::preallocate_cublas_workspaces(torch_has_workspace_cache_flag);
@@ -524,6 +554,8 @@ STABLE_TORCH_LIBRARY(foundry, m) {
   m.def("init_nvshmem_for_loaded_modules() -> int");
   m.def("pack_fatbins_to_folder(str folder_path) -> ()");
   m.def("load_cuda_modules_and_libraries(str archive_dir) -> ()");
+  m.def("set_param_patches(str[] files, str[] kernels, int[] fields) -> ()");
+  m.def("param_patch_counts() -> (int, int)");
   m.def("preallocate_cublas_workspaces(bool torch_has_workspace_cache_flag) -> ()");
   m.def("event_query(int handle) -> bool");
   m.def("event_synchronize(int handle) -> ()");
@@ -585,6 +617,8 @@ STABLE_TORCH_LIBRARY_IMPL(foundry, CompositeExplicitAutograd, m) {
   m.impl("init_nvshmem_for_loaded_modules", TORCH_BOX(&init_nvshmem_for_loaded_modules));
   m.impl("pack_fatbins_to_folder", TORCH_BOX(&pack_fatbins_to_folder));
   m.impl("load_cuda_modules_and_libraries", TORCH_BOX(&load_cuda_modules_and_libraries));
+  m.impl("set_param_patches", TORCH_BOX(&set_param_patches));
+  m.impl("param_patch_counts", TORCH_BOX(&param_patch_counts));
   m.impl("preallocate_cublas_workspaces", TORCH_BOX(&preallocate_cublas_workspaces));
   m.impl("event_query", TORCH_BOX(&event_query));
   m.impl("event_synchronize", TORCH_BOX(&event_synchronize));
