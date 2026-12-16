@@ -190,6 +190,21 @@ def layout_mismatch(point: str) -> str | None:
     return fconfig.layout_mismatch(archived_layout(), point, alloc_offset())
 
 
+def weights_refusal(model: torch.nn.Module) -> str | None:
+    """SAVE and LOAD, after the weight load: why the model's weights rule out
+    persisting its graphs (some lie outside the region), or None."""
+    cfg = get_config()
+    start = cfg.base_addr
+    storages = [
+        (t.untyped_storage().data_ptr(), t.untyped_storage().nbytes())
+        for t in (*model.parameters(), *model.buffers())
+        if t.is_cuda
+    ]
+    return fconfig.weights_outside_region_refusal(
+        storages, start, start + parse_size(cfg.region_size)
+    )
+
+
 def premap_plan(step: str) -> tuple[list[tuple[int, int]], int, int]:
     """LOAD: ``(ranges, end_offset, bytes)`` to map at ``step``."""
     return fconfig.premap_ranges(archived_layout(), step, alloc_offset())

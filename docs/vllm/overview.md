@@ -102,8 +102,8 @@ LOAD calls between segments). Load only archives you wrote.
 `api.Unsupported` is raised before distributed init, per rank; the worker logs it and vLLM captures natively. Right
 after distributed init every rank joins one agreement over vLLM's world CPU group (`after_distributed_init`, the
 first Foundry collective), and if any rank fell back, every rank does (step `distributed init`), so no rank waits in a
-collective the others skip. LOAD's layout checks (the last three rows) run later; there too the ranks agree and all
-start natively together.
+collective the others skip. The checks in the last four rows run later; there too the ranks agree and all start
+natively together.
 
 | Step | Refused when |
 |---|---|
@@ -112,6 +112,7 @@ start natively together.
 | `config` | torch.compile on (pass `--compilation-config '{"mode": 0}'`), breakable PIECEWISE graphs (pass `"cudagraph_mode": "FULL_DECODE_ONLY"`), extensible KV cache, sleep mode, DP > 1, multi-node, DeepEP / NIXL EP all-to-all, EPLB, DBO / microbatching, weight offloading to CPU, KV cache offloading, multimodal encoder CUDA graphs, speculative decoding, LoRA, KV transfer, a non-`mp`/`uni` executor; `enforce_eager` is a quiet no-op |
 | `archive` | LOAD: a rank has no finished SAVE, or its `identity.json` differs from this engine's. SAVE: the rank directory is neither empty nor a Foundry archive |
 | `distributed init` | another rank of the engine fell back at one of the steps above |
+| `weights_loaded` | SAVE and LOAD: a model weight lies outside Foundry's region, so its address can change between starts. This rules out vLLM's weight-cache daemon (`vllm preload`, `--load-format ipc_cache`) on vLLM 0.34, whose weights are attached over CUDA IPC at an address the driver picks per process |
 | `load_model`, `weights_loaded` | LOAD only: the region cursor is not where SAVE's was |
 | `kv_cache` | LOAD only: the cursor differs, SAVE's KV budget exceeds what this start measured, or the free memory cannot hold SAVE's KV cache and graph memory |
 
@@ -150,5 +151,7 @@ match between SAVE and LOAD (the identity records them), and are kept for a foll
 Breakable PIECEWISE graphs (the default for frontier models such as GLM-5 and DeepSeek V3.2 on vLLM 0.34), custom
 all-reduce restore (not planned: FlashInfer all-reduce is vLLM 0.34's default), EP with DeepEP / NIXL EP, EPLB,
 DP, multi-node, DBO, CPU offloading, multimodal encoder graphs, speculative decoding, LoRA, torch.compile archives,
-the extensible KV cache, and vLLM releases outside the 0.34 series until vLLM has the hooks. Untested: the
-single-GPU and `uni` executor paths, H100 and x86 (every GPU run was on GB200, aarch64).
+the extensible KV cache, weights from vLLM's weight-cache daemon (`--load-format ipc_cache`; on newer vLLM the
+daemon's `--weight-cache-backend vmm_ipc` maps them inside Foundry's region, with the vLLM hooks), and vLLM releases
+outside the 0.34 series until vLLM has the hooks. Untested: the single-GPU and `uni` executor paths, H100 and x86
+(every GPU run was on GB200, aarch64).

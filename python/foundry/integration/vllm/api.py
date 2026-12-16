@@ -55,7 +55,9 @@ others skip.
 LOAD then checks SAVE's memory layout at :func:`before_load_model`,
 :func:`after_load_model` and :func:`record_kv_budget` (steps ``"load_model"``,
 ``"weights_loaded"``, ``"kv_cache"``: the region cursor must be where SAVE's
-was, and the GPU must hold SAVE's KV cache and graph memory). There the ranks
+was, and the GPU must hold SAVE's KV cache and graph memory). At
+``"weights_loaded"`` SAVE and LOAD also check that every weight lies inside
+Foundry's region. There the ranks
 agree over vLLM's world CPU group and fall back natively together; the
 function deactivates itself instead of raising. LOAD has no fallback once it
 mapped the KV cache: a failure after that is an error.
@@ -204,12 +206,15 @@ def before_load_model() -> None:
     hooks.before_load_model()
 
 
-def after_load_model() -> None:
-    """Right after the weight load (every rank): SAVE records the cursor; LOAD
-    checks it. May fall back natively."""
+def after_load_model(model: Any = None) -> None:
+    """Right after the weight load (every rank), with the loaded model: SAVE
+    records the cursor; LOAD checks it. SAVE and LOAD both check that every
+    weight lies inside Foundry's region (weights attached from outside, such
+    as vLLM's weight-cache daemon over CUDA IPC, may move between starts);
+    without ``model`` that cannot be checked. May fall back natively."""
     from foundry.integration.vllm import hooks
 
-    hooks.after_load_model()
+    hooks.after_load_model(model)
 
 
 def replay_kv_budget() -> int | None:

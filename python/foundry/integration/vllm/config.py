@@ -28,6 +28,7 @@ import importlib.util
 import json
 import logging
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -299,6 +300,35 @@ def premap_ranges(
 
 def _gib(n: int) -> str:
     return f"{n / 2**30:.2f} GiB"
+
+
+def weights_outside_region_refusal(
+    storages: Iterable[tuple[int, int]], region_start: int, region_end: int
+) -> str | None:
+    """Why the model's weights rule out persisting its CUDA graphs, or None.
+
+    ``storages`` are the model's CUDA tensor storages as ``(address, bytes)``.
+    The graphs reference weights by address, and only allocations inside
+    Foundry's region get the same address on every start. A storage outside it
+    was allocated by something else, such as vLLM's weight-cache daemon
+    (``vllm preload``, ``--load-format ipc_cache``) attaching weights over CUDA
+    IPC at an address the driver picks per process: restored graphs would read
+    stale memory.
+    """
+    outside: dict[int, int] = {}
+    for ptr, nbytes in storages:
+        if nbytes > 0 and not (region_start <= ptr and ptr + nbytes <= region_end):
+            outside[ptr] = max(outside.get(ptr, 0), int(nbytes))
+    if not outside:
+        return None
+    return (
+        f"{len(outside)} model weight storages ({_gib(sum(outside.values()))}) lie outside "
+        "Foundry's address region, so their addresses can change between starts (for "
+        "example weights attached over CUDA IPC by vLLM's weight-cache daemon, "
+        "--load-format ipc_cache). With that daemon, CUDA graphs can be persisted only "
+        "when it shares weights through VMM (--weight-cache-backend vmm_ipc, which vLLM "
+        "0.34 lacks), so that they are mapped inside the region"
+    )
 
 
 def kv_placement_refusal(

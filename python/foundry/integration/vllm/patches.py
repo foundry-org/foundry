@@ -204,11 +204,11 @@ def patch_load_model() -> None:
 
             def load_with_callbacks(*_a, **_k):
                 api.before_load_model()
-                result = orig_loader_load(
+                model = orig_loader_load(
                     vllm_config=runner.vllm_config, model_config=runner.model_config
                 )
-                api.after_load_model()
-                return result
+                api.after_load_model(model)
+                return model
 
             loader.load_model = load_with_callbacks
             return loader

@@ -193,11 +193,12 @@ def _all_ranks_agree(ok: bool) -> bool:
 
 
 def _keeps_layout(step: str, reason: str | None) -> bool:
-    """LOAD: continue when every rank keeps SAVE's layout; else fall back to a
-    native start on all of them (nothing was restored yet)."""
+    """Continue when no rank has a ``reason`` to stop (on LOAD: every rank keeps
+    SAVE's layout); else fall back to a native start on all of them (nothing
+    was restored yet)."""
     if _all_ranks_agree(reason is None):
         return True
-    deactivate(step, reason or "another rank of this engine cannot restore its archive")
+    deactivate(step, reason or "another rank of this engine cannot persist its CUDA graphs")
     return False
 
 
@@ -213,12 +214,22 @@ def before_load_model() -> None:
         rt.premap("weights", *rt.premap_plan("weights"))
 
 
-def after_load_model() -> None:
+def after_load_model(model: Any = None) -> None:
     mode = get_graph_extension_mode()
+    if mode == CUDAGraphExtensionMode.NONE:
+        return
+    rt = _runtime()
     if mode == CUDAGraphExtensionMode.SAVE:
-        _runtime().record_layout_point("weights_loaded")
-    elif mode == CUDAGraphExtensionMode.LOAD:
-        _keeps_layout("weights_loaded", _runtime().layout_mismatch("weights_loaded"))
+        rt.record_layout_point("weights_loaded")
+    # SAVE and LOAD: the graphs reference the weights by address, so the
+    # weights must sit inside the region (``config.weights_outside_region_refusal``).
+    if model is None:
+        reason = "after_load_model got no model, so the weights' addresses cannot be checked"
+    else:
+        reason = rt.weights_refusal(model)
+    if reason is None and mode == CUDAGraphExtensionMode.LOAD:
+        reason = rt.layout_mismatch("weights_loaded")
+    _keeps_layout("weights_loaded", reason)
 
 
 # ---------------------------------------------------------------------------

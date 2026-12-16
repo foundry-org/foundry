@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from foundry.allocation_region import parse_size
 from foundry.integration.vllm import api, config, hooks, identity, support
 
 try:
@@ -688,6 +689,8 @@ def test_agreement_is_skipped_without_foundry(monkeypatch):
 # ---------------------------------------------------------------------------
 
 GIB = 1 << 30
+# Stands in for the loaded model; _FakeRuntime.weights gives its storages.
+MODEL = object()
 # SAVE's layout of one rank: weights in [1, 101) GiB, a buffer vLLM's
 # profiling kept in [102, 103), the KV cache in [110, 150), graph memory in
 # [150, 152). Profiling activations in [103, 110) were freed before the end.
@@ -759,6 +762,9 @@ class _FakeRuntime:
         self.layout, self.cursor, self.free = layout, cursor, free
         self.points: dict[str, int] = {}
         self.mapped: list[tuple[str, int, int]] = []
+        # Storages of MODEL as (address, bytes); inside the default region.
+        self.weights = [(0x600000000000 + 2 * GIB, GIB)]
+        self.weights_seen: list[object] = []
 
     def alloc_offset(self):
         return self.cursor
@@ -774,6 +780,14 @@ class _FakeRuntime:
 
     def premap_plan(self, step):
         return config.premap_ranges(self.layout, step, self.cursor)
+
+    def weights_refusal(self, model):
+        self.weights_seen.append(model)
+        cfg = config.get_config()
+        start = cfg.base_addr
+        return config.weights_outside_region_refusal(
+            self.weights, start, start + parse_size(cfg.region_size)
+        )
 
     def premap(self, step, ranges, end, nbytes):
         self.mapped.append((step, end, nbytes))
@@ -815,7 +829,10 @@ def test_save_records_the_layout_points_and_the_kv_budget(tmp_path, fake_rt):
     _activate_mode(tmp_path, "save")
     for point, cursor in (("load_model", 1), ("weights_loaded", 101)):
         fake_rt.cursor = cursor * GIB
-        (api.before_load_model if point == "load_model" else api.after_load_model)()
+        if point == "load_model":
+            api.before_load_model()
+        else:
+            api.after_load_model(MODEL)
     fake_rt.cursor = 110 * GIB
     assert api.replay_kv_budget() is None
     assert api.record_kv_budget(40 * GIB) == 40 * GIB
@@ -834,7 +851,7 @@ def test_load_maps_weights_first_and_kv_after_profiling(tmp_path, fake_rt):
     # while vLLM profiles.
     assert fake_rt.mapped == [("weights", 101 * GIB, 100 * GIB)]
     fake_rt.cursor = 101 * GIB
-    api.after_load_model()
+    api.after_load_model(MODEL)
     # No graph builds while vLLM profiles: their memory would count there.
     assert fake_rt.builds == []
     # vLLM's profiling ran, allocated and freed as on SAVE.
@@ -874,6 +891,62 @@ def test_load_falls_back_when_the_layout_diverges(tmp_path, fake_rt):
     fake_rt.cursor = 1 * GIB + (2 << 20)
     api.before_load_model()
     assert not api.is_active() and fake_rt.mapped == []
+
+
+REGION = 0x600000000000
+
+
+def test_weights_outside_region_refusal():
+    end = REGION + 512 * GIB
+    assert config.weights_outside_region_refusal([], REGION, end) is None
+    inside = [(REGION, GIB), (end - GIB, GIB), (REGION + 3 * GIB, 0)]
+    assert config.weights_outside_region_refusal(inside, REGION, end) is None
+    # Two views of one storage count once (the larger extent); a storage that
+    # starts inside and runs past the end is outside too; empty ones never are.
+    outside = [(1 << 40, GIB), (1 << 40, 2 * GIB), (end - GIB, 2 * GIB), (1 << 41, 0)]
+    reason = config.weights_outside_region_refusal(inside + outside, REGION, end)
+    assert reason.startswith("2 model weight storages (4.00 GiB) lie outside")
+    assert "ipc_cache" in reason and "vmm_ipc" in reason
+
+
+@pytest.mark.parametrize("mode", ["save", "load"])
+def test_weights_outside_the_region_fall_back(tmp_path, fake_rt, mode):
+    if mode == "load":
+        _load_at(tmp_path, fake_rt)
+        fake_rt.cursor = 1 * GIB
+        api.before_load_model()
+        fake_rt.cursor = 101 * GIB
+    else:
+        _activate_mode(tmp_path, "save")
+    # As when vLLM's weight-cache daemon attaches the weights over CUDA IPC.
+    fake_rt.weights = [(REGION - 8 * GIB, GIB)]
+    api.after_load_model(MODEL)
+    assert fake_rt.weights_seen == [MODEL]
+    assert not api.is_active() and fake_rt.builds == []
+    assert api.capture_one(None, lambda: None, pool=None) is None
+
+
+def test_weights_check_falls_back_with_the_other_ranks(tmp_path, fake_rt, monkeypatch):
+    _activate_mode(tmp_path, "save")
+    # This rank's weights are inside the region; another rank's are not.
+    agreed = []
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: agreed.append(ok) or False)
+    api.after_load_model(MODEL)
+    assert agreed == [True] and not api.is_active()
+
+
+def test_after_load_model_without_the_model_falls_back(tmp_path, fake_rt):
+    _activate_mode(tmp_path, "save")
+    api.after_load_model()
+    assert fake_rt.weights_seen == [] and not api.is_active()
+
+
+def test_after_load_model_is_a_no_op_when_inactive(tmp_path, fake_rt, monkeypatch):
+    _activate_mode(tmp_path, "save")
+    api.deactivate(step="test", reason="off")
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: pytest.fail("collective"))
+    api.after_load_model(MODEL)
+    assert fake_rt.weights_seen == [] and fake_rt.points == {}
 
 
 def test_load_falls_back_with_the_other_ranks(tmp_path, fake_rt, monkeypatch):
