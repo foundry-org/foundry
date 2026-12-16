@@ -1,5 +1,13 @@
 # Foundry 0.2.0 (unreleased)
 
+## Highlights
+
+- **vLLM V2-runner integration (experimental, integration API 1.0).** CUDA graph
+  persistence for vLLM's V2 model runner on stock vLLM 0.34.x through a
+  `vllm.general_plugins` entry point (`FOUNDRY_VLLM_CONFIG`,
+  `FOUNDRY_VLLM_MODE=save|load`), FULL graphs; source-pinned interim patches
+  stand in for the vLLM hooks until they exist. See `docs/vllm/overview.md`.
+
 ## Breaking
 
 - **The vLLM V1-runner integration is removed.** `foundry.integration.vllm`
