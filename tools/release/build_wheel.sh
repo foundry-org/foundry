@@ -8,7 +8,10 @@
 # through the LibTorch Stable ABI), so one wheel per CUDA major serves every
 # CPython >= 3.10 and every torch >= 2.14.
 #
-# Inside a manylinux builder container (pytorch/manylinux2_28-builder:cudaXY.Z):
+# The wheel is built for the machine's architecture (uname -m: x86_64 or aarch64).
+#
+# Inside a manylinux builder container (pytorch/manylinux2_28-builder:cudaXY.Z on
+# x86_64, pytorch/manylinuxaarch64-builder:cudaXY.Z on aarch64):
 #   tools/release/build_wheel.sh --python 3.12 --torch 2.14.1 --cuda cu130
 # From a host with docker (runs itself inside the matching builder image):
 #   tools/release/build_wheel.sh --docker --python 3.12 --torch 2.14.1 --cuda cu130
@@ -24,7 +27,8 @@
 #                       for a non-default CUDA major, e.g. cu128; PyPI rejects local versions)
 #   --out DIR           output directory for the repaired wheel             [wheelhouse]
 #   --no-smoke          skip the install + import check
-#   --docker            re-run this script inside pytorch/manylinux2_28-builder:<cuda>
+#   --docker            re-run this script inside the builder image of <cuda> and this
+#                       machine's architecture (FOUNDRY_BUILDER_IMAGE overrides it)
 #
 # Requires the vendored Boost headers (tools/release/vendor_boost.sh).
 set -euo pipefail
@@ -46,12 +50,13 @@ while [[ $# -gt 0 ]]; do
         --out) OUT="$2"; shift 2 ;;
         --no-smoke) SMOKE=0; shift ;;
         --docker) DOCKER=1; shift ;;
-        -h | --help) sed -n '5,29p' "$0"; exit 0 ;;
+        -h | --help) sed -n '5,33p' "$0"; exit 0 ;;
         *) echo "build_wheel: unknown argument $1" >&2; exit 2 ;;
     esac
 done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ARCH="$(uname -m)"
 log() { echo "build_wheel: $*"; }
 die() { echo "build_wheel: ERROR: $*" >&2; exit 1; }
 
@@ -61,8 +66,14 @@ cuda_dotted() {
     echo "${d%?}.${d: -1}"
 }
 
+case "$ARCH" in
+    x86_64) BUILDER_REPO=pytorch/manylinux2_28-builder ;;
+    aarch64) BUILDER_REPO=pytorch/manylinuxaarch64-builder ;;
+    *) die "unsupported architecture $ARCH (x86_64 or aarch64)" ;;
+esac
+
 if [[ "$DOCKER" == 1 ]]; then
-    IMAGE="${FOUNDRY_BUILDER_IMAGE:-docker.io/pytorch/manylinux2_28-builder:cuda$(cuda_dotted "$CUDA_TAG")}"
+    IMAGE="${FOUNDRY_BUILDER_IMAGE:-docker.io/$BUILDER_REPO:cuda$(cuda_dotted "$CUDA_TAG")}"
     FWD=()
     for a in "${ARGS[@]}"; do [[ "$a" != --docker ]] && FWD+=("$a"); done
     PODMAN=0
@@ -107,7 +118,7 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$OUT"
 
 # torch (+ its nvidia-* deps) is downloaded once and reused by the smoke venv.
-log "python $("$PYBIN" -V 2>&1), torch ${TORCH_VER} (${CUDA_TAG}), CUDA_HOME=$CUDA_HOME"
+log "$ARCH, python $("$PYBIN" -V 2>&1), torch ${TORCH_VER} (${CUDA_TAG}), CUDA_HOME=$CUDA_HOME"
 "$PYBIN" -m venv "$WORK/build-venv"
 BPY="$WORK/build-venv/bin/python"
 "$BPY" -m pip install -q -U pip
@@ -179,7 +190,7 @@ EXCL_ARGS=()
 for e in "${EXCLUDES[@]}"; do EXCL_ARGS+=(--exclude "$e"); done
 log "auditwheel repair"
 LD_LIBRARY_PATH="$AW_LD" \
-    "$AW" repair --plat manylinux_2_28_x86_64 "${EXCL_ARGS[@]}" -w "$WORK/repaired" "$RAW"
+    "$AW" repair --plat "manylinux_2_28_$ARCH" "${EXCL_ARGS[@]}" -w "$WORK/repaired" "$RAW"
 WHEEL="$(ls "$WORK"/repaired/foundry_core-*.whl)"
 LD_LIBRARY_PATH="$AW_LD" "$AW" show "$WHEEL" || log "WARNING: auditwheel show exited nonzero"
 
@@ -189,7 +200,7 @@ unzip -l "$WHEEL" | tee "$WORK/wheel.list"
 grep -qE ' foundry/libcuda_hook\.so$' "$WORK/wheel.list" || die "foundry/libcuda_hook.so missing from the wheel"
 grep -qE ' foundry/libfoundry_ops\.so$' "$WORK/wheel.list" || die "foundry/libfoundry_ops.so missing from the wheel"
 grep -qE ' foundry/ops\.py$' "$WORK/wheel.list" || die "foundry/ops.py missing from the wheel"
-[[ "$(basename "$WHEEL")" == *-py3-none-manylinux* ]] || die "expected a py3-none-manylinux wheel, got $(basename "$WHEEL")"
+[[ "$(basename "$WHEEL")" == *-py3-none-manylinux*_"$ARCH".whl ]] || die "expected a py3-none-manylinux $ARCH wheel, got $(basename "$WHEEL")"
 grep -q 'libcuda_hook-' "$WORK/wheel.list" && die "auditwheel grafted a renamed libcuda_hook copy"
 grep -qE 'foundry_core\.libs/.*(boost|torch|c10|cudart|libcuda)' "$WORK/wheel.list" \
     && die "auditwheel grafted a library that must come from the host/torch"
