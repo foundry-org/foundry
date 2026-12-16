@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 import struct
 from pathlib import Path
 
@@ -82,8 +83,9 @@ def save(ws: Path, noise_seed=0, config=None, **kw) -> Path:
 
 
 def noise_file(tmp_path: Path) -> str:
+    """The Indexing node (node 3) of both graphs: a word that differs between SAVEs."""
     p = tmp_path / "noise.json"
-    sa.write_noise(str(p), [(INDEXING, 1, 0)], source="test")
+    sa.write_noise(str(p), [(f"graph_{i}.cugraph", 3, 1, 0) for i in range(2)], source="test")
     return str(p)
 
 
@@ -203,7 +205,49 @@ def test_undeclared_difference_is_refused_unless_it_is_noise(tmp_path):
     control = save(tmp_path / "b", noise_seed=1)
     b = sa.derive(str(ws), controls=[str(control)])
     assert b["evidence"]["noise_words"] == 2
-    assert b["evidence"]["noise_positions"] == 1
+    assert b["evidence"]["noise_positions"] == 2  # one site per graph
+
+
+def test_noise_at_another_node_of_the_kernel_explains_nothing(tmp_path):
+    """Noise is a site, not a kernel: a weight pointer that is stable per rank but shifted
+    on odd ranks stays unexplained when another node of the same kernel is noisy."""
+
+    def ws_at(root, seed):
+        for rank in range(WORLD):
+            d = root / f"rank_{rank}"
+            d.mkdir(parents=True)
+            weight = 0x420000001000 + (rank % 2) * 512
+            scratch = 0x7F0000000000 + 0x1000 * (seed * 16 + rank + 1)  # differs every SAVE
+            nodes = [
+                kernel(DISPATCH, dispatch_params(rank)),
+                kernel("elementwise", [struct.pack("<Q", weight)]),
+                kernel("elementwise", [struct.pack("<Q", scratch)]),
+            ]
+            (d / "graph.cugraph").write_bytes(cugraph(nodes))
+        return root
+
+    ws = ws_at(tmp_path / "a", 0)
+    controls = [str(ws_at(tmp_path / f"c{i}", i + 1)) for i in range(2)]
+    with pytest.raises(Refused, match=r"1 unexplained word\(s\).*node 1 \(elementwise\)"):
+        sa.derive(str(ws), controls=controls)
+    sites = sa.noise_positions(str(ws / "rank_1"), controls[0] + "/rank_1")
+    assert sites == {("graph.cugraph", 2, 0, 0)}
+
+
+def test_noise_files_of_the_kernel_format_are_refused(tmp_path):
+    p = tmp_path / "old.json"
+    p.write_text(json.dumps({"format": "foundry-noise/1", "positions": [[INDEXING, 1, 0]]}))
+    with pytest.raises(Refused, match="collect it again"):
+        sa.read_noise(str(p))
+
+
+def test_graphs_in_subdirectories_are_refused(tmp_path):
+    ws = save(tmp_path / "a")
+    for rank in range(WORLD):
+        d = ws / f"rank_{rank}"
+        (d / "graph_0.cugraph").rename(d / "sub" / "graph_0.cugraph")
+    with pytest.raises(Refused, match="subdirectories"):
+        sa.derive(str(ws), noise=sa.read_noise(noise_file(tmp_path)))
 
 
 def test_wrong_declared_index_is_refused(tmp_path):
@@ -333,6 +377,13 @@ def test_plan_gives_this_ranks_values(shared):
         ("file", "sha256 differs"),
         ("extra", "files differ from the binding's: extra"),
         ("malformed", "malformed binding"),
+        ("missing-binding", "cannot read the binding"),
+        ("binding-is-dir", "cannot read the binding"),
+        ("files-list", "malformed binding"),
+        ("infinite-rule", "malformed binding"),
+        ("deep-json", "not JSON"),
+        ("unbound-site", "sites in files it does not bind"),
+        ("unreadable-graph", "cannot read the archive"),
     ],
 )
 def test_plan_refuses(shared, change, match):
@@ -359,6 +410,27 @@ def test_plan_refuses(shared, change, match):
         del doc["sites"][0]["node"]
         path.write_text(json.dumps(doc))
         kw.pop("pin")
+    elif change == "missing-binding":
+        path = path.with_name("missing.json")
+    elif change == "binding-is-dir":
+        path = ws
+    elif change in ("files-list", "infinite-rule", "unbound-site"):
+        doc = json.loads(path.read_text())
+        if change == "files-list":
+            doc["files"] = sorted(doc["files"])
+        elif change == "infinite-rule":
+            doc["rules"][0]["a"] = float("inf")
+        else:
+            doc["sites"][0]["file"] = "elsewhere.cugraph"
+        path.write_text(json.dumps(doc))
+        kw.pop("pin")
+    elif change == "deep-json":
+        path.write_text("[" * 100000 + "]" * 100000)
+        kw.pop("pin")
+    elif change == "unreadable-graph":
+        # Listed under its name, unreadable (a dangling link; chmod does not stop root).
+        os.remove(ws / "rank_0" / "graph_0.cugraph")
+        os.symlink(ws / "nowhere", ws / "rank_0" / "graph_0.cugraph")
     with pytest.raises(Refused, match=match):
         sa.plan(str(path), str(ws / "rank_0"), rank, **kw)
 
