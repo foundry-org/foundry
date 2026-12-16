@@ -5,11 +5,21 @@
 These functions are the surface vLLM calls when CUDA graph persistence is on:
 the Foundry logic (what to capture, archive and restore, where memory must
 sit) stays here, and vLLM keeps small, generic call sites that pass values.
-Until vLLM has a call site, :mod:`.patches` installs a guarded stand-in that
-calls the same function; each patch names the vLLM hook meant to replace it
-and is skipped once vLLM has that hook. :mod:`.plugin` activates the
-integration on a plain ``vllm serve`` (a ``vllm.general_plugins`` entry point,
-inert unless ``FOUNDRY_VLLM_CONFIG`` names a TOML).
+
+Two routes reach them:
+
+- **vLLM's own interface** (``--cuda-graph-persistence {save,load}`` and
+  ``--cuda-graph-persistence-config <toml>``, a vLLM with
+  ``vllm.v1.worker.gpu.cudagraph_persistence``): vLLM's thin Foundry adapter
+  imports this module, checks :data:`INTEGRATION_API_VERSION` and calls the
+  functions below from its ``CudaGraphPersistenceBackend`` call sites. Nothing
+  is patched.
+- **The interim plugin** (vLLM 0.34): :mod:`.patches` installs a guarded
+  stand-in for each missing call site that calls the same function; each
+  patch names the vLLM hook meant to replace it. :mod:`.plugin` activates the
+  integration on a plain ``vllm serve`` (a ``vllm.general_plugins`` entry
+  point, inert unless ``FOUNDRY_VLLM_CONFIG`` names a TOML) and stands aside
+  when vLLM has its own interface.
 
 Compatibility: a caller checks :data:`INTEGRATION_API_VERSION`. The major
 number changes when a function below is removed or changes its signature or
@@ -24,6 +34,12 @@ integration). Version history:
   (lean LOAD, ``[lean_load]``); the memory plan: :func:`replay_kv_budget`
   returns a budget on SAVE and LOAD, :func:`record_kv_budget` takes
   ``peak_activation``.
+- 1.3: :func:`activate` runs without a TOML (``config_path=None``: the
+  defaults), :func:`capture_one` returns None outside a
+  :func:`capture_scope` (graph sets Foundry does not persist capture
+  natively). The None return is a contract change for 1.0-1.2 callers that
+  treat None as an error while active (the interim ``capture_hook.ApiBackend``
+  raises on it); vLLM's adapter, the only caller of 1.3, handles it.
 
 Call sites (vLLM side, in process order). Each entry gives the vLLM site, the
 function(s), the seam ID of the vLLM hook spec, and today's interim stand-in:
@@ -113,7 +129,7 @@ from typing import Any
 
 logger = logging.getLogger("vllm.foundry.api")
 
-INTEGRATION_API_VERSION = (1, 2)
+INTEGRATION_API_VERSION = (1, 3)
 MODES = ("save", "load")
 # Path of the Foundry TOML of the engine; unset means the integration is off.
 CONFIG_ENV = "FOUNDRY_VLLM_CONFIG"
@@ -142,10 +158,11 @@ class Unsupported(Exception):
 # ---------------------------------------------------------------------------
 
 
-def activate(*, mode: str | None, config_path: str) -> bool:
-    """Load the Foundry TOML at ``config_path`` into this process; ``mode``,
-    when given, replaces the TOML's. Returns whether persistence is on (mode
-    ``save`` or ``load``). Idempotent for the same arguments."""
+def activate(*, mode: str | None, config_path: str | None) -> bool:
+    """Load the Foundry TOML at ``config_path`` (None: the defaults) into this
+    process; ``mode``, when given, replaces the TOML's. Returns whether
+    persistence is on (mode ``save`` or ``load``). Idempotent for the same
+    arguments."""
     from foundry.integration.vllm.config import (
         CUDAGraphExtensionMode,
         load_graph_extension_config,
@@ -153,7 +170,7 @@ def activate(*, mode: str | None, config_path: str) -> bool:
 
     if mode is not None and mode not in MODES:
         raise ValueError(f"[foundry] mode must be one of {MODES}, got {mode!r}")
-    if not os.path.isfile(config_path):
+    if config_path is not None and not os.path.isfile(config_path):
         raise FileNotFoundError(f"[foundry] Foundry config {config_path!r} does not exist")
     cfg = load_graph_extension_config(config_path, mode=mode)
     if cfg.mode == CUDAGraphExtensionMode.NONE:
@@ -433,8 +450,10 @@ def capture_one(desc: Any, forward: Callable[[], Any], *, pool: Any, stream: Any
     ``CudaGraphManager``: ``forward`` runs the model once and returns its
     output buffers. SAVE captures and archives the graph; LOAD restores it and
     runs no forward. Returns ``(graph, output)`` (``graph`` has ``replay()``),
-    or None to capture natively (Foundry inactive). ``stream`` is accepted for
-    the seam's signature; Foundry captures on its own fixed stream."""
+    or None to capture natively: Foundry inactive, or outside a
+    :func:`capture_scope` (a graph set Foundry does not persist). ``stream`` is
+    accepted for the seam's signature; Foundry captures on its own fixed
+    stream."""
     from foundry.integration.vllm import hooks
 
     return hooks.capture_one(desc, forward, pool=pool)
