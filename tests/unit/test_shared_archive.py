@@ -18,7 +18,7 @@ import struct
 from pathlib import Path
 
 import pytest
-from _cugraph import (
+from _cugraph_helpers import (
     build_param_patch_driver,
     cugraph,
     empty,
@@ -98,6 +98,84 @@ def driver(tmp_path_factory):
 # --- derive ---------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("metadata", [False, True])
+def test_no_graphs_refused(tmp_path, metadata):
+    for rank in range(2):
+        d = tmp_path / f"rank_{rank}"
+        d.mkdir()
+        if metadata:
+            (d / "layout.json").write_text("{}")
+    with pytest.raises(Refused, match="no .cugraph"):
+        sa.derive(str(tmp_path))
+    with pytest.raises(Refused, match="no .cugraph"):
+        sa.bind_declared(str(tmp_path / "rank_0"), [], range(2))
+
+
+@pytest.mark.parametrize(
+    "data, reason",
+    [
+        (cugraph([], version=2), "unsupported .cugraph version 2"),
+        (cugraph([], version=4), "unsupported .cugraph version 4"),
+        (b"truncated", "truncated .cugraph"),
+        (bytes(64), "not a .cugraph"),
+    ],
+)
+def test_bad_graph_raises_refused(tmp_path, data, reason):
+    for rank in range(2):
+        d = tmp_path / f"rank_{rank}"
+        d.mkdir()
+        (d / "bad.cugraph").write_bytes(data)
+    with pytest.raises(Refused, match=reason):
+        sa.derive(str(tmp_path))
+    with pytest.raises(Refused, match=reason):
+        sa.bind_declared(str(tmp_path / "rank_0"), [], range(2))
+
+
+def test_param_data_must_contain_the_full_value(tmp_path):
+    data = bytearray(cugraph([kernel("ordinary", [u32(0)])]))
+    struct.pack_into("<I", data, section(data, 3)[0] + 4, 4096)
+    (tmp_path / "bad.cugraph").write_bytes(data)
+    with pytest.raises(Refused, match="param 0: out of range"):
+        sa.bind_declared(str(tmp_path), [], range(2))
+
+
+@pytest.mark.parametrize("stored", [288, 416])
+def test_partial_nccl_argument_buffer(tmp_path, driver, stored):
+    # The last stored word is patchable. The next word belongs to a different node.
+    for rank in range(2):
+        d = tmp_path / f"rank_{rank}"
+        d.mkdir()
+        data = bytearray(
+            cugraph(
+                [
+                    kernel("ncclKernel", [bytes(stored - 4) + u32(rank)], arg_buffer=True),
+                    kernel("next", [u32(0)], arg_buffer=True),
+                ]
+            )
+        )
+        struct.pack_into("<I", data, section(data, 3)[0] + 4, 4096)
+        (d / "graph.cugraph").write_bytes(data)
+
+    canonical = tmp_path / "rank_0"
+    decl = sa.RankArgument("rank", ("ncclKernel",), param=0, offset=stored - 4)
+    binding = sa.derive(str(tmp_path), [decl])
+    assert binding["sites"] == sa.bind_declared(str(canonical), [decl], range(2))["sites"]
+    path = tmp_path / sa.BINDING_FILE
+    pin = sa.write_binding(str(path), binding)
+    patches = sa.plan(str(path), str(canonical), 1, pin=pin)
+    src = canonical / "graph.cugraph"
+    assert run_param_patch_driver(driver, src, tmp_path / "out", patches) == (
+        "OK 1",
+        (tmp_path / "rank_1" / src.name).read_bytes(),
+    )
+
+    with pytest.raises(Refused, match="no param"):
+        sa.bind_declared(str(canonical), [dataclasses.replace(decl, offset=stored)], range(2))
+    outside = (src.name, "ncclKernel", 0, stored, 4, 1, 0, 0)
+    line, output = run_param_patch_driver(driver, src, tmp_path / "out", [outside])
+    assert line.startswith("THROW") and "out of range" in line and output is None
+
+
 def test_derive_finds_the_rank_argument_per_build(tmp_path):
     for layout, at in (("upstream", 21), ("sgl", 22)):
         ws = save(tmp_path / layout, layout=layout)
@@ -175,6 +253,34 @@ def declared(dispatch=21, combine=19):
     ]
 
 
+def test_weight_pointer_shift_on_odd_ranks(tmp_path):
+    """Equal allocation totals can hide a different live weight address."""
+    ws = tmp_path / "save"
+    for rank in range(WORLD):
+        d = ws / f"rank_{rank}"
+        d.mkdir(parents=True)
+        ptr = 0x420000001000 + (rank % 2) * 512
+        nodes = [
+            kernel(DISPATCH, dispatch_params(rank)),
+            kernel("read_weight", [struct.pack("<Q", ptr)]),
+        ]
+        (d / "graph.cugraph").write_bytes(cugraph(nodes))
+        (d / "layout.json").write_text(json.dumps({"final_alloc_offset": 8192}))
+
+    with pytest.raises(Refused, match=r"1 unexplained word\(s\).*read_weight.*param 0 \+0"):
+        sa.derive(str(ws))
+
+    # A single-rank SAVE can validate the dispatch argument but cannot see this shift.
+    dispatch, _ = declared()
+    b = sa.bind_declared(str(ws / "rank_0"), [dispatch], range(WORLD))
+    assert b["method"] == "declared"
+    assert [site["node"] for site in b["sites"]] == [0]
+    path = ws / sa.BINDING_FILE
+    pin = sa.write_binding(str(path), b)
+    with pytest.raises(Refused, match="allow_declared=True"):
+        sa.plan(str(path), str(ws / "rank_0"), 1, pin=pin)
+
+
 def test_declared_binding_from_one_rank_matches_the_derived_sites(tmp_path):
     ws = save(tmp_path / "a")
     b = sa.bind_declared(str(ws / "rank_0"), declared(), range(WORLD))
@@ -182,6 +288,10 @@ def test_declared_binding_from_one_rank_matches_the_derived_sites(tmp_path):
     assert b["method"] == "declared" and b["ranks"] == list(range(WORLD))
     assert sorted(map(json.dumps, b["sites"])) == sorted(map(json.dumps, d["sites"]))
     assert b["files"] == d["files"]
+    path = ws / sa.BINDING_FILE
+    pin = sa.write_binding(str(path), b)
+    patches = sa.plan(str(path), str(ws / "rank_0"), 1, pin=pin, allow_declared=True)
+    assert len(patches) == len(d["sites"])
 
 
 def test_declared_binding_with_a_wrong_index_or_no_index_is_refused(tmp_path):
@@ -253,6 +363,39 @@ def test_plan_refuses(shared, change, match):
         sa.plan(str(path), str(ws / "rank_0"), rank, **kw)
 
 
+def test_plan_refuses_unknown_method_even_with_opt_in(shared):
+    ws, path, _ = shared
+    doc = json.loads(path.read_text())
+    doc["method"] = "unknown"
+    path.write_text(json.dumps(doc))
+    with pytest.raises(Refused, match="unknown binding method"):
+        sa.plan(str(path), str(ws / "rank_0"), 1, allow_declared=True)
+
+
+def test_identical_graphs_need_no_patches_but_still_require_supported_version(tmp_path):
+    for rank in range(2):
+        d = tmp_path / f"rank_{rank}"
+        d.mkdir()
+        (d / "same.cugraph").write_bytes(cugraph([kernel("same", [u32(7)])]))
+    path = str(tmp_path / sa.BINDING_FILE)
+    pin = sa.write_binding(path, sa.derive(str(tmp_path)))
+    canonical = tmp_path / "rank_0"
+    assert sa.plan(path, str(canonical), 1, pin=pin) == []
+    (canonical / "same.cugraph").write_bytes(cugraph([kernel("same", [u32(7)])], version=4))
+    with pytest.raises(Refused, match="unsupported .cugraph version 4"):
+        sa.plan(path, str(canonical), 1, pin=pin, verify="size")
+
+
+def test_plan_refuses_unsupported_version_without_hashes(shared):
+    ws, path, pin = shared
+    graph_path = ws / "rank_0" / "graph_0.cugraph"
+    data = bytearray(graph_path.read_bytes())
+    struct.pack_into("<I", data, 8, 4)
+    graph_path.write_bytes(data)
+    with pytest.raises(Refused, match="unsupported .cugraph version 4"):
+        sa.plan(str(path), str(ws / "rank_0"), 1, pin=pin, verify="size")
+
+
 def test_plan_checks_sites_without_hashes(shared):
     ws, path, _pin = shared
     doc = json.loads(path.read_text())
@@ -321,3 +464,8 @@ def test_cli(tmp_path, capsys):
     argv += ["--arg", "deep_ep.low_latency_combine.rank=19"]
     assert sa.main(argv) == 0
     assert json.loads(out.read_text())["method"] == "declared"
+    check = ["check", str(out), str(ws / "rank_0"), "--rank", "3"]
+    assert sa.main(check) == 1
+    assert "allow_declared=True" in capsys.readouterr().err
+    assert sa.main(check + ["--allow-declared"]) == 0
+    assert "rank 3: 6 patches" in capsys.readouterr().out

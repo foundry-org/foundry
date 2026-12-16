@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the Foundry project
 """Shared rank-bound archives: one archive directory for every rank of a world.
 
-The ranks of an expert-parallel world SAVE graphs that differ only in a few
+Ranks can share graphs of one world width when they differ only in a few
 kernel-parameter words (an all-to-all kernel's rank argument) and in words that
 differ between any two SAVEs (capture noise). A *binding* lets every rank of
 the same world width LOAD one rank's directory (the canonical rank's): it lists
@@ -27,6 +27,7 @@ Producing a binding (both write the same format, :data:`FORMAT`):
   a single-rank SAVE): every node a declaration names gets a site at the
   declared parameter, which must hold the canonical rank's value. It cannot see
   undeclared differences; the binding says so (``method: "declared"``).
+  :func:`plan` refuses these bindings unless passed ``allow_declared=True``.
 
 LOAD: :func:`plan` checks a binding against this rank and the canonical
 directory (format, rank, the integration's pin of the binding bytes, library
@@ -97,14 +98,23 @@ KNOWN_RANK_ARGUMENTS = (
 # .cugraph kernel parameters (include/BinaryGraphFormat.h)
 # ---------------------------------------------------------------------------
 
-_HDR = struct.Struct("<8sIIIIIIII")
+_HDR = struct.Struct("<8sIIIIIIII24x")
 _SEC = struct.Struct("<IIQQ")
-_NODE = 168
-_S_STR, _S_NODE, _S_PIDX, _S_PDATA, _S_ARGS = 0, 1, 3, 4, 5
+# Mirror validate_header, SectionType and BinNodeEntry in BinaryGraphFormat.h.
+_FORMAT_VERSION = 3
+_SECTION_STRING_TABLE = 0
+_SECTION_NODE_TABLE = 1
+_SECTION_KERNEL_PARAM_INDEX = 3
+_SECTION_KERNEL_PARAM_DATA = 4
+_SECTION_ARG_BUFFER_DATA = 5
+_NODE_SIZE = 168
+# The BinKernelNode payload starts 8 bytes into BinNodeEntry.
+_FUNCTION_NAME = 8 + 36  # function_name_offset, function_name_length
+_PARAM_REFS = 8 + 120  # param_index_offset, num_params, arg_buffer_offset, arg_buffer_size
 _NO_ARGS = 0xFFFFFFFF
 
 
-class Graph:
+class _CugraphParams:
     """Where a ``.cugraph`` keeps its kernel parameters, as byte ranges of the
     file: ``names[node]``; ``params[node]`` = [(file offset, size)] per
     parameter (in the param-data section or in the node's argument buffer)."""
@@ -113,50 +123,64 @@ class Graph:
         try:
             self._parse(data, name)
         except struct.error as e:
-            raise ValueError(f"{name}: truncated .cugraph ({e})") from None
+            raise Refused(f"{name}: truncated .cugraph ({e})") from None
+
+    @staticmethod
+    def header(data: bytes, name: str) -> tuple[int, int]:
+        if len(data) < _HDR.size:
+            raise Refused(f"{name}: truncated .cugraph header")
+        magic, version, _flags, n_nodes, _nd, _ng, n_sec, _ns, _kwo = _HDR.unpack_from(data, 0)
+        if magic != b"CUGRAPH\0":
+            raise Refused(f"{name}: not a .cugraph file")
+        if version != _FORMAT_VERSION:
+            raise Refused(f"{name}: unsupported .cugraph version {version}")
+        return n_nodes, n_sec
 
     def _parse(self, data: bytes, name: str) -> None:
-        magic, _ver, _flags, n_nodes, _nd, _ng, n_sec, _ns, _kwo = _HDR.unpack_from(data, 0)
-        if magic != b"CUGRAPH\0":
-            raise ValueError(f"{name}: not a .cugraph file")
+        n_nodes, n_sec = self.header(data, name)
         sec: dict[int, tuple[int, int]] = {}
         for i in range(n_sec):
-            t, _p, off, size = _SEC.unpack_from(data, 64 + _SEC.size * i)
+            t, _p, off, size = _SEC.unpack_from(data, _HDR.size + _SEC.size * i)
             if off + size > len(data):
-                raise ValueError(f"{name}: section {t} ends past the file")
+                raise Refused(f"{name}: section {t} ends past the file")
             sec[t] = (off, size)
-        s_off, s_size = sec.get(_S_STR, (0, 0))
-        n_off, n_size = sec.get(_S_NODE, (0, 0))
-        i_off, i_size = sec.get(_S_PIDX, (0, 0))
-        d_off, d_size = sec.get(_S_PDATA, (0, 0))
-        a_off, a_size = sec.get(_S_ARGS, (0, 0))
-        if n_nodes * _NODE > n_size:
-            raise ValueError(f"{name}: {n_nodes} nodes do not fit the node table")
+        s_off, s_size = sec.get(_SECTION_STRING_TABLE, (0, 0))
+        n_off, n_size = sec.get(_SECTION_NODE_TABLE, (0, 0))
+        i_off, i_size = sec.get(_SECTION_KERNEL_PARAM_INDEX, (0, 0))
+        d_off, d_size = sec.get(_SECTION_KERNEL_PARAM_DATA, (0, 0))
+        a_off, a_size = sec.get(_SECTION_ARG_BUFFER_DATA, (0, 0))
+        if n_nodes * _NODE_SIZE > n_size:
+            raise Refused(f"{name}: {n_nodes} nodes do not fit the node table")
         self.size = len(data)
         self.names: dict[int, str] = {}
         self.params: dict[int, list[tuple[int, int]]] = {}
         for n in range(n_nodes):
-            e = n_off + _NODE * n
+            e = n_off + _NODE_SIZE * n
             if data[e + 4] != 0:  # not a kernel node
                 continue
-            fn_off, fn_len = struct.unpack_from("<II", data, e + 8 + 36)
-            pio, npar, abo, abs_ = struct.unpack_from("<IIII", data, e + 8 + 120)
+            fn_off, fn_len = struct.unpack_from("<II", data, e + _FUNCTION_NAME)
+            pio, npar, abo, abs_ = struct.unpack_from("<IIII", data, e + _PARAM_REFS)
             if fn_off + fn_len > s_size:
-                raise ValueError(f"{name}: node {n}: function name out of range")
+                raise Refused(f"{name}: node {n}: function name out of range")
             self.names[n] = data[s_off + fn_off : s_off + fn_off + fn_len].decode(errors="replace")
             if abo == _NO_ARGS:
                 block, block_size = d_off, d_size
             else:
                 if abo + abs_ > a_size:
-                    raise ValueError(f"{name}: node {n}: argument buffer out of range")
+                    raise Refused(f"{name}: node {n}: argument buffer out of range")
                 block, block_size = a_off + abo, abs_
             spans = []
             for j in range(npar):
                 if pio + 8 * j + 8 > i_size:
-                    raise ValueError(f"{name}: node {n}: parameter index out of range")
+                    raise Refused(f"{name}: node {n}: parameter index out of range")
                 doff, size = struct.unpack_from("<II", data, i_off + pio + 8 * j)
+                # An extra-style launch can pass just a prefix of the final
+                # parameter (e.g. NCCL declares 4096 bytes but passes 288).
+                # Ordinary param data must always contain the full value.
+                if abo != _NO_ARGS and j == npar - 1 and doff < block_size:
+                    size = min(size, block_size - doff)
                 if doff + size > block_size:
-                    raise ValueError(f"{name}: node {n} param {j}: out of range")
+                    raise Refused(f"{name}: node {n} param {j}: out of range")
                 spans.append((block + doff, size))
             self.params[n] = spans
         # every parameter byte range, sorted, for mapping a file offset to its word
@@ -188,7 +212,7 @@ class Graph:
         if node not in self.params:
             raise ValueError(f"node {node} is not a kernel node")
         ps = self.params[node]
-        if param >= len(ps) or offset + width > ps[param][1]:
+        if not 0 <= param < len(ps) or offset < 0 or width <= 0 or offset + width > ps[param][1]:
             raise ValueError(f"node {node} ({self.names[node][:80]}): no param {param} +{offset}")
         return ps[param][0] + offset
 
@@ -231,6 +255,8 @@ def archive_files(rank_dir: str) -> list[str]:
         for f in files:
             out.append(os.path.relpath(os.path.join(root, f), rank_dir))
     names = set(out)
+    if not any(f.endswith(".cugraph") for f in names):
+        raise Refused(f"{rank_dir}: no .cugraph files")
     return sorted(f for f in out if not (f.endswith(".json") and f[:-5] + ".cugraph" in names))
 
 
@@ -265,7 +291,7 @@ def noise_positions(rank_dir: str, control_dir: str) -> set[tuple[str, int, int]
         a, b = _read(os.path.join(rank_dir, f)), _read(os.path.join(control_dir, f))
         if len(a) != len(b):
             raise Refused(f"{control_dir}/{f}: {len(b)} bytes, {len(a)} in {rank_dir}")
-        g = Graph(a, f)
+        g = _CugraphParams(a, f)
         for at in _diff_offsets(a, b):
             w = g.word_at(at)
             if w is None:
@@ -385,7 +411,7 @@ def derive(
     declared_nodes = []  # (file, node, name, declaration, {(param, offset, width): {rank: value}})
     for f in (f for f in files if f.endswith(".cugraph")):
         cb = _read(os.path.join(dirs[canonical], f))
-        g = Graph(cb, f)
+        g = _CugraphParams(cb, f)
         bufs = {canonical: cb}
         for r, d in dirs.items():
             b = cb if r == canonical else _read(os.path.join(d, f))
@@ -497,7 +523,12 @@ def bind_declared(
 ) -> dict[str, Any]:
     """The binding of one rank's archive from declarations alone (no second rank's capture):
     every kernel node a declaration names gets a site at its parameter, which must hold
-    ``canonical``. Every declaration needs ``param``. Refused otherwise."""
+    ``canonical``. Every declaration needs ``param``. Refused otherwise.
+
+    Prefer :func:`derive` with all ranks. A single capture cannot reveal different
+    weight addresses on other ranks. The caller must independently establish that
+    all undeclared arguments are safe to reuse before sharing this archive.
+    """
     ranks = sorted(set(ranks))
     if canonical not in ranks:
         raise Refused(f"canonical rank {canonical} is not one of {ranks}")
@@ -508,7 +539,7 @@ def bind_declared(
     raw_sites, problems = [], []
     for f in (f for f in files if f.endswith(".cugraph")):
         data = _read(os.path.join(rank_dir, f))
-        g = Graph(data, f)
+        g = _CugraphParams(data, f)
         for n, name in sorted(g.names.items()):
             d = next((d for d in declarations if d.matches(name)), None)
             if d is not None:
@@ -587,13 +618,15 @@ def plan(
     builds: Mapping[str, str] | None = None,
     world_size: int | None = None,
     verify: str = "sha256",
+    allow_declared: bool = False,
 ) -> list[tuple]:
     """Patches for ``rank`` to LOAD ``rank_dir`` (the canonical rank's directory) with
     the binding at ``binding_path``, as :func:`apply` / ``ops.set_param_patches`` take
     them; Refused with the reason otherwise. ``pin``: the binding's sha256 as the
     integration's manifest records it; ``builds``: this process's library builds;
     ``verify``: ``"sha256"`` (every file's hash) or ``"size"`` (sizes; the sites are
-    checked either way)."""
+    checked either way). Only set ``allow_declared=True`` if the integration has
+    verified that the single capture is safe to reuse on every rank."""
     raw = _read(binding_path)
     if pin is not None and hashlib.sha256(raw).hexdigest() != pin:
         raise Refused(f"{binding_path}: sha256 is not the pinned {pin}")
@@ -603,6 +636,11 @@ def plan(
         raise Refused(f"{binding_path}: not JSON ({e})") from None
     if not isinstance(b, dict) or b.get("format") != FORMAT:
         raise Refused(f"{binding_path}: not a {FORMAT} binding")
+    if b.get("method") == "declared":
+        if allow_declared is not True:
+            raise Refused(f"{binding_path}: declared binding requires allow_declared=True")
+    elif b.get("method") != "derived":
+        raise Refused(f"{binding_path}: unknown binding method {b.get('method')!r}")
     try:
         return _plan(b, rank_dir, rank, builds, world_size, verify)
     except (KeyError, TypeError, ValueError, IndexError) as e:
@@ -636,13 +674,18 @@ def _plan(b, rank_dir, rank, builds, world_size, verify) -> list[tuple]:
             raise Refused(f"{path}: {os.path.getsize(path)} bytes, the binding's {meta['size']}")
         sites = by_file.get(f, [])
         if verify == "size" and not sites:
+            if f.endswith(".cugraph"):
+                with open(path, "rb") as stream:
+                    _CugraphParams.header(stream.read(_HDR.size), f)
             continue
         data = _read(path)
         if verify == "sha256" and hashlib.sha256(data).hexdigest() != meta["sha256"]:
             raise Refused(f"{path}: sha256 differs from the binding's")
         if not sites:
+            if f.endswith(".cugraph"):
+                _CugraphParams.header(data, f)
             continue
-        g = Graph(data, f)
+        g = _CugraphParams(data, f)
         for s in sites:
             rule = rules[s["rule"]]
             width = int(rule["width"])
@@ -738,6 +781,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     k.add_argument("rank_dir")
     k.add_argument("--rank", type=int, required=True)
     k.add_argument("--pin")
+    k.add_argument("--allow-declared", action="store_true", help="accept a single-rank binding")
     n = sub.add_parser("noise", help="noise positions of two SAVEs of one world")
     n.add_argument("workspace")
     n.add_argument("control")
@@ -769,7 +813,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             pin = write_binding(a.out, b)
             print(f"[foundry] {_summary(b)}\n[foundry] wrote {a.out}, sha256 {pin}")
         elif a.cmd == "check":
-            patches = plan(a.binding, a.rank_dir, a.rank, pin=a.pin)
+            patches = plan(
+                a.binding, a.rank_dir, a.rank, pin=a.pin, allow_declared=a.allow_declared
+            )
             print(f"[foundry] rank {a.rank}: {len(patches)} patches")
         else:
             pos: set = set()

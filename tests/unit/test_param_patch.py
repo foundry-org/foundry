@@ -14,7 +14,7 @@ from __future__ import annotations
 import struct
 
 import pytest
-from _cugraph import (
+from _cugraph_helpers import (
     COMPLETE_ATTRS,
     FLAGS,
     build_param_patch_driver,

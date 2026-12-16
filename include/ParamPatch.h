@@ -151,6 +151,10 @@ class PatchSet {
           refuse(path, where + ": argument buffer out of range");
         block = args.offset + k.arg_buffer_offset;
         block_size = k.arg_buffer_size;
+        // An extra-style launch (e.g. NCCL) can store only a prefix of its final
+        // parameter. A patch must fit both the declaration and the stored bytes.
+        if (p.param == k.num_params - 1 && pe.data_offset < block_size)
+          pe.size = std::min<size_t>(pe.size, block_size - pe.data_offset);
       }
       if (size_t{p.offset} + p.width > pe.size || pe.data_offset > block_size ||
           pe.size > block_size - pe.data_offset)

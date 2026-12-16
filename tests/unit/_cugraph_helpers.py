@@ -91,7 +91,7 @@ def build_param_patch_driver(out_dir: Path) -> Path | None:
     cxx = shutil.which("g++") or shutil.which("c++")
     if cxx is None:
         return None
-    repo = Path(__file__).resolve().parents[1]
+    repo = Path(__file__).resolve().parents[2]
     out = out_dir / "param_patch_driver"
     src = repo / "tests" / "unit" / "csrc" / "param_patch_driver.cpp"
     subprocess.run(
@@ -102,7 +102,9 @@ def build_param_patch_driver(out_dir: Path) -> Path | None:
     return out
 
 
-def run_param_patch_driver(driver: Path, path: Path, out: Path, patches) -> tuple[str, bytes | None]:
+def run_param_patch_driver(
+    driver: Path, path: Path, out: Path, patches
+) -> tuple[str, bytes | None]:
     """Apply ``patches`` ((file, kernel, param, offset, width, value, expect, node)) to the
     bytes of ``path`` as read_binary_graph_file does: ("OK <words>", bytes) or ("THROW ...", None)."""
     out.unlink(missing_ok=True)

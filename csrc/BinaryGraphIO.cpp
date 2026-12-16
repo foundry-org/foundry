@@ -787,11 +787,6 @@ boost::json::value read_and_parse_binary_graph(const std::string& bin_path) {
 }
 
 // ============================================================================
-// Lightweight binary reader: just reads file + validates header.
-// No JSON construction. Used for direct-access in prepare_on_demand_graph.
-// ============================================================================
-
-// ============================================================================
 // Kernel-parameter patches (include/ParamPatch.h): set once before the graph
 // loads start, read by every load thread.
 // ============================================================================
@@ -827,6 +822,11 @@ bool param_patches_active() {
 std::pair<uint64_t, uint64_t> param_patch_counts() {
   return {g_patched_files.load(), g_patched_words.load()};
 }
+
+// ============================================================================
+// Lightweight binary reader: just reads file + validates header.
+// No JSON construction. Used for direct-access in prepare_on_demand_graph.
+// ============================================================================
 
 BinaryGraphFile read_binary_graph_file(const std::string& bin_path) {
   namespace bf = binary_format;
