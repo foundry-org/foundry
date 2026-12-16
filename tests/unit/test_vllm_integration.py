@@ -38,6 +38,7 @@ def _fresh_config(monkeypatch):
     monkeypatch.setattr(hooks, "_skip_restore_warmups", False)
     monkeypatch.setattr(hooks, "_lean_skipped", [])
     monkeypatch.setattr(hooks, "_warmed_modes", set())
+    monkeypatch.setattr(hooks, "_in_capture_scope", False)
 
 
 def _toml(tmp_path, text: str) -> str:
@@ -98,6 +99,15 @@ def test_activate_modes(tmp_path):
         api.activate(mode="restore", config_path=path)
     with pytest.raises(FileNotFoundError):
         api.activate(mode="load", config_path=str(tmp_path / "missing.toml"))
+
+
+def test_activate_without_a_toml_uses_the_defaults():
+    # vLLM's --cuda-graph-persistence without --cuda-graph-persistence-config.
+    assert api.activate(mode="save", config_path=None) is True
+    cfg = config.get_config()
+    assert cfg.mode == config.CUDAGraphExtensionMode.SAVE
+    assert cfg.workspace_root is None  # keyed under VLLM_CACHE_ROOT at distributed init
+    assert api.activate(mode=None, config_path=None) is False
 
 
 def test_child_environment(tmp_path):
@@ -215,6 +225,18 @@ def test_engine_core_spawn_gets_the_hook_environment_only_inside(tmp_path, monke
     assert calls == ["EngineCore", "worker"]
 
 
+def test_plugin_stands_aside_when_vllm_has_its_own_interface(tmp_path, monkeypatch):
+    from foundry.integration.vllm import plugin
+
+    monkeypatch.setattr(plugin, "vllm_has_persistence_interface", lambda: True)
+    monkeypatch.setenv("FOUNDRY_VLLM_CONFIG", _toml(tmp_path, 'mode = "save"\n'))
+    before = dict(os.environ)
+    plugin.register()
+    # The flag drives Foundry: the plugin activates nothing and patches nothing.
+    assert not api.is_active()
+    assert dict(os.environ) == before
+
+
 def test_hook_preloaded_reads_the_start_environment(tmp_path):
     environ = tmp_path / "environ"
     environ.write_bytes(b"PATH=/bin\0LD_PRELOAD=/x/libother.so:/opt/foundry/libcuda_hook.so\0")
@@ -264,7 +286,7 @@ API_FUNCTIONS = (
 
 def test_api_version_and_surface():
     major, minor = api.INTEGRATION_API_VERSION
-    assert (major, minor) == (1, 2)
+    assert (major, minor) == (1, 3)
     missing = [name for name in API_FUNCTIONS if not callable(getattr(api, name, None))]
     assert not missing
     assert "nccl_all_reduce" in api.EAGER_OPS
@@ -289,6 +311,15 @@ def test_inactive_calls_are_no_ops():
     assert ran == [1]
     with api.capture_scope(vllm_config=None, device=None):
         pass
+
+
+def test_capture_one_persists_only_inside_a_capture_scope(tmp_path):
+    # vLLM offers every FULL graph it captures; graph sets outside
+    # capture_scope (encoder, drafter, the memory profile) capture natively.
+    api.activate(mode="save", config_path=_toml(tmp_path, f'hook_library_path = "{HOOK}"\n'))
+    ran = []
+    assert api.capture_one(None, lambda: ran.append(1), pool=None) is None
+    assert ran == []
 
 
 # ---------------------------------------------------------------------------
