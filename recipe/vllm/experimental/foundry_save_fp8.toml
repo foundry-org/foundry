@@ -1,6 +1,0 @@
-mode = "save"
-base_addr = 0x600000000000
-region_size = "256GB"
-workspace_root = "foundry_archive_ipc_fp8"
-scratch_space_size = "4096MB"
-nvshmem_host_path = "/data/liuxs/workarea/foundry-org/vllm/tools/ep_kernels/ep_kernels_workspace/nvshmem/lib/libnvshmem_host.so"
