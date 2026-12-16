@@ -28,6 +28,7 @@ __all__ = [
     "event_query",
     "event_record",
     "event_synchronize",
+    "extend_preallocation",
     "free_preallocated_region",
     "get_current_alloc_offset",
     "get_graph_ptr",
@@ -188,6 +189,15 @@ def preallocate_ranges(ranges: Sequence[tuple[int, int]], end_offset: int) -> bo
     for offset, size in ranges:
         flat += (int(offset), int(size))
     return _C.preallocate_ranges(flat, end_offset)
+
+
+def extend_preallocation(ranges: Sequence[tuple[int, int]], end_offset: int) -> bool:
+    """Like preallocate_ranges, but keeps the span already mapped and grows it to
+    end_offset (LOAD maps in steps, each right before the allocations that need it)."""
+    flat = []
+    for offset, size in ranges:
+        flat += (int(offset), int(size))
+    return _C.extend_preallocation(flat, end_offset)
 
 
 def free_preallocated_region() -> None:

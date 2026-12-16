@@ -222,6 +222,53 @@ def _run_replay(archive):
     print("[TEST] replay OK")
 
 
+def _run_steps(archive):
+    """LOAD maps in steps (the vLLM integration: weights, then KV cache and
+    graph memory after profiling): extend_preallocation keeps the span already
+    mapped, and a temporary that lands in an unmapped hole of the span is
+    released again when freed, as it was on SAVE."""
+    import foundry as fdry
+
+    start = _offsets_prefix()
+    assert fdry.preallocate_ranges([(start, 32 * MB)], start + 64 * MB), "preallocate_ranges"
+    a = torch.full((32 * MB,), 1, dtype=torch.uint8, device="cuda")  # premapped
+    assert a.data_ptr() - BASE_ADDR == start, hex(a.data_ptr())
+    torch.cuda.synchronize()
+    free_before, _ = torch.cuda.mem_get_info()
+    tmp = torch.full((32 * MB,), 2, dtype=torch.uint8, device="cuda")  # hole: on demand
+    assert tmp.data_ptr() - BASE_ADDR == start + 32 * MB, hex(tmp.data_ptr())
+    torch.cuda.synchronize()
+    free_with_tmp, _ = torch.cuda.mem_get_info()
+    assert free_before - free_with_tmp >= 32 * MB, (free_before, free_with_tmp)
+    del tmp
+    torch.cuda.empty_cache()
+    free_after, _ = torch.cuda.mem_get_info()
+    assert free_after - free_with_tmp >= 32 * MB, "the on-demand hole was not released"
+
+    cursor = fdry.get_current_alloc_offset()
+    assert cursor == start + 64 * MB, (cursor, start)
+    assert fdry.extend_preallocation([(cursor, 16 * MB)], cursor + 16 * MB), "extend"
+    assert fdry.get_current_alloc_offset() == cursor, (
+        "extend_preallocation must not move the cursor"
+    )
+    b = torch.full((16 * MB,), 3, dtype=torch.uint8, device="cuda")  # premapped by the extension
+    assert b.data_ptr() - BASE_ADDR == cursor, hex(b.data_ptr())
+    torch.cuda.synchronize()
+    assert int(a.sum().item()) == a.numel(), "the first step's mapping must survive the extension"
+    assert int(b.sum().item()) == 3 * b.numel()
+    torch.cuda.empty_cache()
+    free_premapped, _ = torch.cuda.mem_get_info()
+    del a, b
+    torch.cuda.empty_cache()
+    free_released, _ = torch.cuda.mem_get_info()
+    # Premapped segments stay mapped after their allocations are freed (restored
+    # graphs may still read them); only holes mapped on demand are released.
+    assert free_released - free_premapped < 16 * MB, (free_premapped, free_released)
+    fdry.free_preallocated_region()
+    fdry.stop_allocation_region()
+    print("[TEST] steps OK")
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -245,6 +292,10 @@ def test_stop_and_resume(workdir):
     run_phase(__file__, "stop-resume", workdir)
 
 
+def test_premap_steps_and_on_demand_release(workdir):
+    run_phase(__file__, "steps", workdir)
+
+
 def test_live_ranges_and_cursor_restore_the_layout(workdir):
     run_phase(__file__, "record", workdir)
     run_phase(__file__, "replay", workdir)
@@ -258,5 +309,6 @@ if __name__ == "__main__":
         "--fallback": _run_fallback,
         "--stop-resume": _run_stop_resume,
         "--record": _run_record,
+        "--steps": _run_steps,
         "--replay": _run_replay,
     }[mode](archive, *rest)
