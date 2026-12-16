@@ -290,10 +290,16 @@ def detect_hook_library_path() -> str | None:
 _config: CUDAGraphExtensionConfig | None = None
 
 
-def load_graph_extension_config(path: str, mode: str | None = None) -> CUDAGraphExtensionConfig:
-    """Load the TOML at ``path`` into this process's configuration."""
+def load_graph_extension_config(
+    path: str | None, mode: str | None = None
+) -> CUDAGraphExtensionConfig:
+    """Load the TOML at ``path`` (None: the defaults) into this process's
+    configuration."""
     global _config
-    _config = CUDAGraphExtensionConfig.from_toml(path, mode=mode)
+    if path is None:
+        _config = CUDAGraphExtensionConfig.from_mapping({}, mode=mode)
+    else:
+        _config = CUDAGraphExtensionConfig.from_toml(path, mode=mode)
     return _config
 
 
