@@ -110,7 +110,7 @@ def before_distributed_init(vllm_config: Any) -> None:
     # its peers after capture, and LOAD captures nothing: off while Foundry is
     # active. Decode all-reduces run in FlashInfer (its workspace is created at
     # a fixed point, runtime.prepare_graph_capture); larger ones fall through
-    # to torch symmetric memory or NCCL (an error inside a FULL graph SAVE).
+    # to torch symmetric memory or NCCL (an eager step in breakable graphs).
     # A later fallback keeps it off: the communicators exist by then.
     if not parallel.disable_custom_all_reduce:
         parallel.disable_custom_all_reduce = True
@@ -383,7 +383,7 @@ def profiling_capture() -> Iterator[None]:
 # capture_model
 #   before: workspaces at fixed offsets; LOAD starts the graph builds
 #   during: vLLM captures (SAVE) or restores (LOAD) every graph through
-#           capture_one
+#           capture_one / capture_one_breakable
 #   after:  SAVE writes the manifest, kernel images, live ranges and identity,
 #           then marks the rank complete; LOAD empties the allocator cache;
 #           both stop the region
@@ -512,30 +512,61 @@ def capture_one(desc: Any, forward: Callable[[], Any], *, pool: Any):
     return graph_ops.capture_or_load_graph(key, forward, desc.cg_mode, pool)
 
 
-def nccl_all_reduce_in_capture(in_tensor: Any) -> None:
-    """Interim: a pynccl all-reduce inside a FULL graph SAVE raises: a
-    restored graph cannot replay a captured NCCL kernel (it reads work
-    descriptors that only its capture fills). Elsewhere (warmups, Foundry
-    inactive) it is vLLM's call."""
+def capture_one_breakable(
+    key: Any, capture_fn: Callable[[Any], Any], *, pool: Any, model: Any, input_addresses: Any
+):
     if not active():
-        return
+        return None
+    from foundry.integration.vllm import breakable_ops
+
+    return breakable_ops.capture_one_breakable(
+        key, capture_fn, pool=pool, model=model, input_addresses=input_addresses
+    )
+
+
+def eager_all_reduce(
+    communicator: Any, in_tensor: Any, out_tensor: Any, *, eager_ok: bool = True
+) -> Any:
+    """Interim d4: the NCCL all-reduce as an eager step inside a breakable
+    capture (returns its output); None outside a capture (vLLM's call).
+    ``eager_ok``: the call passed only the default ``op`` and ``stream``, so
+    the eager step (a sum on the current stream) is the same call. Any other
+    NCCL all-reduce Foundry captures raises: a restored graph cannot replay a
+    captured NCCL kernel."""
+    if not active():
+        return None
     import torch
 
+    if not torch.cuda.is_current_stream_capturing():
+        # Not captured (warmups, and the eager step itself): vLLM's call.
+        return None
+    from foundry.integration.vllm import breakable_ops
     from foundry.integration.vllm import runtime as rt
 
-    if torch.cuda.is_current_stream_capturing() and rt.is_capture_active():
+    out = None
+    if eager_ok:
+        out = breakable_ops.eager_nccl_all_reduce(communicator, in_tensor, out_tensor)
+    if out is None and rt.is_capture_active():
+        nbytes = in_tensor.numel() * in_tensor.element_size()
+        if not eager_ok:
+            raise RuntimeError(
+                f"[foundry] an NCCL all-reduce of {nbytes} bytes with a non-default op or "
+                "stream is inside a captured CUDA graph, which Foundry cannot restore; "
+                "start this model without Foundry"
+            )
         raise RuntimeError(
-            f"[foundry] an all-reduce of {in_tensor.numel() * in_tensor.element_size()} "
-            "bytes fell through to NCCL inside a FULL CUDA graph, which cannot be "
-            "restored; lower the largest CUDA graph size so FlashInfer all-reduce "
-            "covers it, or start this model without Foundry"
+            f"[foundry] an all-reduce of {nbytes} bytes fell through to NCCL inside a FULL "
+            "CUDA graph, which cannot be restored; lower the largest CUDA graph size so "
+            "FlashInfer all-reduce covers it, or start this model without Foundry"
         )
+    return out
 
 
 def log_init_summary() -> None:
     mode = get_graph_extension_mode()
     if mode == CUDAGraphExtensionMode.NONE:
         return
+    from foundry.integration.vllm import breakable_ops
     from foundry.integration.vllm import runtime as rt
 
     state = rt.get_state()
@@ -546,8 +577,9 @@ def log_init_summary() -> None:
     else:
         done = f"{len(state.loaded_graphs)} graphs restored"
     log.info(
-        "[foundry] init summary: %s, %s (%s)",
+        "[foundry] init summary: %s, %s, breakable %s (%s)",
         mode.value,
         done,
+        breakable_ops.stats(),
         get_config().workspace_dir,
     )

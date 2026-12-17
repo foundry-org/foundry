@@ -17,6 +17,8 @@ call-site contract; the minor number when one is added (as in the SGLang
 integration). Version history:
 
 - 1.0: the functions below (FULL graphs of the decoder).
+- 1.1: :func:`capture_one_breakable` and :data:`EAGER_OPS` (breakable
+  PIECEWISE graphs).
 
 Call sites (vLLM side, in process order). Each entry gives the vLLM site, the
 function(s), the seam ID of the vLLM hook spec, and today's interim stand-in:
@@ -36,6 +38,10 @@ function(s), the seam ID of the vLLM hook spec, and today's interim stand-in:
 - ``CudaGraphManager.capture``, FULL graphs: :func:`capture_one`,
   :func:`skip_capture_warmup` (b1-b3; ``capture_hook``, an interim
   ``set_graph_capture_backend``)
+- ``BreakableCUDAGraphWrapper._capture``: :func:`capture_one_breakable`
+  (d1-d3; ``patches.patch_breakable_capture``)
+- pynccl all-reduce inside a breakable capture: :data:`EAGER_OPS` (d4;
+  ``patches.patch_breakable_nccl_all_reduce``)
 
 Fallback. Outside the configurations Foundry persists, a detection point raises
 :class:`Unsupported` before anything is set up; the caller catches exactly that
@@ -79,12 +85,15 @@ from typing import Any
 
 logger = logging.getLogger("vllm.foundry.api")
 
-INTEGRATION_API_VERSION = (1, 0)
+INTEGRATION_API_VERSION = (1, 1)
 MODES = ("save", "load")
 # Path of the Foundry TOML of the engine; unset means the integration is off.
 CONFIG_ENV = "FOUNDRY_VLLM_CONFIG"
 # Optional: replaces the TOML's mode, so one TOML serves SAVE and LOAD.
 MODE_ENV = "FOUNDRY_VLLM_MODE"
+# Ops a breakable capture runs as eager steps, never captured (seam d4): a
+# captured NCCL kernel reads work descriptors that only its capture fills.
+EAGER_OPS = frozenset({"nccl_all_reduce"})
 
 
 class Unsupported(Exception):
@@ -304,6 +313,28 @@ def capture_one(desc: Any, forward: Callable[[], Any], *, pool: Any, stream: Any
     from foundry.integration.vllm import hooks
 
     return hooks.capture_one(desc, forward, pool=pool)
+
+
+def capture_one_breakable(
+    key: Any,
+    capture_fn: Callable[[Any], Any],
+    *,
+    pool: Any,
+    model: Any,
+    input_addresses: Any,
+):
+    """In place of the capture of one breakable (PIECEWISE) entry keyed by the
+    ``BatchDescriptor`` ``key``. ``capture_fn(capture)`` is vLLM's capture body
+    run under ``capture`` (a ``BreakableCUDAGraphCapture``) and returns the
+    output. SAVE calls it with a capture whose segments are Foundry graphs and
+    archives the segments and the eager steps between them; LOAD does not call
+    it, restores the segments and rebuilds the eager steps (modules looked up
+    in ``model``). Returns ``(capture, output)``, or None to capture natively."""
+    from foundry.integration.vllm import hooks
+
+    return hooks.capture_one_breakable(
+        key, capture_fn, pool=pool, model=model, input_addresses=input_addresses
+    )
 
 
 def log_init_summary() -> None:

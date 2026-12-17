@@ -49,6 +49,7 @@ PUBLIC_MODULES = [
 
 # vLLM integration modules that import vllm at module import: tested only when vllm is installed.
 VLLM_MODULES = [
+    "foundry.integration.vllm.breakable_ops",
     "foundry.integration.vllm.capture_hook",
     "foundry.integration.vllm.graph_ops",
 ]

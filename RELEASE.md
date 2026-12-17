@@ -7,6 +7,9 @@
   `vllm.general_plugins` entry point (`FOUNDRY_VLLM_CONFIG`,
   `FOUNDRY_VLLM_MODE=save|load`), FULL graphs; source-pinned interim patches
   stand in for the vLLM hooks until they exist. See `docs/vllm/overview.md`.
+- **vLLM breakable PIECEWISE graphs (integration API 1.1).** The segments are
+  archived and restored, the eager steps between them (attention, the DSA
+  indexer, NCCL all-reduces) are rebuilt on LOAD; validated on GLM-5.3 TP4.
 
 ## Breaking
 
