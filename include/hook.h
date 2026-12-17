@@ -57,6 +57,11 @@ class SuspendAllocationRegion {
 // in an unbacked hole of the span are backed on demand.
 bool preallocate_region(size_t size);
 std::vector<std::pair<size_t, size_t>> get_live_region_ranges();
+// (offset, size) of every address reservation carved from this thread's
+// region and not yet freed (cuMemAddressReserve under 2 GiB: torch symmetric
+// memory, FlashInfer all-reduce workspaces). Their owners map them, so they
+// are not allocations and not in get_live_region_ranges.
+std::vector<std::pair<size_t, size_t>> get_carved_region_ranges();
 bool preallocate_ranges(const std::vector<std::pair<size_t, size_t>>& ranges, size_t end_offset);
 // Like preallocate_ranges, but keeps the span already mapped (and the memory
 // carved from it) and grows it to end_offset; the new ranges start at the
