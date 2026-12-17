@@ -240,15 +240,17 @@ API_FUNCTIONS = (
     "lock_workspace_after_capture",
     "skip_capture_warmup",
     "capture_one",
+    "capture_one_breakable",
     "log_init_summary",
 )
 
 
 def test_api_version_and_surface():
     major, minor = api.INTEGRATION_API_VERSION
-    assert (major, minor) == (1, 0)
+    assert (major, minor) == (1, 1)
     missing = [name for name in API_FUNCTIONS if not callable(getattr(api, name, None))]
     assert not missing
+    assert "nccl_all_reduce" in api.EAGER_OPS
     err = api.Unsupported("config", "why", quiet=True)
     assert (err.step, err.reason, err.quiet) == ("config", "why", True)
     assert "unsupported at config: why" in str(err)
@@ -256,6 +258,9 @@ def test_api_version_and_surface():
 
 def test_inactive_calls_are_no_ops():
     assert api.capture_one(None, lambda: None, pool=None) is None
+    assert (
+        api.capture_one_breakable(None, None, pool=None, model=None, input_addresses=None) is None
+    )
     assert api.replay_kv_budget() is None
     assert api.record_kv_budget(123) == 123
     assert api.lock_workspace_after_capture() is True
@@ -363,7 +368,7 @@ def test_guard_refuses_changed_source():
 
 def test_guard_refuses_removed_source():
     pinned = _all_pinned()
-    target = "vllm.distributed.device_communicators.pynccl:PyNcclCommunicator.all_reduce"
+    target = "vllm.compilation.breakable_cudagraph:BreakableCUDAGraphWrapper._capture"
 
     def digest(name):
         if name == target:
@@ -460,16 +465,6 @@ def test_supported_config_is_accepted():
         ({"parallel_config__prefill_context_parallel_size": 2}, "context parallelism", False),
         ({"parallel_config__decode_context_parallel_size": 2}, "context parallelism", False),
         ({"parallel_config__enable_elastic_ep": True}, "elastic expert parallelism", False),
-        (
-            {
-                "compilation_config__use_breakable_cudagraph": True,
-                "compilation_config__cudagraph_mode": SimpleNamespace(
-                    has_piecewise_cudagraphs=lambda: True
-                ),
-            },
-            "breakable PIECEWISE",
-            False,
-        ),
     ],
 )
 def test_unsupported_config_is_refused(change, fragment, quiet):
@@ -491,15 +486,6 @@ def test_allocator_settings_foundry_cannot_capture_with_are_refused(environ, fra
     assert fragment in reason and quiet is False
     fine = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False,backend:native"}
     assert support.config_unsupported_reason(_vllm_config(), environ=fine) is None
-
-
-def test_breakable_flag_with_full_graphs_only_is_accepted():
-    full_only = SimpleNamespace(has_piecewise_cudagraphs=lambda: False)
-    vllm_config = _vllm_config(
-        compilation_config__use_breakable_cudagraph=True,
-        compilation_config__cudagraph_mode=full_only,
-    )
-    assert support.config_unsupported_reason(vllm_config, environ={}) is None
 
 
 def test_data_parallel_expert_parallel_world_is_accepted():

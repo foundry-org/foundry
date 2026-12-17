@@ -8,7 +8,7 @@ The V1-runner integration, which needed the foundry-org/vllm fork, was removed b
 the V1 runner, vllm#63373); foundry-core 0.1.x keeps it.
 
 The design follows the SGLang integration: Foundry owns the logic behind a versioned API
-(`foundry.integration.vllm.api`, `INTEGRATION_API_VERSION = (1, 0)`), and vLLM is meant to carry only small, generic
+(`foundry.integration.vllm.api`, `INTEGRATION_API_VERSION = (1, 1)`), and vLLM is meant to carry only small, generic
 call sites that pass values. Until vLLM has a call site, Foundry installs a guarded stand-in for it (a monkeypatch,
 `patches.py`), one per hook.
 
@@ -21,10 +21,13 @@ decode latency unchanged:
 | Qwen3-30B-A3B-FP8, 1 GPU (`uni`) | 21 FULL decode | 64.9 s | 63.8 s | 59.8 s | 3.344 ms (3.389) |
 | Qwen3-30B-A3B-FP8, TP2 | 21 FULL decode | 171.2 s (cold JIT caches) | 79.0 s | 74.0 s | 3.384 ms (3.381) |
 | Qwen3-30B-A3B-FP8, TP4 | 21 FULL decode | 79.1 s | 83.1 s | 76.0 s | 4.095 ms (4.089) |
+| GLM-5.3-NVFP4, TP4 + EP, breakable | 21 FULL + 54 breakable entries (7,638 graphs) | 576.8 s (cold JIT caches) | 744.1 s | 485.6 s | 6.954 ms (6.933) |
 
 Native ready times are with warm JIT caches unless marked; the first native start on a host compiles kernels in
-vLLM's warm-up (1 GPU: 182.3 s). LOAD's gain over a warm native start is small for this model (2-5 s): its capture
-takes seconds.
+vLLM's warm-up (1 GPU: 182.3 s). LOAD's gain over a warm native start is small for Qwen (2-5 s): its capture takes
+seconds. The GLM arms read the weights from the shared model cache each time (321.9 s, 447.1 s and 377.8 s): outside
+the weight load, native took 254.9 s, SAVE 297.0 s and LOAD 107.8 s, and `capture_model` took 193.4 s on SAVE and
+18.5 s on LOAD.
 
 The ready times include the weight load (from the page cache). LOAD skips vLLM's kernel warm-up (see "Kernel
 warm-up"), the graph captures and their warm-up forwards; it still runs vLLM's profiling passes, which the
@@ -133,12 +136,21 @@ The exclusions are logged and recorded in the identity, so an archive restores o
   has the free memory for the KV cache and graph memory; otherwise it starts natively (see "Fallback").
 - **FULL graphs.** A graph-capture backend in MRV2's `CudaGraphManager.capture` captures each FULL graph through
   Foundry (SAVE) or restores it (LOAD); vLLM serves the output buffers the backend returns.
+- **Breakable (PIECEWISE) graphs**, the default for frontier models: each segment is a Foundry graph; each eager step
+  between segments (attention, the DSA indexer, ...) is archived by callee name and arguments (tensors by address,
+  modules by name) and rebuilt on LOAD. NCCL all-reduces inside a breakable capture run as eager steps, never
+  captured: a captured NCCL kernel reads work descriptors that only its capture fills. An eager step whose arguments
+  Foundry cannot describe (anything but tensors, model modules, layer names, scalars, dtypes and containers of them)
+  fails the SAVE with an error naming the object, after the weights and the KV cache are set up. In vLLM 0.34 this is
+  the case for DeepSeek V4, whose attention step can receive a `QuantizedActivation`; start such a model without
+  Foundry, or with `--compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}'`. Only GLM-5.3 was run
+  with breakable graphs.
 - **All-reduce.** FlashInfer all-reduce stays on: its workspace (and the fused all-reduce + RMSNorm one) is created at
   a fixed point before capture, and its kernels read peers through a table this process fills. vLLM's custom
   all-reduce is **disabled** while Foundry is active (it registers each captured buffer with its peers after capture,
   which LOAD does not run). It is disabled on every rank before the per-rank checks, so the communicators are built
-  alike; a fallback after the `config` step therefore runs natively with custom all-reduce off. An all-reduce that falls through to NCCL inside a FULL graph fails SAVE with an error: a
-  captured NCCL kernel reads work descriptors that only its capture fills.
+  alike; a fallback after the `config` step therefore runs natively with custom all-reduce off. An all-reduce that
+  falls through to NCCL inside a FULL graph fails SAVE with an error.
 - **Kernel warm-up.** vLLM's `kernel_warmup` is skipped while Foundry is active, on SAVE and LOAD alike: its JIT
   warm-up registry, DeepGEMM's warm-up, FlashInfer's autotune and attention warm-up, and the Triton and CuTe DSL
   warm-ups. They allocate process-dependent workspaces, which would move every later allocation away from the archived
@@ -173,7 +185,7 @@ too the ranks agree and all start natively together.
 |---|---|
 | `vllm source` | vLLM is not a 0.34.x release, or a pinned function's source differs from 0.34.0's |
 | `process` | the worker started without Foundry's hook (for example `VLLM_ENABLE_V1_MULTIPROCESSING=0`) |
-| `config` | torch.compile on (pass `--compilation-config '{"mode": 0}'`), breakable PIECEWISE graphs (pass `"cudagraph_mode": "FULL_DECODE_ONLY"`), extensible KV cache, sleep mode, multi-node, pipeline parallelism, prefill or decode context parallelism, an all-to-all backend other than `allgather_reducescatter` without its mechanism (above: its patch, an unchanged pinned source, its window), EPLB without its communicator patch, elastic EP, DBO / microbatching, weight offloading to CPU, KV cache offloading, multimodal encoder CUDA graphs, speculative decoding, LoRA, KV transfer, a non-`mp`/`uni` executor, `PYTORCH_CUDA_ALLOC_CONF` (or `PYTORCH_ALLOC_CONF`) with `expandable_segments:True` or a backend other than `native`; `enforce_eager` is a quiet no-op |
+| `config` | torch.compile on (pass `--compilation-config '{"mode": 0}'`), extensible KV cache, sleep mode, multi-node, pipeline parallelism, prefill or decode context parallelism, an all-to-all backend other than `allgather_reducescatter` without its mechanism (above: its patch, an unchanged pinned source, its window), EPLB without its communicator patch, elastic EP, DBO / microbatching, weight offloading to CPU, KV cache offloading, multimodal encoder CUDA graphs, speculative decoding, LoRA, KV transfer, a non-`mp`/`uni` executor, `PYTORCH_CUDA_ALLOC_CONF` (or `PYTORCH_ALLOC_CONF`) with `expandable_segments:True` or a backend other than `native`; `enforce_eager` is a quiet no-op |
 | `archive` | LOAD: a rank has no finished SAVE, its `identity.json` differs from this engine's, or the archive cannot be read. SAVE: the rank directory is neither empty nor a Foundry archive, or cannot be read or written |
 | `region` | Foundry's allocation region cannot be reserved at `base_addr` (another mapping overlaps it) |
 | `distributed init` | another rank of the engine fell back at one of the steps above |
@@ -196,7 +208,8 @@ Seam IDs refer to the vLLM hook spec (draft). Each patch wraps one vLLM 0.34.0 f
 | `patch_capture_model` | `GPUModelRunner.capture_model` | `capture_scope`, `lock_workspace_after_capture`, `log_init_summary` | c3, e1-e4, a5 |
 | `patch_full_capture` (`capture_hook.py`) | `CudaGraphManager.capture`, `ModelCudaGraphManager.run_fullgraph` | `capture_one`, `skip_capture_warmup` | b1-b3 |
 | `patch_profile_cudagraph_memory` | `GPUModelRunner.profile_cudagraph_memory` | (mode none inside) | b4 |
-| `patch_nccl_all_reduce` | `PyNcclCommunicator.all_reduce` | (an error inside a FULL graph SAVE) | d4 |
+| `patch_breakable_capture` | `BreakableCUDAGraphWrapper._capture` | `capture_one_breakable` | d1-d3 |
+| `patch_breakable_nccl_all_reduce` | `PyNcclCommunicator.all_reduce` | (`EAGER_OPS`) | d4 |
 | `patch_kernel_warmup` | `gpu_worker.kernel_warmup` | (skipped while active) | a2 / L1 config pins |
 | `patch_jit_warmup` (experimental) | `gpu_worker.warmup_kernels` | | L1 config pin |
 | `patch_profile_run` (experimental) | `GPUModelRunner.profile_run` | | L1 knob |
@@ -214,8 +227,7 @@ match between SAVE and LOAD (the identity records them), and are kept for a foll
 
 ## Not supported yet
 
-Breakable PIECEWISE graphs (the default for frontier models such as GLM-5 and DeepSeek V3.2 on vLLM 0.34), custom
-all-reduce restore (not planned: FlashInfer all-reduce is vLLM 0.34's default), DeepEP high-throughput and the
+Custom all-reduce restore (not planned: FlashInfer all-reduce is vLLM 0.34's default), DeepEP high-throughput and the
 other all-to-all backends, expert-parallel features on vLLM's own interface (no hooks yet), multi-node, pipeline and
 context parallelism, elastic EP, DBO, CPU offloading, multimodal encoder graphs, model
 states with graphs of their own, speculative decoding, LoRA, torch.compile archives, the extensible KV cache, weights

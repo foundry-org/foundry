@@ -36,6 +36,20 @@ PINNED_VLLM_VERSION = "0.34.0"
 # is a function a patch in ``patches`` replaces, wraps, or calls by name, or a
 # private vLLM function the integration calls directly.
 PATCHED_SOURCES: dict[str, str] = {
+    # patch_breakable_capture: replaces BreakableCUDAGraphWrapper._capture,
+    # subclasses BreakableCUDAGraphCapture and sets its private fields.
+    "vllm.compilation.breakable_cudagraph:BreakableCUDAGraphCapture": (
+        "4fa0470dc42baf1e02b7a4a60f3105c9fd81a4a000f01e71eeccfef20196fd39"
+    ),
+    "vllm.compilation.breakable_cudagraph:_BreakableEntry": (
+        "373c8b8a5fbcbb7d8a0f351b90569a8b3bf337f071a380f880448f8d07b62ce3"
+    ),
+    "vllm.compilation.breakable_cudagraph:BreakableCUDAGraphWrapper._capture": (
+        "9ae74b52779b60d7fff5f43826cc30a538f8183bfd561b239c1b07d411c5345f"
+    ),
+    "vllm.compilation.breakable_cudagraph:BreakableCUDAGraphWrapper._collect_tensor_addresses": (
+        "484cd1e6663603efa13b299e0d4ea76f0459a5201ed95b6622c837d6cf3bd7b6"
+    ),
     # patch_distributed_init / patch_kernel_warmup / patch_jit_warmup rebind
     # module-level names of gpu_worker; these Worker methods call them by name.
     "vllm.v1.worker.gpu_worker:init_worker_distributed_environment": (
@@ -56,7 +70,7 @@ PATCHED_SOURCES: dict[str, str] = {
     "vllm.v1.worker.gpu.warmup:warmup_kernels": (
         "552f592ccacc5b15f98f7ac286bdb5d2d9c0bc8dd378006d950961238378eb0e"
     ),
-    # patch_nccl_all_reduce.
+    # patch_breakable_nccl_all_reduce.
     "vllm.distributed.device_communicators.pynccl:PyNcclCommunicator.all_reduce": (
         "21fde373a6946e0071725df65a11d8e5089e59153eba5a4aaa27405d018504f7"
     ),
@@ -437,6 +451,8 @@ def config_unsupported_reason(
         ), False
     if getattr(model, "enable_sleep_mode", False):
         return "sleep mode uses its own graph memory pool", False
+    if getattr(vllm_config, "use_cumem_cudagraph_pool", False):
+        return "the cuMem CUDA graph pool is not supported", False
     backend = getattr(parallel, "distributed_executor_backend", None)
     if backend not in (None, "mp", "uni"):
         return f"executor {backend!r} is not supported", False
@@ -508,15 +524,8 @@ def config_unsupported_reason(
             "multimodal encoder CUDA graphs (cudagraph_mm_encoder) are not persisted yet: "
             "they would be captured natively inside Foundry's region"
         ), False
-    cudagraph_mode = getattr(compilation, "cudagraph_mode", None)
-    if getattr(compilation, "use_breakable_cudagraph", False) and (
-        cudagraph_mode is not None and cudagraph_mode.has_piecewise_cudagraphs()
-    ):
-        return (
-            "breakable PIECEWISE CUDA graphs are not persisted yet: pass "
-            '--compilation-config \'{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}\''
-        ), False
     if vllm_config.speculative_config is not None:
+        # Also covers key_fn-keyed breakable graphs (multi-module MTP).
         return "speculative decoding is not supported yet", False
     if vllm_config.lora_config is not None:
         return "LoRA is not supported yet", False

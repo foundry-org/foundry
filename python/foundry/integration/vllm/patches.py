@@ -47,7 +47,8 @@ def install() -> None:
     patch_determine_available_memory()
     patch_profile_cudagraph_memory()
     patch_capture_model()
-    patch_nccl_all_reduce()
+    patch_breakable_capture()
+    patch_breakable_nccl_all_reduce()
     patch_full_capture()
     patch_eplb_communicator()
     patch_deepep_low_latency()
@@ -334,23 +335,103 @@ def patch_full_capture() -> None:
     cudagraph_utils.set_graph_capture_backend(capture_hook.ApiBackend())
 
 
-def patch_nccl_all_reduce() -> None:
-    """Replaced by: seam d4, vLLM marks its pynccl all-reduce as an op a
-    capture backend may not capture.
+def patch_breakable_capture() -> None:
+    """Replaced by: seams d1-d3, a breakable capture backend in
+    ``BreakableCUDAGraphWrapper._capture`` (a per-segment graph factory, eager
+    steps recorded as values) calling ``capture_one_breakable``.
 
-    Wraps ``PyNcclCommunicator.all_reduce``: inside a FULL graph SAVE it
-    raises (``hooks.nccl_all_reduce_in_capture``); otherwise, or with Foundry
-    inactive, it is vLLM's call."""
+    The capture body below is vLLM 0.34.0's, with NCCL's graph allocator bound
+    explicitly (Foundry captures at the driver layer). The archive keys
+    segments by ``BatchDescriptor`` in the global pool, so ``key_fn``-keyed
+    entries (multi-module MTP) and the cuMem pool (sleep mode) cannot be
+    persisted; the config step refuses both before anything is set up."""
+    import gc
+
+    import torch
+    from vllm.compilation import breakable_cudagraph as bcg
+    from vllm.distributed.device_communicators.pynccl_allocator import set_graph_pool_id
+    from vllm.model_executor.offloader.base import get_offloader
+    from vllm.platforms import current_platform
+    from vllm.utils.torch_utils import weak_ref_tensors
+
+    from foundry.integration.vllm import api, breakable_ops
+
+    cls = bcg.BreakableCUDAGraphWrapper
+    orig = cls._capture
+
+    @functools.wraps(orig)
+    def patched(self, entry, args, kwargs):
+        if not api.is_active():
+            return orig(self, entry, args, kwargs)
+        if self.key_fn is not None or self.vllm_config.use_cumem_cudagraph_pool:
+            # Unreachable: config_unsupported_reason refuses what sets them
+            # (speculative decoding's multi-module MTP; sleep mode's cuMem pool).
+            raise RuntimeError(
+                "[foundry] breakable SAVE/LOAD reached a key_fn graph or the cuMem pool, "
+                "which the config step refuses"
+            )
+        entry.input_addresses = self._collect_tensor_addresses(args, kwargs)
+        set_graph_pool_id(
+            self.graph_pool if self.graph_pool is not None else current_platform.graph_pool_handle()
+        )
+
+        def capture_fn(capture):
+            if gc.isenabled():
+                gc.collect()
+                torch.accelerator.empty_cache()
+            get_offloader().sync_prev_onload()
+            with capture:
+                output = self.runnable(*args, **kwargs)
+                get_offloader().join_after_forward()
+                output = weak_ref_tensors(output)
+            return output
+
+        result = api.capture_one_breakable(
+            entry.batch_descriptor,
+            capture_fn,
+            pool=self.graph_pool,
+            model=breakable_ops.model_root(self),
+            input_addresses=entry.input_addresses,
+        )
+        if result is None:
+            return orig(self, entry, args, kwargs)
+        entry.capture, entry.output = result
+        return entry.output
+
+    cls._capture = patched
+
+
+def patch_breakable_nccl_all_reduce() -> None:
+    """Replaced by: seam d4, the breakable capture's ``eager_ops`` marker
+    (``api.EAGER_OPS``): vLLM's pynccl all-reduce runs as an eager step, never
+    captured.
+
+    Wraps ``PyNcclCommunicator.all_reduce``; outside a capture, or with
+    Foundry inactive, it is vLLM's call. Inside a capture the check always
+    runs (``hooks.eager_all_reduce``): only a call with the default ``op`` and
+    ``stream`` becomes an eager step, which re-issues it as a plain sum on the
+    current stream; any other call inside a FULL graph SAVE or a breakable
+    capture raises."""
+    import inspect
+
     from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 
     from foundry.integration.vllm import api, hooks
 
     orig = PyNcclCommunicator.all_reduce
+    signature = inspect.signature(orig)
 
     @functools.wraps(orig)
     def patched(self, in_tensor, out_tensor=None, *args, **kwargs):
         if api.is_active():
-            hooks.nccl_all_reduce_in_capture(in_tensor)
+            out = hooks.eager_all_reduce(
+                self,
+                in_tensor,
+                out_tensor,
+                eager_ok=defaults_only(signature, (self, in_tensor, out_tensor, *args), kwargs),
+            )
+            if out is not None:
+                return out
         return orig(self, in_tensor, out_tensor, *args, **kwargs)
 
     PyNcclCommunicator.all_reduce = patched
@@ -543,3 +624,12 @@ def patch_fi_one_sided() -> None:
 
     cls.initialize = patched
     _EP_PATCHED.add("flashinfer_nvlink_one_sided")
+
+
+def defaults_only(signature, args, kwargs, names=("op", "stream")) -> bool:
+    """Whether a call passes nothing but the defaults for ``names``."""
+    bound = signature.bind(*args, **kwargs)
+    for name in names:
+        if name in bound.arguments and bound.arguments[name] != signature.parameters[name].default:
+            return False
+    return True
