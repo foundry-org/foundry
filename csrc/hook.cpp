@@ -4450,6 +4450,22 @@ std::vector<std::pair<size_t, size_t>> get_live_region_ranges() {
   return ranges;
 }
 
+std::vector<std::pair<size_t, size_t>> get_carved_region_ranges() {
+  std::vector<std::pair<size_t, size_t>> ranges;
+  if (!tls_storage.region_initialized) {
+    return ranges;
+  }
+  const CUdeviceptr base = (CUdeviceptr)tls_storage.region.base;
+  const CUdeviceptr end = base + tls_storage.region.size;
+  global_carved_reserve_metadata.cvisit_all([&](const std::pair<const CUdeviceptr, size_t>& kv) {
+    if (kv.first >= base && kv.first < end) {
+      ranges.emplace_back((size_t)(kv.first - base), kv.second);
+    }
+  });
+  std::sort(ranges.begin(), ranges.end());
+  return ranges;
+}
+
 size_t get_current_alloc_offset() {
   if (!tls_storage.region_initialized) {
     return 0;

@@ -10,6 +10,10 @@
 - **vLLM breakable PIECEWISE graphs (integration API 1.1).** The segments are
   archived and restored, the eager steps between them (attention, the DSA
   indexer, NCCL all-reduces) are rebuilt on LOAD; validated on GLM-5.3 TP4.
+- **vLLM lean LOAD (integration API 1.2, opt-in).** `[lean_load]` lets LOAD
+  skip vLLM's graph-memory estimate and the warm-ups before restored graphs
+  when SAVE's record allows it; off by default. Foundry creates the workspaces
+  those passes would create lazily at fixed points first (as vllm#74842 does).
 
 ## Breaking
 

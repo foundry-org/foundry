@@ -8,6 +8,14 @@ region_size = "512GB"
 # workspace_root = "/abs/path/foundry_archive"
 scratch_space_size = "2GB"
 
+# Lean LOAD (docs/vllm/overview.md), off by default: LOAD skips vLLM's throwaway graph-memory
+# estimate and the eager warm-up before each restored graph when SAVE's record shows they left
+# nothing LOAD needs; otherwise it runs them. LOAD-only: an archive of this version needs no new
+# SAVE to switch them.
+# [lean_load]
+# skip_graph_memory_estimate = true
+# skip_restore_warmup = true
+
 # EXPERIMENTAL lean SAVE/LOAD (docs/vllm/overview.md): off by default, and each switch must
 # match between SAVE and LOAD. skip_profile_run needs --kv-cache-memory-bytes or
 # --num-gpu-blocks-override.

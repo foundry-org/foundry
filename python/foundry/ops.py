@@ -30,6 +30,7 @@ __all__ = [
     "event_synchronize",
     "extend_preallocation",
     "free_preallocated_region",
+    "get_carved_region_ranges",
     "get_current_alloc_offset",
     "get_graph_ptr",
     "get_live_region_ranges",
@@ -179,6 +180,14 @@ def preallocate_region(size: int) -> bool:
 def get_live_region_ranges() -> list[tuple[int, int]]:
     """Live (offset, size) ranges inside the allocation region, relative to its base."""
     flat = _C.get_live_region_ranges()
+    return list(zip(flat[0::2], flat[1::2]))
+
+
+def get_carved_region_ranges() -> list[tuple[int, int]]:
+    """(offset, size) of the address reservations carved from the allocation
+    region and not yet freed, relative to its base. Their owners map them, so
+    they are not in :func:`get_live_region_ranges`."""
+    flat = _C.get_carved_region_ranges()
     return list(zip(flat[0::2], flat[1::2]))
 
 
