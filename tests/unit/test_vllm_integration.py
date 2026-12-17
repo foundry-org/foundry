@@ -33,6 +33,7 @@ def _fresh_config(monkeypatch):
     """Every case starts inactive, with nothing from a previous case."""
     monkeypatch.setattr(config, "_config", None)
     monkeypatch.setattr(hooks, "_identity", None)
+    monkeypatch.setattr(hooks, "_fallback_step", None)
 
 
 def _toml(tmp_path, text: str) -> str:
@@ -270,9 +271,7 @@ def _all_pinned():
 def test_guard_accepts_the_pinned_source():
     pinned = _all_pinned()
     assert (
-        support.source_unsupported_reason(
-            "0.34.0", has_capture_hook=False, digest=pinned.get, inner_states=list
-        )
+        support.source_unsupported_reason("0.34.0", has_capture_hook=False, digest=pinned.get)
         is None
     )
 
@@ -280,7 +279,7 @@ def test_guard_accepts_the_pinned_source():
 @pytest.mark.parametrize("version", ["0.35.0", "0.33.2", "1.34.0", "not-a-version"])
 def test_guard_refuses_another_series(version):
     reason = support.source_unsupported_reason(
-        version, has_capture_hook=False, digest=_all_pinned().get, inner_states=list
+        version, has_capture_hook=False, digest=_all_pinned().get
     )
     assert reason is not None and version in reason
 
@@ -288,7 +287,7 @@ def test_guard_refuses_another_series(version):
 @pytest.mark.parametrize("version", ["0.34.0", "0.34.1", "0.34.2rc1", "0.34.1.dev3+gabc"])
 def test_guard_accepts_patch_releases_with_matching_source(version):
     reason = support.source_unsupported_reason(
-        version, has_capture_hook=False, digest=_all_pinned().get, inner_states=list
+        version, has_capture_hook=False, digest=_all_pinned().get
     )
     assert reason is None
 
@@ -300,20 +299,28 @@ def test_guard_refuses_a_patch_release_that_changed_a_pinned_source():
     def digest(name):
         return "1" * 64 if name == target else pinned[name]
 
-    reason = support.source_unsupported_reason(
-        "0.34.1", has_capture_hook=False, digest=digest, inner_states=list
-    )
+    reason = support.source_unsupported_reason("0.34.1", has_capture_hook=False, digest=digest)
     assert reason is not None and "0.34.1" in reason and target in reason
 
 
-def test_guard_refuses_model_states_with_inner_graphs():
-    reason = support.source_unsupported_reason(
-        "0.34.0",
-        has_capture_hook=False,
-        digest=_all_pinned().get,
-        inner_states=lambda: ["x:SomeState"],
-    )
-    assert reason is not None and "inside the model's forward" in reason
+class _BaseState:
+    def capture_inner_cudagraphs(self, *args):
+        pass
+
+
+class _PlainState(_BaseState):
+    pass
+
+
+class _InnerGraphState(_BaseState):
+    def capture_inner_cudagraphs(self, *args):
+        pass
+
+
+def test_model_states_with_their_own_graphs_are_refused():
+    assert support.model_state_unsupported_reason(_PlainState(), base=_BaseState) is None
+    reason = support.model_state_unsupported_reason(_InnerGraphState(), base=_BaseState)
+    assert reason is not None and "_InnerGraphState" in reason
 
 
 def test_private_functions_called_directly_are_pinned():
@@ -345,9 +352,7 @@ def test_guard_refuses_changed_source():
     def digest(name):
         return "0" * 64 if name == target else pinned[name]
 
-    reason = support.source_unsupported_reason(
-        "0.34.0", has_capture_hook=False, digest=digest, inner_states=list
-    )
+    reason = support.source_unsupported_reason("0.34.0", has_capture_hook=False, digest=digest)
     assert reason is not None and target in reason
 
 
@@ -360,9 +365,7 @@ def test_guard_refuses_removed_source():
             raise AttributeError(name)
         return pinned[name]
 
-    reason = support.source_unsupported_reason(
-        "0.34.0", has_capture_hook=False, digest=digest, inner_states=list
-    )
+    reason = support.source_unsupported_reason("0.34.0", has_capture_hook=False, digest=digest)
     assert reason is not None and target in reason
 
 
@@ -372,12 +375,7 @@ def test_guard_skips_the_capture_hook_pins_when_vllm_has_the_hook():
     def digest(name):
         return pinned[name]  # KeyError (not caught) if a capture-hook pin is checked
 
-    assert (
-        support.source_unsupported_reason(
-            "0.34.0", has_capture_hook=True, digest=digest, inner_states=list
-        )
-        is None
-    )
+    assert support.source_unsupported_reason("0.34.0", has_capture_hook=True, digest=digest) is None
 
 
 def test_guard_matches_installed_vllm():
@@ -450,6 +448,10 @@ def test_supported_config_is_accepted():
         ),
         ({"cache_config__kv_offloading_size": 8.0}, "KV cache offloading", False),
         ({"compilation_config__cudagraph_mm_encoder": True}, "multimodal encoder", False),
+        ({"parallel_config__pipeline_parallel_size": 2}, "pipeline parallelism", False),
+        ({"parallel_config__prefill_context_parallel_size": 2}, "context parallelism", False),
+        ({"parallel_config__decode_context_parallel_size": 2}, "context parallelism", False),
+        ({"parallel_config__enable_elastic_ep": True}, "elastic expert parallelism", False),
         (
             {
                 "compilation_config__use_breakable_cudagraph": True,
@@ -466,6 +468,21 @@ def test_unsupported_config_is_refused(change, fragment, quiet):
     reason, is_quiet = support.config_unsupported_reason(_vllm_config(**change), environ={})
     assert fragment in reason
     assert is_quiet is quiet
+
+
+@pytest.mark.parametrize(
+    "environ, fragment",
+    [
+        ({"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}, "expandable_segments"),
+        ({"PYTORCH_ALLOC_CONF": "max_split_size_mb:64,expandable_segments:true"}, "expandable"),
+        ({"PYTORCH_CUDA_ALLOC_CONF": "backend:cudaMallocAsync"}, "backend:cudaMallocAsync"),
+    ],
+)
+def test_allocator_settings_foundry_cannot_capture_with_are_refused(environ, fragment):
+    reason, quiet = support.config_unsupported_reason(_vllm_config(), environ=environ)
+    assert fragment in reason and quiet is False
+    fine = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False,backend:native"}
+    assert support.config_unsupported_reason(_vllm_config(), environ=fine) is None
 
 
 def test_breakable_flag_with_full_graphs_only_is_accepted():
@@ -500,6 +517,7 @@ def _identity(**changes):
         experimental=[],
         world_size=2,
         api_version=api.INTEGRATION_API_VERSION,
+        region=config.region_identity(config.CUDAGraphExtensionConfig.from_mapping({})),
     )
     fields.update(changes)
     return identity.compute_identity(**fields)
@@ -525,6 +543,14 @@ def test_complete_archive_of_the_same_engine_is_used(tmp_path):
         ({"config_digest": "d" * 64}, "vllm_config_sha256"),
         ({"experimental": ["skip_profile_run"]}, "experimental"),
         ({"api_version": (2, 0)}, "integration_api"),
+        (
+            {
+                "region": config.region_identity(
+                    config.CUDAGraphExtensionConfig.from_mapping({"base_addr": 0x500000000000})
+                )
+            },
+            "region",
+        ),
     ],
 )
 def test_identity_mismatch_is_refused(tmp_path, change, fragment):
@@ -543,6 +569,17 @@ def test_vllm_env_digest_ignores_runtime_only_variables():
     base = {"VLLM_USE_BREAKABLE_CUDAGRAPH": "1", "PATH": "/bin"}
     noisy = {**base, "VLLM_PORT": "1234", "VLLM_WORKER_MULTIPROC_METHOD": "spawn", "HOME": "/x"}
     assert identity.vllm_env_digest(base) == identity.vllm_env_digest(noisy)
+    # Addresses and ports, and the service links Kubernetes adds for a "vllm-router" Service.
+    links = {
+        **base,
+        "VLLM_DP_MASTER_PORT": "29500",
+        "VLLM_NIXL_SIDE_CHANNEL_HOST": "10.0.0.1",
+        "VLLM_ROUTER_SERVICE_HOST": "10.0.0.2",
+        "VLLM_ROUTER_SERVICE_PORT": "8000",
+        "VLLM_ROUTER_PORT": "tcp://10.0.0.2:8000",
+        "VLLM_ROUTER_PORT_8000_TCP_ADDR": "10.0.0.2",
+    }
+    assert identity.vllm_env_digest(base) == identity.vllm_env_digest(links)
     changed = {**base, "VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}
     assert identity.vllm_env_digest(base) != identity.vllm_env_digest(changed)
 
@@ -624,6 +661,29 @@ def test_save_does_not_delete_a_directory_that_is_not_an_archive(tmp_path):
     assert config.save_target_refusal(rank_dir) is None
 
 
+@pytest.mark.parametrize("marker", [config.SAVE_STARTED, config.KV_CACHE_BUDGET])
+def test_save_replaces_the_directory_of_an_interrupted_save(tmp_path, marker):
+    # A SAVE that stopped after profiling left its KV budget and some graphs,
+    # but none of the files it writes at the end.
+    rank_dir = tmp_path / "rank_0"
+    rank_dir.mkdir()
+    (rank_dir / marker).write_text("{}")
+    (rank_dir / "graph_0_FULL_t8_r8_U_l0_pcN.cugraph").write_bytes(b"")
+    assert config.save_target_refusal(rank_dir) is None
+
+
+def test_unreadable_archive_locations_are_refusals_not_errors(tmp_path, monkeypatch):
+    ident = _identity()
+
+    def denied(*_a, **_k):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "exists", denied)
+    assert "cannot be read" in config.save_target_refusal(tmp_path / "rank_0")
+    monkeypatch.setattr(Path, "is_file", denied)
+    assert "cannot be read" in identity.archive_unusable_reason(tmp_path, range(1), ident)
+
+
 def _activate_ranks(tmp_path, monkeypatch, n):
     """n simulated ranks of one engine: per-rank config singletons, and an
     agreement that takes the MIN over all of them."""
@@ -677,6 +737,24 @@ def test_all_ranks_active_continue_after_the_agreement(tmp_path, monkeypatch):
         monkeypatch.setattr(config, "_config", cfg)
         api.after_distributed_init()
     assert skipped == [1, 1] and all(c.mode == config.CUDAGraphExtensionMode.LOAD for c in cfgs)
+
+
+def test_a_configuration_refusal_joins_no_collective(tmp_path, monkeypatch):
+    # A multi-node engine: the head node's ranks refuse at config; the other
+    # node's workers never load Foundry's patches and so never join a
+    # collective. The head's ranks must not wait in one.
+    cfgs = _activate_ranks(tmp_path, monkeypatch, 2)
+    monkeypatch.setattr(support, "hook_preloaded", lambda: False)
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: pytest.fail("collective"))
+    multi_node = _vllm_config(parallel_config__nnodes=2)
+    for cfg in cfgs:
+        monkeypatch.setattr(config, "_config", cfg)
+        monkeypatch.setattr(hooks, "_fallback_step", None)
+        with pytest.raises(api.Unsupported) as exc:
+            api.before_distributed_init(multi_node)
+        api.deactivate(step=exc.value.step, reason=exc.value.reason)
+        api.after_distributed_init()
+        assert cfg.mode == config.CUDAGraphExtensionMode.NONE
 
 
 def test_agreement_is_skipped_without_foundry(monkeypatch):
@@ -841,6 +919,21 @@ def test_save_records_the_layout_points_and_the_kv_budget(tmp_path, fake_rt):
         "available_bytes": 40 * GIB
     }
     assert fake_rt.mapped == [] and fake_rt.builds == []
+
+
+def test_save_falls_back_when_the_model_state_captures_its_own_graphs(
+    tmp_path, fake_rt, monkeypatch
+):
+    _activate_mode(tmp_path, "save")
+    monkeypatch.setattr(
+        support,
+        "model_state_unsupported_reason",
+        lambda state: "captures CUDA graphs of its own" if state == "inner" else None,
+    )
+    with api.capture_scope(vllm_config=None, device=None, model_state="inner"):
+        pass
+    assert config.get_config().mode == config.CUDAGraphExtensionMode.NONE
+    assert fake_rt.points == {}
 
 
 def test_load_maps_weights_first_and_kv_after_profiling(tmp_path, fake_rt):

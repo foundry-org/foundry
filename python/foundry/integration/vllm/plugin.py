@@ -11,9 +11,10 @@ builds an engine config, an engine core or a worker:
   (``patches.patch_engine_core_spawn``), so that only that process gets
   ``api.child_environment`` (``LD_PRELOAD`` of the hook, the early region
   reservation); its workers inherit it. The API server's own environment,
-  and every other process it starts (JIT compilers, the multiprocessing
-  resource tracker), stay without the hook, as with SGLang's
-  ``configure_subprocess``;
+  and the processes it starts later (JIT compilers), stay without the hook,
+  as with SGLang's ``configure_subprocess``. The multiprocessing resource
+  tracker, launched by the first ``spawn`` start inside that window, inherits
+  it too; it makes no CUDA calls;
 - a process with the hook preloaded (the engine core, the workers) checks the
   vLLM source the interim patches cover and installs them
   (``patches.install``), or falls back natively when the source differs.

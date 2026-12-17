@@ -115,9 +115,12 @@ def patch_kernel_warmup() -> None:
     """Replaced by: config pins at activation (seam a2 / L1: vLLM's warmup
     knobs, ``kernel_config.enable_flashinfer_autotune`` and friends).
 
-    vLLM's autotune warmup allocates process-dependent workspaces, which
-    would move every later allocation away from the archived addresses;
-    Foundry archives the CUDA modules the graphs use, so it adds nothing."""
+    Skips all of vLLM's ``kernel_warmup`` (the JIT warm-up registry, DeepGEMM,
+    FlashInfer autotune and attention, Triton and CuTe DSL warm-ups): it
+    allocates process-dependent workspaces, which would move every later
+    allocation away from the archived addresses. Foundry archives the CUDA
+    modules the graphs use; kernels outside the graphs compile at first use
+    when their JIT caches are cold (docs/vllm/overview.md, "Kernel warm-up")."""
     import vllm.v1.worker.gpu_worker as gpu_worker
 
     from foundry.integration.vllm import hooks
@@ -293,6 +296,7 @@ def patch_capture_model() -> None:
             device=self.device,
             metadata_builders=builders,
             profile_only=profile_only,
+            model_state=self.model_state,
         ):
             result = orig(self, profile_only=profile_only)
             # vLLM 0.34 locks its workspace at the end of capture_model.

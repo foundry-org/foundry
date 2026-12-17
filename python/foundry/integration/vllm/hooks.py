@@ -23,6 +23,7 @@ from foundry.integration.vllm import config as fconfig
 from foundry.integration.vllm import identity, support
 from foundry.integration.vllm.api import INTEGRATION_API_VERSION, Unsupported
 from foundry.integration.vllm.config import (
+    KV_CACHE_BUDGET,
     LAYOUT_POINTS,
     CUDAGraphExtensionMode,
     get_config,
@@ -32,12 +33,17 @@ from foundry.integration.vllm.config import (
 
 log = logging.getLogger("vllm.foundry.hooks")
 
-KV_CACHE_BUDGET = "kv_cache_budget.json"
-
 # This engine's identity, computed before distributed init; SAVE writes it.
 _identity: dict[str, Any] | None = None
 # Archive key -> capture descriptor of the FULL graphs captured so far.
 _full_graph_keys: dict[Any, Any] = {}
+# The step of this process's fallback, if any (``deactivate``).
+_fallback_step: str | None = None
+
+# Steps whose refusal follows only from the engine configuration, which every
+# rank of an engine shares: they refuse on every rank alike, so the ranks need
+# not agree over a collective after them (``after_distributed_init``).
+SHARED_REFUSAL_STEPS = ("config",)
 
 
 def active() -> bool:
@@ -45,9 +51,11 @@ def active() -> bool:
 
 
 def deactivate(step: str, reason: str, quiet: bool = False) -> None:
+    global _fallback_step
     cfg = get_config()
     if cfg is None or cfg.mode == CUDAGraphExtensionMode.NONE:
         return
+    _fallback_step = step
     if quiet:
         log.info("[foundry] CUDA graph persistence off (%s: %s)", step, reason)
     else:
@@ -122,6 +130,7 @@ def before_distributed_init(vllm_config: Any) -> None:
         experimental=cfg.experimental.enabled(),
         world_size=parallel.world_size,
         api_version=INTEGRATION_API_VERSION,
+        region=fconfig.region_identity(cfg),
     )
     if cfg.workspace_root is None:
         cfg.workspace_root = fconfig.default_workspace_root(_vllm_cache_root(), _identity)
@@ -153,10 +162,17 @@ def _vllm_cache_root() -> str:
 def after_distributed_init() -> None:
     """Every rank, active or not, right after vLLM's distributed init: the
     ranks agree (one CPU-group all-reduce) whether every one of them is still
-    active, before any other Foundry collective. When one fell back, all do."""
+    active, before any other Foundry collective. When one fell back, all do.
+    After a refusal of the configuration (``SHARED_REFUSAL_STEPS``) there is
+    nothing to agree on, and no collective runs."""
     if get_config() is None:
         return
     ok = active()
+    if not ok and _fallback_step in SHARED_REFUSAL_STEPS:
+        # Every rank refused at the same step; no collective. A rank of a
+        # multi-node engine on another node never loads Foundry's patches, so
+        # it could never join one.
+        return
     if not _all_ranks_agree(ok):
         if ok:
             deactivate(
@@ -192,14 +208,23 @@ def _all_ranks_agree(ok: bool) -> bool:
     return bool(all_reduce_int(get_world_group().cpu_group, int(ok), ReduceOp.MIN))
 
 
+def _continue_on_every_rank(step: str, reason: str | None, other: str) -> bool:
+    """Continue when no rank has a ``reason`` to stop; otherwise every rank
+    falls back to a native start at ``step`` (``other``: the reason a rank
+    without its own logs)."""
+    if _all_ranks_agree(reason is None):
+        return True
+    deactivate(step, reason or other)
+    return False
+
+
 def _keeps_layout(step: str, reason: str | None) -> bool:
     """Continue when no rank has a ``reason`` to stop (on LOAD: every rank keeps
     SAVE's layout); else fall back to a native start on all of them (nothing
     was restored yet)."""
-    if _all_ranks_agree(reason is None):
-        return True
-    deactivate(step, reason or "another rank of this engine cannot persist its CUDA graphs")
-    return False
+    return _continue_on_every_rank(
+        step, reason, "another rank of this engine cannot persist its CUDA graphs"
+    )
 
 
 def before_load_model() -> None:
@@ -312,9 +337,9 @@ def record_kv_budget(measured: int) -> int:
 # Warmups and profiling passes
 # ---------------------------------------------------------------------------
 
-# kernel_autotune: always skipped while active (it allocates process-dependent
-# workspaces; Foundry archives the CUDA modules the graphs use). The others
-# are the EXPERIMENTAL lean switches.
+# kernel_autotune: vLLM's whole kernel_warmup, always skipped while active (it
+# allocates process-dependent workspaces; Foundry archives the CUDA modules the
+# graphs use). The others are the EXPERIMENTAL lean switches.
 _SKIPS = {
     "kernel_autotune": None,
     "jit": "skip_jit_warmup",
@@ -373,6 +398,7 @@ def capture_scope(
     device: Any,
     metadata_builders: list,
     profile_only: bool = False,
+    model_state: Any = None,
 ) -> Iterator[None]:
     mode = get_graph_extension_mode()
     if mode == CUDAGraphExtensionMode.NONE:
@@ -380,6 +406,20 @@ def capture_scope(
         return
     if kind != "decoder":
         raise ValueError(f"[foundry] capture scope {kind!r} is not persisted (API 1.0: decoder)")
+    # SAVE only: a LOAD's archive comes from a SAVE that passed this check,
+    # and its graph builds already run.
+    if (
+        mode == CUDAGraphExtensionMode.SAVE
+        and model_state is not None
+        and not _continue_on_every_rank(
+            "model state",
+            support.model_state_unsupported_reason(model_state),
+            "another rank of this engine cannot persist its CUDA graphs",
+        )
+    ):
+        # Nothing captured yet: vLLM captures natively, outside the region.
+        yield
+        return
     rt = _runtime()
     if mode == CUDAGraphExtensionMode.SAVE:
         rt.record_layout_point("capture")

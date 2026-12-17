@@ -12,9 +12,10 @@ the whole archive, so the ranks of one engine decide alike.
 The identity holds the GPU model and driver, the versions of the software
 whose code ends up in the graphs, a digest of the vLLM configuration (vLLM's
 own ``compile_factors`` plus the sizes that decide the captured shapes and the
-KV geometry), a digest of the ``VLLM_*`` environment and the experimental
-switches. Only digests of the configuration and the environment are recorded:
-they can hold paths and secrets.
+KV geometry), a digest of the ``VLLM_*`` environment, the experimental
+switches and Foundry's allocation region (the graphs hold absolute addresses
+inside it). Only digests of the configuration and the environment are
+recorded: they can hold paths and secrets.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -68,6 +70,15 @@ RUNTIME_ONLY_VLLM_ENV = (
     "VLLM_WORKER_MULTIPROC_METHOD",
 )
 
+# VLLM_* names that are addresses and ports: vLLM's own (VLLM_DP_MASTER_PORT,
+# VLLM_NIXL_SIDE_CHANNEL_HOST, ...) and the service links Kubernetes adds for
+# a Service whose name starts with "vllm" (VLLM_ROUTER_SERVICE_HOST,
+# VLLM_ROUTER_PORT_8000_TCP_ADDR, ...).
+_ADDRESS_ENV = re.compile(
+    r"(_SERVICE_HOST|_SERVICE_PORT(_\w+)?|_PORT(_\d+_(TCP|UDP|SCTP)(_(PROTO|PORT|ADDR))?)?"
+    r"|_HOST|_ADDR|_IP)$"
+)
+
 # Settings outside vLLM's compile_factors that decide the captured shapes or
 # the KV geometry the graphs address: (config attribute, field).
 EXTRA_CONFIG_FACTORS = (
@@ -92,6 +103,7 @@ _COMPARED = (
     "vllm_env_sha256",
     "experimental",
     "world_size",
+    "region",
 )
 
 
@@ -119,7 +131,9 @@ def vllm_env_digest(environ: Mapping[str, str]) -> str:
     described = sorted(
         (name, value)
         for name, value in environ.items()
-        if name.startswith("VLLM_") and not name.startswith(RUNTIME_ONLY_VLLM_ENV)
+        if name.startswith("VLLM_")
+        and not name.startswith(RUNTIME_ONLY_VLLM_ENV)
+        and not _ADDRESS_ENV.search(name)
     )
     return _sha256(described)
 
@@ -141,7 +155,10 @@ def describe_device() -> dict[str, Any]:
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
     driver = None
     try:
-        import pynvml
+        try:
+            import pynvml
+        except ImportError:  # vLLM vendors a copy
+            from vllm.third_party import pynvml
 
         pynvml.nvmlInit()
         try:
@@ -168,7 +185,11 @@ def compute_identity(
     experimental: list[str],
     world_size: int,
     api_version: tuple[int, int],
+    region: Mapping[str, Any],
 ) -> dict[str, Any]:
+    """``region``: Foundry's allocation region (base address and sizes). The
+    graphs hold absolute addresses inside it, so a LOAD with another region
+    cannot use the archive; the layout checks compare offsets and cannot tell."""
     return {
         "format": ARCHIVE_FORMAT,
         "integration_api": list(api_version),
@@ -178,6 +199,7 @@ def compute_identity(
         "vllm_env_sha256": env_digest,
         "experimental": sorted(experimental),
         "world_size": world_size,
+        "region": dict(region),
     }
 
 
@@ -204,7 +226,11 @@ def archive_unusable_reason(
     root = Path(workspace_root)
     for rank in ranks:
         rank_dir = root / f"rank_{rank}"
-        if not (rank_dir / SAVE_COMPLETE).is_file():
+        try:
+            finished = (rank_dir / SAVE_COMPLETE).is_file()
+        except OSError as e:
+            return f"rank {rank}'s archive in {root} cannot be read: {e}"
+        if not finished:
             return f"rank {rank} has no finished SAVE in {root}"
         try:
             recorded = json.loads((rank_dir / IDENTITY).read_text())

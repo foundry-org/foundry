@@ -40,11 +40,23 @@ except ModuleNotFoundError:  # Python 3.10
 
 logger = logging.getLogger("vllm.foundry.config")
 
+# Written first into a rank's archive directory, right after SAVE creates it,
+# so that a SAVE that stops early leaves a directory the next SAVE may replace.
+SAVE_STARTED = "save_started.json"
 # Written last into a rank's archive directory by a SAVE that finished.
 SAVE_COMPLETE = "save_complete.json"
+# SAVE's KV cache budget, written right after vLLM's profiling.
+KV_CACHE_BUDGET = "kv_cache_budget.json"
 # Files only a Foundry SAVE writes into a rank directory. SAVE replaces an
 # existing rank directory only when it holds one of them (or nothing).
-ARCHIVE_MARKERS = (SAVE_COMPLETE, "identity.json", "final_alloc_offset.json", "graph_manifest.json")
+ARCHIVE_MARKERS = (
+    SAVE_STARTED,
+    SAVE_COMPLETE,
+    KV_CACHE_BUDGET,
+    "identity.json",
+    "final_alloc_offset.json",
+    "graph_manifest.json",
+)
 
 
 class CUDAGraphExtensionMode(str, enum.Enum):
@@ -209,6 +221,17 @@ def child_environment(
     return updates
 
 
+def region_identity(cfg: CUDAGraphExtensionConfig) -> dict[str, Any]:
+    """The allocation region as the archive identity records it."""
+    from foundry.allocation_region import parse_size
+
+    return {
+        "base_addr": hex(cfg.base_addr),
+        "region_size": parse_size(cfg.region_size),
+        "scratch_space_size": parse_size(cfg.scratch_space_size),
+    }
+
+
 def default_workspace_root(cache_root: str, identity: dict[str, Any]) -> str:
     """``<cache_root>/foundry/archive/<16 hex of the sha256 of the identity>``.
 
@@ -226,11 +249,14 @@ def save_target_refusal(rank_dir: str | Path) -> str | None:
     """Why SAVE may not replace ``rank_dir``, or None: SAVE deletes an existing
     rank directory, so it must be empty or a Foundry archive."""
     path = Path(rank_dir)
-    if not path.exists():
-        return None
-    if not path.is_dir():
-        return f"{path} exists and is not a directory"
-    entries = {p.name for p in path.iterdir()}
+    try:
+        if not path.exists():
+            return None
+        if not path.is_dir():
+            return f"{path} exists and is not a directory"
+        entries = {p.name for p in path.iterdir()}
+    except OSError as e:
+        return f"{path} cannot be read: {e}"
     if entries and not entries & set(ARCHIVE_MARKERS):
         return (
             f"{path} is not empty and holds no Foundry archive; SAVE replaces its rank "

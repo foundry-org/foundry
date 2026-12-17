@@ -97,8 +97,10 @@ PATCHED_SOURCES: dict[str, str] = {
     "vllm.distributed.device_communicators.pynccl_allocator:set_graph_pool_id": (
         "14217e322d32916a79d293afd40a4ecd573d2312cc7bdf98b4f0aa665547d880"
     ),
-    # No model state of 0.34 captures graphs inside the model's forward
-    # (``inner_graph_states``); a vLLM that adds one changes this source.
+    # The base method captures nothing. A model state that overrides it
+    # captures graphs of its own, which Foundry does not archive
+    # (``model_state_unsupported_reason``); a vLLM whose base method starts
+    # capturing changes this source.
     "vllm.v1.worker.gpu.model_states.interface:ModelState.capture_inner_cudagraphs": (
         "c990635851eb1eccbb3903febaa5a2682b04891f7ad5d9a3761b6a19642f19c1"
     ),
@@ -115,15 +117,6 @@ SPAWN_SOURCES: dict[str, str] = {
         "52b6834d02b35dcb7e67a71a100e8426893e8cbcbe0319434527ea605dd8b3d1"
     ),
 }
-
-# Model states of 0.34; none may override ``ModelState.capture_inner_cudagraphs``
-# (graphs captured inside the decoder's graphs are not archived).
-MODEL_STATES = (
-    "vllm.v1.worker.gpu.model_states.default:DefaultModelState",
-    "vllm.v1.worker.gpu.model_states.encoder_decoder:EncoderDecoderModelState",
-    "vllm.v1.worker.gpu.model_states.encoder_only:EncoderOnlyModelState",
-    "vllm.v1.worker.gpu.model_states.mamba_hybrid:MambaHybridModelState",
-)
 
 # capture_hook: the FULL-graph capture backend hook. Checked only while vLLM
 # has no ``cudagraph_utils.set_graph_capture_backend`` of its own.
@@ -216,20 +209,25 @@ def spawn_unsupported_reason(
     return _changed_reason(version, changed) if changed else None
 
 
-def inner_graph_states(states: tuple[str, ...] = MODEL_STATES) -> list[str]:
-    """Model states that override ``capture_inner_cudagraphs`` (or are gone)."""
-    from vllm.v1.worker.gpu.model_states.interface import ModelState
+def model_state_unsupported_reason(model_state: Any, base: type | None = None) -> str | None:
+    """Why the runner's model state cannot be persisted, or None.
 
-    found = []
-    for target in states:
-        module_name, qualname = target.split(":")
-        try:
-            cls = getattr(importlib.import_module(module_name), qualname)
-        except (AttributeError, ImportError):
-            continue  # a state 0.34 lacks: the source pins decide
-        if cls.capture_inner_cudagraphs is not ModelState.capture_inner_cudagraphs:
-            found.append(target)
-    return found
+    A model state whose class overrides ``ModelState.capture_inner_cudagraphs``
+    captures CUDA graphs of its own after the decoder's (vLLM 0.34:
+    ``DeepseekV41ModelState``'s decoder-replay graphs). Foundry archives only
+    the decoder's, so such a model starts natively. The model state exists
+    only once the model is loaded, so this is checked at capture."""
+    if base is None:
+        from vllm.v1.worker.gpu.model_states.interface import ModelState
+
+        base = ModelState
+    cls = type(model_state)
+    if getattr(cls, "capture_inner_cudagraphs", None) is not base.capture_inner_cudagraphs:
+        return (
+            f"the model state {cls.__module__}.{cls.__qualname__} captures CUDA graphs of its "
+            "own (capture_inner_cudagraphs), which are not persisted yet"
+        )
+    return None
 
 
 def source_unsupported_reason(
@@ -237,7 +235,6 @@ def source_unsupported_reason(
     *,
     has_capture_hook: bool | None = None,
     digest: Callable[[str], str] = source_digest,
-    inner_states: Callable[[], list[str]] | None = None,
 ) -> str | None:
     """Why the interim patches cannot be installed in this vLLM, or None.
 
@@ -258,9 +255,6 @@ def source_unsupported_reason(
     changed = changed_sources(sources, digest)
     if changed:
         return _changed_reason(version, changed)
-    inner = (inner_states or inner_graph_states)()
-    if inner:
-        return f"model states capture CUDA graphs inside the model's forward: {inner}"
     return None
 
 
@@ -283,6 +277,28 @@ def hook_preloaded(environ_path: str = "/proc/self/environ") -> bool:
             libs = entry[len(b"LD_PRELOAD=") :].replace(b" ", b":").split(b":")
             return any(lib.endswith(HOOK_LIBRARY.encode()) for lib in libs)
     return False
+
+
+# torch reads its allocator settings from either variable (PYTORCH_ALLOC_CONF
+# is the newer name).
+ALLOC_CONF_ENV = ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+
+
+def allocator_unsupported_reason(environ: Mapping[str, str]) -> str | None:
+    """Why torch's allocator settings rule out a Foundry capture, or None.
+
+    Foundry's capture refuses expandable segments and any backend other than
+    torch's native caching allocator (``foundry.graph``); refusing them here
+    starts the engine natively instead of failing at the first capture."""
+    for var in ALLOC_CONF_ENV:
+        for item in environ.get(var, "").split(","):
+            key, _, value = item.partition(":")
+            key, value = key.strip(), value.strip()
+            if key == "expandable_segments" and value.lower() == "true":
+                return f"{var} sets expandable_segments:True; Foundry's capture needs it off"
+            if key == "backend" and value and value != "native":
+                return f"{var} sets backend:{value}; Foundry's capture needs backend:native"
+    return None
 
 
 def config_unsupported_reason(
@@ -319,6 +335,16 @@ def config_unsupported_reason(
         return "data parallelism is not supported yet", False
     if getattr(parallel, "nnodes", 1) > 1:
         return "multi-node engines are not supported yet", False
+    if getattr(parallel, "pipeline_parallel_size", 1) > 1:
+        return (
+            "pipeline parallelism is not supported yet (a non-last stage's graphs output "
+            "intermediate tensors)"
+        ), False
+    for name in ("prefill_context_parallel_size", "decode_context_parallel_size"):
+        if getattr(parallel, name, 1) > 1:
+            return f"context parallelism ({name} > 1) is not supported yet", False
+    if getattr(parallel, "enable_elastic_ep", False):
+        return "elastic expert parallelism is not supported yet", False
     if getattr(parallel, "all2all_backend", None) in UNSUPPORTED_ALL2ALL:
         return f"all2all backend {parallel.all2all_backend!r} is not supported yet", False
     if getattr(parallel, "enable_eplb", False):
@@ -339,6 +365,9 @@ def config_unsupported_reason(
         ), False
     if getattr(cache, "kv_offloading_size", None) is not None:
         return "KV cache offloading is not supported yet", False
+    allocator = allocator_unsupported_reason(environ)
+    if allocator is not None:
+        return allocator, False
     if getattr(compilation, "cudagraph_mm_encoder", False):
         return (
             "multimodal encoder CUDA graphs (cudagraph_mm_encoder) are not persisted yet: "

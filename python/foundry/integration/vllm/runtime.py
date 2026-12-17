@@ -24,8 +24,10 @@ import foundry as foundry_pkg
 from foundry import ops as fops
 from foundry.allocation_region import parse_size
 from foundry.integration.vllm import config as fconfig
+from foundry.integration.vllm.api import Unsupported
 from foundry.integration.vllm.config import (
     SAVE_COMPLETE,
+    SAVE_STARTED,
     CUDAGraphExtensionMode,
     compute_rank,
     get_config,
@@ -96,9 +98,16 @@ def setup_graph_extension(parallel_config: Any) -> None:
     log.info("[foundry] rank=%d workspace_dir=%s", rank, workspace_dir)
 
     if cfg.mode == CUDAGraphExtensionMode.SAVE:
-        if workspace_dir.exists():
-            shutil.rmtree(workspace_dir)
-        workspace_dir.mkdir(parents=True, exist_ok=True)
+        # config.save_target_refusal checked that a directory here is empty or
+        # a Foundry archive. Nothing is set up yet: a filesystem error is a
+        # native start, not a failed engine.
+        try:
+            if workspace_dir.exists():
+                shutil.rmtree(workspace_dir)
+            workspace_dir.mkdir(parents=True, exist_ok=True)
+            (workspace_dir / SAVE_STARTED).write_text(json.dumps({"pid": os.getpid()}))
+        except OSError as e:
+            raise Unsupported("archive", f"SAVE cannot write {workspace_dir}: {e}") from e
     elif cfg.mode == CUDAGraphExtensionMode.LOAD:
         # identity.archive_unusable_reason checked the archive before this.
         fops.set_skip_fatbin_processing(True)
@@ -111,7 +120,13 @@ def setup_graph_extension(parallel_config: Any) -> None:
     # set_allocation_region must come after load_cuda_modules (which creates
     # the context).
     log.info("[foundry] VMM region at %s, size %s", hex(cfg.base_addr), cfg.region_size)
-    fops.set_allocation_region(cfg.base_addr, parse_size(cfg.region_size))
+    if not fops.set_allocation_region(cfg.base_addr, parse_size(cfg.region_size)):
+        raise Unsupported(
+            "region",
+            f"the allocation region at base_addr={hex(cfg.base_addr)} with region_size="
+            f"{cfg.region_size} could not be reserved (another mapping overlaps it, or the "
+            "GPU's address space is smaller); set another base_addr or a smaller region_size",
+        )
 
     _state = CUDAGraphExtensionState()
     log.info("[foundry TIMING] setup_graph_extension total: %.3f s", time.perf_counter() - t_total)

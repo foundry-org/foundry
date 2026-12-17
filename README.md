@@ -95,9 +95,9 @@ equality against unmodified SGLang; see [`docs/sglang/validated-configs.md`](doc
 
 The vLLM integration targets vLLM's V2 model runner on stock vLLM 0.34.x (a
 `vllm.general_plugins` entry point; the V1-runner integration that needed a vLLM
-fork is gone). It is experimental: validated with TP4 (Qwen3-30B-A3B, FULL
-decode graphs); see [`docs/vllm/overview.md`](docs/vllm/overview.md) for the
-numbers and what falls back to a native start.
+fork is gone). It is experimental: validated with 1 GPU, TP2 and TP4
+(Qwen3-30B-A3B, FULL decode graphs); see [`docs/vllm/overview.md`](docs/vllm/overview.md)
+for the numbers and what falls back to a native start.
 
 The SGLang adapter is part of upstream SGLang ([sgl-project/sglang#42254](https://github.com/sgl-project/sglang/pull/42254)): SGLang declares Foundry as an optional dependency (`sglang[foundry]`) and calls it through its in-tree adapter when `--cuda-graph-persistence` is set. No fork is needed. See the [SGLang recipe](recipe/sglang/README.md) for the supported versions.
 

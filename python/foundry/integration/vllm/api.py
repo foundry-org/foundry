@@ -43,14 +43,20 @@ type, calls :func:`deactivate` and continues natively (vLLM captures its graphs
 as without Foundry). The detection points are the source guards of the interim
 patches (``step="vllm source"``, before any patch is installed), the process
 (``"process"``: Foundry's hook is not preloaded), the engine configuration
-(``"config"``) and the archive (``"archive"``: on LOAD a rank did not finish
-its SAVE, or its identity differs from this engine's; on SAVE the target is not
-a Foundry archive). All of them run in :func:`before_distributed_init` or
-earlier, per rank and without a communicator. :func:`after_distributed_init`
-then runs on every rank, active or fallen back, and is the first Foundry
-collective: the ranks agree there, and when any rank fell back every rank
-does (step ``"distributed init"``), so no rank waits in a later collective the
-others skip.
+(``"config"``), the archive (``"archive"``: on LOAD a rank did not finish
+its SAVE, its identity differs from this engine's, or it cannot be read; on
+SAVE the target is not a Foundry archive or cannot be written) and the
+allocation region (``"region"``: it cannot be reserved). All of them run in
+:func:`before_distributed_init` or earlier, per rank and without a
+communicator. :func:`after_distributed_init` then runs on every rank, active or
+fallen back, and is the first Foundry collective: the ranks agree there, and
+when any rank fell back every rank does (step ``"distributed init"``), so no
+rank waits in a later collective the others skip. A ``"config"`` refusal needs
+no agreement (every rank refuses alike) and joins no collective, so the workers
+of a multi-node engine's other nodes, which never load the patches, cannot
+leave a rank waiting. Later checks agree the same way: LOAD's layout points
+and, on SAVE, the model state at :func:`capture_scope` (``"model state"``: a
+state that captures graphs of its own).
 
 LOAD then checks SAVE's memory layout at :func:`before_load_model`,
 :func:`after_load_model` and :func:`record_kv_budget` (steps ``"load_model"``,
@@ -250,9 +256,12 @@ def capture_scope(
     device: Any,
     metadata_builders: list | None = None,
     profile_only: bool = False,
+    model_state: Any = None,
 ):
     """Context manager around a capture set of ``GPUModelRunner.capture_model``;
     1.0 persists ``kind="decoder"`` (vLLM 0.34 captures every graph in one set).
+    ``model_state``: the runner's; one that captures graphs of its own
+    (``ModelState.capture_inner_cudagraphs``) makes every rank start natively.
     Before: the cuBLAS, attention and FlashInfer all-reduce workspaces at fixed
     offsets (LOAD also starts the graph builds). After: SAVE writes the
     manifest, kernel images, live ranges and identity and marks the rank
@@ -265,6 +274,7 @@ def capture_scope(
         device=device,
         metadata_builders=metadata_builders or [],
         profile_only=profile_only,
+        model_state=model_state,
     )
 
 
