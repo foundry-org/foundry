@@ -8,6 +8,7 @@ tests/multigpu     gpu multigpu   2 GPUs
 tests/sgl          sglang         sglang installed, no GPU (dir named sgl: tests/ is on sys.path,
                                   a tests/sglang/ would shadow the package)
 tests/sgl/e2e      + gpu slow     engine launches (multi-GPU cases add multigpu / xlarge)
+tests/vllm         no marker      vLLM installed, no GPU device
 """
 
 from __future__ import annotations
