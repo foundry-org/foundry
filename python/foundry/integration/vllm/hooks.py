@@ -35,6 +35,17 @@ log = logging.getLogger("vllm.foundry.hooks")
 
 # This engine's identity, computed before distributed init; SAVE writes it.
 _identity: dict[str, Any] | None = None
+# Lean LOAD ([lean_load]): SAVE's cursor where vLLM's graph-memory estimate
+# began; whether this LOAD skips the warm-ups before restored graphs; which
+# passes it skipped (for the init summary).
+_estimate_start: int | None = None
+# SAVE: bytes allocated in torch's caching allocator when the estimate began.
+_estimate_torch_start: int | None = None
+_skip_restore_warmups = False
+_lean_skipped: list[str] = []
+# Capture modes whose first warm-up ran in this capture_model (lean LOAD runs
+# the first warm-up of each mode, as SAVE did, and skips the others).
+_warmed_modes: set[Any] = set()
 # Archive key -> capture descriptor of the FULL graphs captured so far.
 _full_graph_keys: dict[Any, Any] = {}
 # The step of this process's fallback, if any (``deactivate``).
@@ -436,8 +447,158 @@ def skip_warmup(kind: str) -> bool:
         raise ValueError(f"[foundry] unknown warmup kind {kind!r}")
     if not active():
         return False
+    if kind == "capture" and _skip_restore_warmups:
+        return get_graph_extension_mode() == CUDAGraphExtensionMode.LOAD
     switch = _SKIPS[kind]
     return switch is None or getattr(get_config().experimental, switch)
+
+
+def prepare_profile_run(vllm_config: Any) -> None:
+    """Start of vLLM's profile run (every rank, SAVE and LOAD): create what
+    vLLM's throwaway graph-memory estimate would create lazily
+    (``runtime.prepare_profiling_state``)."""
+    if not active():
+        return
+    _runtime().prepare_profiling_state(vllm_config)
+
+
+def capture_warmup(warmup: Callable[[], Any], mode: Any = None) -> None:
+    """The eager warm-up forward before one capture of capture mode ``mode``:
+    SAVE runs it and records what it left; LOAD runs it, or, when lean LOAD
+    skips the warm-ups, runs only the first of each mode (it creates vLLM's
+    persistent output buffers and other state made on first use, which later
+    graphs read) and skips the others. The experimental switch skips them all,
+    on SAVE and LOAD. Either way the capture stream's cuBLAS workspace is made
+    first, outside the warm-up."""
+    first = mode not in _warmed_modes
+    _warmed_modes.add(mode)
+    if active():
+        _runtime().prepare_capture_stream()
+        if first:
+            # SAVE and LOAD alike: the first warm-up of a mode starts from an
+            # emptied allocator cache, so it allocates the same whether or not
+            # the warm-ups before it ran (a lean LOAD skips them; on SAVE their
+            # freed blocks would otherwise serve it).
+            _runtime().release_cached_memory()
+    if _skip_restore_warmups and get_graph_extension_mode() == CUDAGraphExtensionMode.LOAD:
+        if first:
+            warmup()
+        return
+    if skip_warmup("capture"):
+        return
+    if get_graph_extension_mode() != CUDAGraphExtensionMode.SAVE:
+        warmup()
+        return
+    rt = _runtime()
+    start, torch_start = rt.alloc_offset(), rt.torch_allocated()
+    warmup()
+    rt.record_warmup_window(
+        start,
+        rt.alloc_offset(),
+        torch_left=max(0, rt.torch_allocated() - torch_start),
+        replayed=first,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Lean LOAD ([lean_load], off by default): LOAD skips a pass SAVE ran when
+# SAVE's record shows no allocation from the pass still live in the region, and every rank agrees
+# (the passes run collectives). Otherwise LOAD runs it as SAVE did.
+# ---------------------------------------------------------------------------
+
+
+def _lean_record(name: str) -> dict[str, Any] | None:
+    return _runtime().archived_layout().get("lean_load", {}).get(name)
+
+
+def replay_graph_memory_estimate() -> int | None:
+    """Top of vLLM's graph-memory estimate (every rank): SAVE's estimate to use
+    without running the pass, or None to run it (SAVE records where it
+    starts)."""
+    global _estimate_start, _estimate_torch_start
+    mode = get_graph_extension_mode()
+    if mode == CUDAGraphExtensionMode.NONE:
+        return None
+    rt = _runtime()
+    if mode == CUDAGraphExtensionMode.SAVE:
+        _estimate_start = rt.alloc_offset()
+        _estimate_torch_start = rt.torch_allocated()
+        return None
+    if not get_config().lean_load.skip_graph_memory_estimate:
+        return None
+    record = _lean_record("graph_memory_estimate")
+    reason = fconfig.estimate_skip_refusal(record, rt.alloc_offset())
+    if not _all_ranks_agree(reason is None):
+        log.info(
+            "[foundry] lean LOAD: running vLLM's graph-memory estimate (%s)",
+            reason or "another rank runs it",
+        )
+        return None
+    # The estimate's net effect on SAVE: the allocator cache emptied, the
+    # cursor moved past the memory it allocated and released.
+    rt.release_cached_memory()
+    rt.advance_cursor_to(int(record["end"]))
+    _lean_skipped.append("graph_memory_estimate")
+    log.info(
+        "[foundry] lean LOAD: skipped vLLM's graph-memory estimate; using SAVE's (%d bytes)",
+        int(record["bytes"]),
+    )
+    return int(record["bytes"])
+
+
+def record_graph_memory_estimate(estimate: int) -> int:
+    """After vLLM's graph-memory estimate ran (every rank): SAVE records it,
+    where it ended and what it left allocated. Returns ``estimate``."""
+    if get_graph_extension_mode() == CUDAGraphExtensionMode.SAVE and _estimate_start is not None:
+        rt = _runtime()
+        end = rt.alloc_offset()
+        rt.record_lean(
+            "graph_memory_estimate",
+            {
+                "start": _estimate_start,
+                "end": end,
+                "bytes": int(estimate),
+                "leftover_bytes": rt.live_bytes_between(_estimate_start, end),
+                # Live tensors the pass left anywhere in torch's caching
+                # allocator, also inside segments made before it: a LOAD that
+                # skipped the pass would serve later allocations from that space
+                # and fall behind SAVE's layout.
+                "torch_leftover_bytes": max(0, rt.torch_allocated() - _estimate_torch_start),
+            },
+        )
+    return estimate
+
+
+def release_profiling_state(runner: Any) -> None:
+    """After vLLM's graph-memory estimate ran (SAVE, and a LOAD that runs it):
+    drop the profiling block tables vLLM's teardown keeps on the runner (it
+    replaces them when it sets up the real KV cache), so the estimate leaves
+    no live tensor behind, as a LOAD that skips it has none."""
+    if not active():
+        return
+    if hasattr(runner, "block_tables"):
+        del runner.block_tables
+    _runtime().release_cached_memory()
+
+
+def _decide_restore_warmups() -> None:
+    """LOAD, before the first restore: skip the warm-up before each restored
+    graph when SAVE's warm-ups left nothing live (every rank agrees)."""
+    global _skip_restore_warmups
+    _skip_restore_warmups = False
+    cfg = get_config()
+    if not cfg.lean_load.skip_restore_warmup or cfg.experimental.skip_capture_warmup:
+        return
+    reason = fconfig.warmup_skip_refusal(_lean_record("capture_warmups"))
+    if _all_ranks_agree(reason is None):
+        _skip_restore_warmups = True
+        _lean_skipped.append("restore_warmups")
+        log.info("[foundry] lean LOAD: no eager warm-up before the restored graphs")
+    else:
+        log.info(
+            "[foundry] lean LOAD: warming up before each restored graph (%s)",
+            reason or "another rank does",
+        )
 
 
 @contextlib.contextmanager
@@ -489,6 +650,7 @@ def capture_scope(
         return
     if kind != "decoder":
         raise ValueError(f"[foundry] capture scope {kind!r} is not persisted (API 1.0: decoder)")
+    _warmed_modes.clear()
     # SAVE only: a LOAD's archive comes from a SAVE that passed this check,
     # and its graph builds already run.
     if (
@@ -512,6 +674,7 @@ def capture_scope(
             # The KV cache is already at SAVE's addresses; the graphs would
             # read the wrong memory. Not recoverable in this process.
             raise RuntimeError(f"[foundry] LOAD cannot restore the CUDA graphs: {reason}")
+        _decide_restore_warmups()
     import torch
 
     from foundry.integration.vllm import graph_ops
@@ -658,6 +821,8 @@ def log_init_summary() -> None:
         done = f"{state.capture_index} graphs saved"
     else:
         done = f"{len(state.loaded_graphs)} graphs restored"
+    if mode == CUDAGraphExtensionMode.LOAD:
+        done += f", lean LOAD skipped {_lean_skipped or 'nothing'}"
     log.info(
         "[foundry] init summary: %s, %s, breakable %s (%s)",
         mode.value,

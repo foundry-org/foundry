@@ -34,6 +34,10 @@ def _fresh_config(monkeypatch):
     monkeypatch.setattr(config, "_config", None)
     monkeypatch.setattr(hooks, "_identity", None)
     monkeypatch.setattr(hooks, "_fallback_step", None)
+    monkeypatch.setattr(hooks, "_estimate_start", None)
+    monkeypatch.setattr(hooks, "_skip_restore_warmups", False)
+    monkeypatch.setattr(hooks, "_lean_skipped", [])
+    monkeypatch.setattr(hooks, "_warmed_modes", set())
     external_weights.clear()
     yield
     external_weights.clear()
@@ -54,6 +58,8 @@ def test_config_defaults_and_overrides():
     cfg = config.CUDAGraphExtensionConfig.from_mapping({"hook_library_path": HOOK})
     assert cfg.mode == config.CUDAGraphExtensionMode.NONE
     assert cfg.experimental.enabled() == []
+    # Lean LOAD and the experimental lean SAVE/LOAD are both off by default.
+    assert cfg.lean_load.enabled() == []
     cfg = config.CUDAGraphExtensionConfig.from_mapping(
         {"mode": "save", "base_addr": "0x400000000000", "experimental": {"skip_profile_run": True}},
         mode="load",
@@ -63,10 +69,22 @@ def test_config_defaults_and_overrides():
     assert cfg.experimental.enabled() == ["skip_profile_run"]
 
 
+def test_lean_load_switches(tmp_path):
+    cfg = config.CUDAGraphExtensionConfig.from_toml(
+        _toml(tmp_path, "[lean_load]\nskip_graph_memory_estimate = true\n")
+    )
+    assert cfg.lean_load.enabled() == ["skip_graph_memory_estimate"]
+    assert cfg.experimental.enabled() == []
+
+
 @pytest.mark.parametrize(
     "data",
-    [{"skip_profile_run": True}, {"experimental": {"skip_everything": True}}],
-    ids=["lean-switch-outside-experimental", "unknown-experimental"],
+    [
+        {"skip_profile_run": True},
+        {"experimental": {"skip_everything": True}},
+        {"lean_load": {"skip_profile_run": True}},
+    ],
+    ids=["lean-switch-outside-experimental", "unknown-experimental", "unknown-lean-load"],
 )
 def test_unknown_keys_are_an_error(data):
     with pytest.raises(ValueError, match="unknown keys"):
@@ -236,9 +254,13 @@ API_FUNCTIONS = (
     "uncaptured_allocations",
     "replay_kv_budget",
     "record_kv_budget",
+    "prepare_profile_run",
     "capture_scope",
     "lock_workspace_after_capture",
     "skip_capture_warmup",
+    "capture_warmup",
+    "replay_graph_memory_estimate",
+    "record_graph_memory_estimate",
     "capture_one",
     "capture_one_breakable",
     "log_init_summary",
@@ -247,7 +269,7 @@ API_FUNCTIONS = (
 
 def test_api_version_and_surface():
     major, minor = api.INTEGRATION_API_VERSION
-    assert (major, minor) == (1, 1)
+    assert (major, minor) == (1, 2)
     missing = [name for name in API_FUNCTIONS if not callable(getattr(api, name, None))]
     assert not missing
     assert "nccl_all_reduce" in api.EAGER_OPS
@@ -265,6 +287,11 @@ def test_inactive_calls_are_no_ops():
     assert api.record_kv_budget(123) == 123
     assert api.lock_workspace_after_capture() is True
     assert api.skip_capture_warmup() is False
+    assert api.replay_graph_memory_estimate() is None
+    assert api.record_graph_memory_estimate(123) == 123
+    ran = []
+    api.capture_warmup(lambda: ran.append(1))
+    assert ran == [1]
     with api.capture_scope(vllm_config=None, device=None):
         pass
 
@@ -911,6 +938,12 @@ class _FakeRuntime:
         # Storages of MODEL as (address, bytes); inside the default region.
         self.weights = [(0x600000000000 + 2 * GIB, GIB)]
         self.weights_seen: list[object] = []
+        self.live: list[tuple[int, int]] = []
+        self.lean: dict = {}
+        self.windows: list[tuple[int, int]] = []
+        self.released = 0
+        self.prepared: list[tuple[str, int]] = []
+        self.torch_live = 0
 
     def alloc_offset(self):
         return self.cursor
@@ -941,6 +974,37 @@ class _FakeRuntime:
 
     def free_device_memory(self):
         return self.free
+
+    def live_bytes_between(self, start, end):
+        return config.overlap_bytes(self.live, [(start, end)])
+
+    def record_lean(self, name, record):
+        self.lean[name] = record
+
+    def record_warmup_window(self, start, end, torch_left=0, replayed=False):
+        self.replayed = getattr(self, "replayed", 0) + int(replayed)
+        if replayed:
+            return
+        self.windows.append((start, end))
+        self.torch_left = getattr(self, "torch_left", 0) + torch_left
+
+    def torch_allocated(self):
+        return self.torch_live
+
+    def prepare_capture_stream(self):
+        # The capture stream's cuBLAS workspace: before any warm-up's window.
+        self.prepared.append(("capture stream", self.cursor))
+        self.cursor += 32 << 20
+
+    def prepare_profiling_state(self, vllm_config):
+        self.prepared.append(("profile run", self.cursor))
+
+    def advance_cursor_to(self, offset):
+        assert offset >= self.cursor
+        self.cursor = offset
+
+    def release_cached_memory(self):
+        self.released += 1
 
 
 @pytest.fixture
@@ -1284,6 +1348,238 @@ def test_load_refuses_to_restore_after_a_divergence_past_the_kv_cache(tmp_path, 
         api.capture_scope(vllm_config=None, device=None),
     ):
         pass
+
+
+# ---------------------------------------------------------------------------
+# Lean LOAD ([lean_load]): skip passes SAVE ran, when SAVE's record allows
+# ---------------------------------------------------------------------------
+
+# SAVE's graph-memory estimate ran in [103, 109) GiB after the profile run and
+# released all of it; the warm-ups before its captures allocated 3 GiB, none
+# of it live at the end of SAVE.
+LEAN = {
+    "graph_memory_estimate": {
+        "start": 103 * GIB,
+        "end": 110 * GIB,
+        "bytes": 5 * GIB,
+        "leftover_bytes": 0,
+        "torch_leftover_bytes": 0,
+    },
+    "capture_warmups": {
+        "count": 75,
+        "bytes": 3 * GIB,
+        "leftover_bytes": 0,
+        "torch_leftover_bytes": 0,
+    },
+}
+
+
+LEAN_ON = "[lean_load]\nskip_graph_memory_estimate = true\nskip_restore_warmup = true\n"
+
+
+def _lean_load_at(tmp_path, rt, lean=LEAN, toml=None):
+    """A LOAD with both lean switches on unless ``toml`` sets them."""
+    toml = LEAN_ON if toml is None else toml
+    (tmp_path / hooks.KV_CACHE_BUDGET).write_text(json.dumps({"available_bytes": 40 * GIB}))
+    api.activate(mode="load", config_path=_toml(tmp_path, toml))
+    config.get_config().workspace_dir = str(tmp_path)
+    rt.layout = dict(LAYOUT, lean_load=lean)
+
+
+def test_overlap_bytes():
+    ranges = [(0, 10), (20, 10), (40, 5)]
+    assert config.overlap_bytes(ranges, [(5, 25)]) == 5 + 5
+    assert config.overlap_bytes(ranges, [(10, 20), (45, 50)]) == 0
+    assert config.overlap_bytes(ranges, [(0, 50)]) == 25
+
+
+def test_save_records_the_graph_memory_estimate(tmp_path, fake_rt):
+    _activate_mode(tmp_path, "save")
+    fake_rt.cursor = 103 * GIB
+    assert api.replay_graph_memory_estimate() is None
+    # The estimate allocated up to 110 GiB and released everything but 1 MiB in its window,
+    # and left a 4 KiB tensor in a segment made before it (outside the window).
+    fake_rt.cursor = 110 * GIB
+    fake_rt.live = [(1 * GIB, 100 * GIB), (105 * GIB, 1 << 20)]
+    fake_rt.torch_live += 4096
+    assert api.record_graph_memory_estimate(5 * GIB) == 5 * GIB
+    assert fake_rt.lean["graph_memory_estimate"] == {
+        "start": 103 * GIB,
+        "end": 110 * GIB,
+        "bytes": 5 * GIB,
+        "leftover_bytes": 1 << 20,
+        "torch_leftover_bytes": 4096,
+    }
+
+
+@pytest.mark.parametrize("name", ["graph_memory_estimate", "capture_warmups"])
+def test_live_tensors_a_pass_left_anywhere_refuse_its_skip(name):
+    record = dict(LEAN[name], torch_leftover_bytes=4096)
+    if name == "graph_memory_estimate":
+        reason = config.estimate_skip_refusal(record, int(record["start"]))
+    else:
+        reason = config.warmup_skip_refusal(record)
+    assert "4096 bytes of live tensors" in reason
+    old = {k: v for k, v in LEAN[name].items() if k != "torch_leftover_bytes"}
+    if name == "graph_memory_estimate":
+        assert "no record" in config.estimate_skip_refusal(old, int(old["start"]))
+    else:
+        assert "no record" in config.warmup_skip_refusal(old)
+
+
+def test_save_records_what_warmups_left_live(tmp_path, fake_rt):
+    _activate_mode(tmp_path, "save")
+
+    def warmup():
+        fake_rt.torch_live += 512  # a tensor the warm-up keeps
+
+    api.capture_warmup(warmup, "FULL")  # first of its mode: replayed on LOAD, not counted
+    api.capture_warmup(warmup, "FULL")
+    assert fake_rt.torch_left == 512
+
+
+def test_lean_load_skips_the_graph_memory_estimate(tmp_path, fake_rt):
+    _lean_load_at(tmp_path, fake_rt)
+    fake_rt.cursor = 103 * GIB
+    # SAVE's estimate, and the cursor where SAVE's estimate ended.
+    assert api.replay_graph_memory_estimate() == 5 * GIB
+    assert fake_rt.cursor == 110 * GIB and fake_rt.released == 1
+    # The KV cache then lands at SAVE's layout point with SAVE's budget.
+    assert api.record_kv_budget(40 * GIB) == 40 * GIB
+    assert fake_rt.mapped == [("kv_cache", 152 * GIB, 42 * GIB)]
+    assert hooks._lean_skipped == ["graph_memory_estimate"] and api.is_active()
+
+
+@pytest.mark.parametrize(
+    "toml, lean, cursor, agree, fragment",
+    [
+        ("[lean_load]\nskip_graph_memory_estimate = false\n", LEAN, 103, True, None),
+        ("", LEAN, 103, True, None),  # the default: off
+        (None, {}, 103, True, "no record of SAVE's estimate"),
+        (
+            None,
+            {"graph_memory_estimate": dict(LEAN["graph_memory_estimate"], leftover_bytes=4096)},
+            103,
+            True,
+            "left 4096 bytes",
+        ),
+        (None, LEAN, 104, True, "differ from SAVE's"),
+        (None, LEAN, 103, False, None),  # another rank runs it
+    ],
+    ids=["switched-off", "default-off", "old-archive", "leftover", "cursor", "other-rank"],
+)
+def test_lean_load_runs_the_estimate_otherwise(
+    tmp_path, fake_rt, monkeypatch, toml, lean, cursor, agree, fragment
+):
+    _lean_load_at(tmp_path, fake_rt, lean=lean, toml=toml)
+    if not agree:
+        monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: False)
+    if fragment is not None:
+        assert fragment in config.estimate_skip_refusal(
+            lean.get("graph_memory_estimate"), cursor * GIB
+        )
+    fake_rt.cursor = cursor * GIB
+    assert api.replay_graph_memory_estimate() is None
+    # vLLM runs the estimate; LOAD records nothing and stays active.
+    assert api.record_graph_memory_estimate(5 * GIB) == 5 * GIB
+    assert fake_rt.cursor == cursor * GIB and fake_rt.released == 0
+    assert fake_rt.lean == {} and hooks._lean_skipped == [] and api.is_active()
+
+
+def test_save_runs_and_records_every_capture_warmup(tmp_path, fake_rt):
+    _activate_mode(tmp_path, "save")
+    fake_rt.cursor = 150 * GIB
+
+    def warmup():
+        fake_rt.cursor += GIB
+
+    for _ in range(3):
+        api.capture_warmup(warmup, "FULL")
+    # The capture stream's workspace is made before each warm-up's window opens.
+    # The first warm-up of a mode also runs on a lean LOAD, so it is not recorded.
+    ws = 32 << 20
+    assert fake_rt.replayed == 1
+    assert fake_rt.windows == [
+        (151 * GIB + 2 * ws, 152 * GIB + 2 * ws),
+        (152 * GIB + 3 * ws, 153 * GIB + 3 * ws),
+    ]
+    assert [p[0] for p in fake_rt.prepared] == ["capture stream"] * 3
+    assert fake_rt.released == 1  # before the first warm-up of the mode, as on LOAD
+    assert api.skip_capture_warmup() is False
+
+
+def test_profile_run_prepares_the_estimates_state_on_save_and_load(tmp_path, fake_rt):
+    api.prepare_profile_run(None)  # inactive: nothing
+    assert fake_rt.prepared == []
+    for mode in ("save", "load"):
+        _activate_mode(tmp_path, mode)
+        api.prepare_profile_run(SimpleNamespace())
+    assert [p[0] for p in fake_rt.prepared] == ["profile run"] * 2
+
+
+def test_experimental_switch_skips_warmups_on_save_and_load(tmp_path, fake_rt):
+    toml = "[experimental]\nskip_capture_warmup = true\n"
+    for mode in ("save", "load"):
+        api.activate(mode=mode, config_path=_toml(tmp_path, toml))
+        ran = []
+        api.capture_warmup(lambda ran=ran: ran.append(1))
+        assert ran == [] and fake_rt.windows == []
+
+
+def test_lean_load_skips_the_warmups_before_restored_graphs(tmp_path, fake_rt):
+    _lean_load_at(tmp_path, fake_rt)
+    hooks._decide_restore_warmups()
+    ran = []
+    for mode in ("PIECEWISE", "PIECEWISE", "FULL", "FULL", "FULL"):
+        api.capture_warmup(lambda mode=mode: ran.append(mode), mode)
+    # The first warm-up of each mode runs, as on SAVE, from an emptied allocator cache;
+    # the others are skipped.
+    assert ran == ["PIECEWISE", "FULL"] and api.skip_capture_warmup() is True
+    assert fake_rt.released == 2
+    assert hooks._lean_skipped == ["restore_warmups"]
+    # Skipped or not, each warm-up first asks for the capture stream's workspace, as on SAVE
+    # (the runtime makes it once per stream).
+    assert [p[0] for p in fake_rt.prepared] == ["capture stream"] * 5
+
+
+@pytest.mark.parametrize(
+    "toml, warmups, agree",
+    [
+        ("[lean_load]\nskip_restore_warmup = false\n", LEAN["capture_warmups"], True),
+        ("", LEAN["capture_warmups"], True),  # the default: off
+        (None, None, True),
+        (None, {"count": 75, "bytes": 3 * GIB}, True),  # unfinished record
+        (None, dict(LEAN["capture_warmups"], leftover_bytes=GIB), True),
+        (None, LEAN["capture_warmups"], False),
+    ],
+    ids=[
+        "switched-off",
+        "default-off",
+        "old-archive",
+        "no-leftover-count",
+        "leftover",
+        "other-rank",
+    ],
+)
+def test_lean_load_warms_up_otherwise(tmp_path, fake_rt, monkeypatch, toml, warmups, agree):
+    lean = {} if warmups is None else {"capture_warmups": warmups}
+    _lean_load_at(tmp_path, fake_rt, lean=lean, toml=toml)
+    if not agree:
+        monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: False)
+    hooks._decide_restore_warmups()
+    ran = []
+    api.capture_warmup(lambda: ran.append(1))
+    assert ran == [1] and api.skip_capture_warmup() is False
+    # LOAD never records warm-up windows.
+    assert fake_rt.windows == []
+
+
+def test_warmup_skip_refusal_reasons():
+    assert config.warmup_skip_refusal(LEAN["capture_warmups"]) is None
+    assert "no record" in config.warmup_skip_refusal(None)
+    assert "still held" in config.warmup_skip_refusal(
+        dict(LEAN["capture_warmups"], leftover_bytes=7)
+    )
 
 
 # ---------------------------------------------------------------------------

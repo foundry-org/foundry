@@ -172,11 +172,14 @@ def patch_jit_warmup() -> None:
 
 
 def patch_profile_run() -> None:
-    """Replaced by: a "skip the profile run when the KV size is fixed" knob
-    (seam L1), pinned at activation.
+    """Replaced by: seam e0 (``prepare_profile_run`` at the start of the
+    profile run, as vllm#74842's ``prepare_capture_state``) and a "skip the
+    profile run when the KV size is fixed" knob (seam L1), pinned at
+    activation.
 
-    EXPERIMENTAL (lean): skips the memory-profiling forward; needs a fixed KV
-    size (LOAD reuses SAVE's archived budget anyway)."""
+    Calls ``api.prepare_profile_run`` first. EXPERIMENTAL (lean): skips the
+    memory-profiling forward; needs a fixed KV size (LOAD reuses SAVE's
+    archived budget anyway)."""
     from vllm.v1.worker.gpu import model_runner
 
     from foundry.integration.vllm import hooks
@@ -184,8 +187,11 @@ def patch_profile_run() -> None:
     cls = model_runner.GPUModelRunner
     orig = cls.profile_run
 
+    from foundry.integration.vllm import api
+
     @functools.wraps(orig)
     def patched(self, *args, **kwargs):
+        api.prepare_profile_run(self.vllm_config)
         if hooks.skip_warmup("profile_run"):
             log.info("[foundry] lean: skipped profile_run")
             return None
@@ -264,22 +270,37 @@ def patch_determine_available_memory() -> None:
 
 
 def patch_profile_cudagraph_memory() -> None:
-    """Replaced by: seam b4, vLLM does not consult the capture backends while
-    it profiles graph memory (``_capture_mem_samples`` set).
+    """Replaced by: seam b4, ``replay_graph_memory_estimate`` at the top and
+    ``record_graph_memory_estimate`` at the return of
+    ``GPUModelRunner.profile_cudagraph_memory``; vLLM does not consult the
+    capture backends while it profiles graph memory (``_capture_mem_samples``
+    set).
 
-    Runs vLLM's throwaway graph-memory profile with Foundry's mode set to none
-    (``hooks.profiling_capture``), so its graphs are captured natively."""
+    A lean LOAD returns SAVE's estimate without the pass; otherwise vLLM's
+    throwaway graph-memory profile runs with Foundry's mode set to none
+    (``hooks.profiling_capture``), so its graphs are captured natively, and
+    then drops the profiling block tables vLLM's teardown keeps on the runner
+    (``hooks.release_profiling_state``)."""
     from vllm.v1.worker.gpu import model_runner
 
-    from foundry.integration.vllm import hooks
+    from foundry.integration.vllm import api, hooks
 
     cls = model_runner.GPUModelRunner
     orig = cls.profile_cudagraph_memory
 
     @functools.wraps(orig)
     def patched(self, *args, **kwargs):
-        with hooks.profiling_capture():
+        if not api.is_active():
             return orig(self, *args, **kwargs)
+        estimate = api.replay_graph_memory_estimate()
+        if estimate is not None:
+            return estimate
+        t0 = time.perf_counter()
+        with hooks.profiling_capture():
+            estimate = orig(self, *args, **kwargs)
+        log.info("[foundry TIMING] profile_cudagraph_memory: %.3f s", time.perf_counter() - t0)
+        hooks.release_profiling_state(self)
+        return api.record_graph_memory_estimate(estimate)
 
     cls.profile_cudagraph_memory = patched
 
@@ -324,7 +345,7 @@ def patch_capture_model() -> None:
 
 
 def patch_full_capture() -> None:
-    """Replaced by: seams b1-b3, ``capture_one`` / ``skip_capture_warmup``
+    """Replaced by: seams b1-b3, ``capture_warmup`` / ``capture_one``
     called from ``CudaGraphManager.capture`` (``capture_hook`` installs an
     interim copy of vLLM 0.34.0's loop with that call when vLLM has none)."""
     from vllm.v1.worker.gpu import cudagraph_utils

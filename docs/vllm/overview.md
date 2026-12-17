@@ -8,7 +8,7 @@ The V1-runner integration, which needed the foundry-org/vllm fork, was removed b
 the V1 runner, vllm#63373); foundry-core 0.1.x keeps it.
 
 The design follows the SGLang integration: Foundry owns the logic behind a versioned API
-(`foundry.integration.vllm.api`, `INTEGRATION_API_VERSION = (1, 1)`), and vLLM is meant to carry only small, generic
+(`foundry.integration.vllm.api`, `INTEGRATION_API_VERSION = (1, 2)`), and vLLM is meant to carry only small, generic
 call sites that pass values. Until vLLM has a call site, Foundry installs a guarded stand-in for it (a monkeypatch,
 `patches.py`), one per hook.
 
@@ -30,8 +30,8 @@ the weight load, native took 254.9 s, SAVE 297.0 s and LOAD 107.8 s, and `captur
 18.5 s on LOAD.
 
 The ready times include the weight load (from the page cache). LOAD skips vLLM's kernel warm-up (see "Kernel
-warm-up"), the graph captures and their warm-up forwards; it still runs vLLM's profiling passes, which the
-experimental lean switches skip.
+warm-up") and the graph captures; it still runs vLLM's graph-memory estimate and a warm-up forward before each
+restored graph unless lean LOAD (below, opt-in) shows they can be skipped.
 
 ## Use it
 
@@ -206,14 +206,68 @@ Seam IDs refer to the vLLM hook spec (draft). Each patch wraps one vLLM 0.34.0 f
 | `patch_load_model` | `GPUModelRunner.load_model` (+ loader's `load_model`) | `before_load_model`, `after_load_model` | c2 |
 | `patch_determine_available_memory` | `Worker.determine_available_memory` | `replay_kv_budget`, `record_kv_budget` | c4 |
 | `patch_capture_model` | `GPUModelRunner.capture_model` | `capture_scope`, `lock_workspace_after_capture`, `log_init_summary` | c3, e1-e4, a5 |
-| `patch_full_capture` (`capture_hook.py`) | `CudaGraphManager.capture`, `ModelCudaGraphManager.run_fullgraph` | `capture_one`, `skip_capture_warmup` | b1-b3 |
-| `patch_profile_cudagraph_memory` | `GPUModelRunner.profile_cudagraph_memory` | (mode none inside) | b4 |
+| `patch_full_capture` (`capture_hook.py`) | `CudaGraphManager.capture`, `ModelCudaGraphManager.run_fullgraph` | `capture_warmup`, `capture_one` | b1-b3 |
+| `patch_profile_cudagraph_memory` | `GPUModelRunner.profile_cudagraph_memory` | `replay_graph_memory_estimate`, `record_graph_memory_estimate` (mode none inside) | b4 |
 | `patch_breakable_capture` | `BreakableCUDAGraphWrapper._capture` | `capture_one_breakable` | d1-d3 |
 | `patch_breakable_nccl_all_reduce` | `PyNcclCommunicator.all_reduce` | (`EAGER_OPS`) | d4 |
 | `patch_kernel_warmup` | `gpu_worker.kernel_warmup` | (skipped while active) | a2 / L1 config pins |
 | `patch_jit_warmup` (experimental) | `gpu_worker.warmup_kernels` | | L1 config pin |
 | `patch_profile_run` (experimental) | `GPUModelRunner.profile_run` | | L1 knob |
 | `patch_engine_core_spawn` (API server) | `numa_utils.configure_subprocess` (engine core) | `configure_subprocess` | a4 |
+
+## Lean LOAD
+
+Two passes vLLM runs before serving produce nothing a LOAD keeps: its throwaway graph-memory estimate
+(`profile_cudagraph_memory`, a native capture of the largest graphs that `determine_available_memory` subtracts from
+the KV budget) and the eager warm-up forward before each graph. The TOML's `[lean_load]` table lets LOAD skip them.
+Both switches are **off by default** (opt-in, see "Limits" below).
+
+On SAVE and LOAD alike, Foundry keeps those passes from leaving anything behind that later code uses:
+
+- At the start of vLLM's profile run (`api.prepare_profile_run`, as vllm#74842 does in vLLM) it creates FlashInfer's
+  TRT-LLM attention workspace when a layer uses FlashInfer, and vLLM's FlashInfer all-reduce workspace, which vLLM
+  would otherwise create lazily inside the estimate. The memory counts where vLLM's profiling sees it, so the KV budget
+  does not change.
+- After the estimate, it drops the profiling block tables vLLM's teardown keeps on the runner (vLLM replaces them when
+  it sets up the real KV cache).
+- Before the first warm-up on vLLM's capture stream, it creates that stream's cuBLAS workspace.
+
+SAVE runs both passes as usual and records what each left: allocations and address reservations held in Foundry's
+region (FlashInfer's all-reduce workspace is a reservation), and live tensors anywhere in torch's caching allocator,
+also inside segments made before the pass.
+
+- `skip_graph_memory_estimate`: LOAD returns SAVE's measured estimate instead, empties the allocator cache as the pass
+  does, and moves the region cursor to where SAVE's estimate ended. vLLM sizes the KV cache from the same numbers, and
+  LOAD reaches the `kv_cache` layout point at SAVE's offset (checked as before). Taken only when SAVE's estimate left
+  nothing held in the region and no live tensor, and LOAD starts it at SAVE's offset.
+- `skip_restore_warmup`: LOAD runs the first eager warm-up of each capture mode (FULL, PIECEWISE), which creates vLLM's
+  persistent output buffers and other state made on first use, and skips the others (FULL graphs and breakable
+  PIECEWISE entries). A restored graph runs no forward, so it needs no warm-up; restoring it moves the cursor forward
+  to SAVE's offset for that graph. Taken only when the warm-ups LOAD skips left nothing held in the region at the end
+  of SAVE and no live tensor (a restored graph could otherwise read memory that only a warm-up initialized).
+
+A skip happens only when every rank agrees (both passes run collectives); otherwise LOAD runs the pass as SAVE did and
+logs why. This is not a fallback: the archive is still used. The init summary names what LOAD skipped. The switches
+are LOAD-only and not part of the archive identity: an archive written by this version can be loaded with them on or
+off without a new SAVE (archives of an earlier integration API version are refused by the identity, so they start
+natively).
+
+Measured on GB200 (vLLM 0.34.0), each against a LOAD of the same archive with the switches off; every LOAD matched
+SAVE's layout on every rank, and outputs were 12/12 identical to a native start:
+
+| Model, parallelism | Skipped | Engine init, lean (off) | `capture_model`, lean (off) | ITL c1, lean (off) |
+|---|---|---|---|---|
+| Qwen3-30B-A3B-FP8, 1 GPU | estimate, 20 of 21 warm-ups | 4.31 s (7.12 s) | 0.76 s (1.99 s) | 3.339 ms (3.355) |
+| Qwen3-30B-A3B-FP8, TP4 | estimate, 20 of 21 warm-ups | 4.57 s (8.06 s) | 0.88 s (2.55 s) | 4.071 ms (4.067) |
+| GLM-5.3-NVFP4, TP4 + EP | 73 of 75 warm-ups | 39.7 s (56.8 s) | 3.2 s (19.4 s) | 6.95 ms (6.96) |
+
+On GLM-5.3 the estimate still runs: it leaves about 430 MiB of live tensors that later code uses (FlashInfer's sparse-MLA
+workspace is most of it), which LOAD would otherwise not have.
+
+**Limits.** The criterion is SAVE's record of what each pass left. It does not see a pass that writes into memory
+allocated before it (constants, scales or tables filled on the first forward), which is why the switches are opt-in;
+a content check (SAVE hashing the live ranges written inside the pass) would close it. Kernels the warm-ups would have
+compiled or tuned (for eager prefill above the largest graph) are built on the first request.
 
 ## Experimental
 
@@ -222,8 +276,9 @@ deleted when vLLM has the hook named in its "Replaced by" (the RFC's vLLM hooks 
 0.34 series is the only one they cover.
 
 The lean switches in the TOML's `[experimental]` table (`skip_cudagraph_memory_profile`, `skip_capture_warmup`,
-`skip_jit_warmup`, `skip_profile_run`) skip vLLM's throwaway profiling and warmup passes. They are off by default, must
-match between SAVE and LOAD (the identity records them), and are kept for a follow-up.
+`skip_jit_warmup`, `skip_profile_run`) skip vLLM's throwaway profiling and warmup passes on SAVE and LOAD alike. They
+are off by default, must match between SAVE and LOAD (the identity records them), and are kept for a follow-up:
+`skip_profile_run` needs a fixed KV size (`--kv-cache-memory-bytes`), so it changes how the engine is configured.
 
 ## Not supported yet
 

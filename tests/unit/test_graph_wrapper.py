@@ -32,6 +32,7 @@ PUBLIC_FUNCTIONS = {
     "free_preallocated_region",
     "get_current_alloc_offset",
     "get_graph_ptr",
+    "get_carved_region_ranges",
     "get_live_region_ranges",
     "init_nvshmem_for_loaded_modules",
     "load_cuda_modules_and_libraries",

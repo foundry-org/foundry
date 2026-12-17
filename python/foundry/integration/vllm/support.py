@@ -103,6 +103,12 @@ PATCHED_SOURCES: dict[str, str] = {
     "vllm.v1.attention.backends.flashinfer:FlashInferMetadataBuilder._get_workspace_buffer": (
         "5b664c14514556a77cc2eb41d018378e59e62780c33a15bfe71a4f68cb9aed7e"
     ),
+    # runtime.prepare_profiling_state creates vLLM's FlashInfer all-reduce
+    # workspace at the start of the profile run, as its first all-reduce would.
+    (
+        "vllm.distributed.device_communicators.flashinfer_all_reduce:"
+        "FlashInferAllReduce._ensure_workspace"
+    ): "6f6fc04b276808e3dbf2bb7c79c1161105087a428bd2221a4c547b8673454042",
     # patch_capture_model unlocks the workspace on LOAD.
     "vllm.v1.worker.workspace:unlock_workspace": (
         "647e3e5388c8ae1daa2f88563cff0dc00b415331752cf70ea5349e67b4db45b4"

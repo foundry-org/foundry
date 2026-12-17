@@ -13,6 +13,10 @@ virtual-address region and the archive directory. Every key is optional::
     scratch_space_size = "2GB"
     # hook_library_path = "/abs/path/libcuda_hook.so"   # default: next to foundry.ops
 
+    [lean_load]  # LOAD-only shortcuts, off by default (SAVE is unchanged)
+    skip_graph_memory_estimate = true
+    skip_restore_warmup = true
+
     [experimental]  # lean SAVE/LOAD, off by default
     skip_profile_run = false
 
@@ -99,6 +103,38 @@ class ExperimentalConfig:
 
 
 @dataclass
+class LeanLoadConfig:
+    """LOAD-only shortcuts: off by default (opt-in: SAVE's record cannot see a
+    pass that writes into memory allocated before it; docs/vllm/overview.md).
+
+    SAVE runs vLLM's passes as usual and records what each one left: what it
+    holds in Foundry's region (allocations, carved reservations) and live
+    tensors in torch's caching allocator. LOAD skips a pass only when the
+    archive shows it left nothing, and every rank agrees. Otherwise LOAD runs
+    the pass as SAVE did (no native fallback: the archive stays usable). SAVE
+    does the same whatever these say, so they are not in the archive identity
+    and need no new SAVE:
+
+    - ``skip_graph_memory_estimate``: skip vLLM's throwaway graph-memory
+      estimate (``profile_cudagraph_memory``: a native capture of the largest
+      graphs) and use the estimate SAVE measured, so vLLM sizes the KV cache
+      from the same numbers. LOAD then moves the region cursor to where SAVE's
+      estimate ended (``kv_cache`` layout point unchanged).
+    - ``skip_restore_warmup``: run only the first eager warm-up of each
+      capture mode before the restored graphs (it creates vLLM's persistent
+      output buffers) and skip the others. A restored graph runs no forward,
+      so it needs no warm-up. Needs: the warm-ups LOAD skips left nothing on
+      SAVE (a graph could read it).
+    """
+
+    skip_graph_memory_estimate: bool = False
+    skip_restore_warmup: bool = False
+
+    def enabled(self) -> list[str]:
+        return [f.name for f in fields(self) if getattr(self, f.name)]
+
+
+@dataclass
 class IdentityConfig:
     """Launch details left out of the archive identity (``identity``): a LOAD
     may then restore an archive saved with another value. For settings that
@@ -159,6 +195,7 @@ class CUDAGraphExtensionConfig:
     # Space reserved for NCCL's process-dependent allocations. After
     # skip_to_scratch_boundary(), allocations start at base_addr + this size.
     scratch_space_size: str = "2GB"
+    lean_load: LeanLoadConfig = field(default_factory=LeanLoadConfig)
     experimental: ExperimentalConfig = field(default_factory=ExperimentalConfig)
     # Weights outside the region that their loader declares at fixed addresses
     # (api.declare_external_weights) are accepted only when this is on.
@@ -183,7 +220,10 @@ class CUDAGraphExtensionConfig:
         if unknown:
             raise ValueError(f"[foundry] unknown keys in {source}: {sorted(unknown)}")
         tables = {}
-        for name, table_cls in (("experimental", ExperimentalConfig),):
+        for name, table_cls in (
+            ("lean_load", LeanLoadConfig),
+            ("experimental", ExperimentalConfig),
+        ):
             table = dict(data.get(name, {}))
             unknown = set(table) - {f.name for f in fields(table_cls)}
             if unknown:
@@ -466,6 +506,68 @@ def kv_placement_refusal(
         return (
             f"the KV cache and graph memory SAVE allocated ({_gib(premap_bytes)}) exceed the "
             f"free device memory ({_gib(free_bytes)})"
+        )
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Lean LOAD ([lean_load]): when LOAD may skip a pass SAVE ran
+# ---------------------------------------------------------------------------
+
+
+def overlap_bytes(ranges: list[tuple[int, int]], windows: list[tuple[int, int]]) -> int:
+    """Bytes of the (offset, size) ``ranges`` inside the [start, end)
+    ``windows`` (windows do not overlap each other)."""
+    total = 0
+    for start, end in windows:
+        for o, n in ranges:
+            total += max(0, min(o + n, end) - max(o, start))
+    return total
+
+
+def estimate_skip_refusal(record: dict[str, Any] | None, cursor: int) -> str | None:
+    """Why LOAD must run vLLM's graph-memory estimate itself, or None when it
+    may use SAVE's (``record``, from SAVE's layout) and move the cursor to
+    where SAVE's estimate ended. ``cursor``: LOAD's region offset now."""
+    if record is None:
+        return "the archive has no record of SAVE's estimate (saved by an older integration)"
+    if int(record["leftover_bytes"]):
+        return (
+            f"SAVE's estimate left {int(record['leftover_bytes'])} bytes allocated or "
+            "reserved in Foundry's region"
+        )
+    if "torch_leftover_bytes" not in record:
+        return "the archive has no record of what SAVE's estimate left live (an older integration)"
+    if int(record["torch_leftover_bytes"]):
+        return (
+            f"SAVE's estimate left {int(record['torch_leftover_bytes'])} bytes of live tensors "
+            "in torch's caching allocator"
+        )
+    if int(record["start"]) != cursor:
+        return (
+            f"the allocations before it differ from SAVE's "
+            f"(region offset {cursor:#x}, SAVE {int(record['start']):#x})"
+        )
+    return None
+
+
+def warmup_skip_refusal(record: dict[str, Any] | None) -> str | None:
+    """Why LOAD must run the eager warm-up before each restored graph, or
+    None. ``record``: SAVE's warm-ups (count, bytes, and how many of those
+    bytes were still live at the end of SAVE)."""
+    if record is None or "leftover_bytes" not in record:
+        return "the archive has no record of SAVE's warm-ups (saved by an older integration)"
+    if int(record["leftover_bytes"]):
+        return (
+            f"{int(record['leftover_bytes'])} bytes SAVE's warm-ups allocated or reserved were "
+            "still held at the end of SAVE (a restored graph may read them)"
+        )
+    if "torch_leftover_bytes" not in record:
+        return "the archive has no record of what SAVE's warm-ups left live (an older integration)"
+    if int(record["torch_leftover_bytes"]):
+        return (
+            f"SAVE's warm-ups left {int(record['torch_leftover_bytes'])} bytes of live tensors in "
+            "torch's caching allocator"
         )
     return None
 

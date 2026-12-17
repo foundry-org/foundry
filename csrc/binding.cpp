@@ -240,6 +240,14 @@ IntList get_live_region_ranges() {
   }
   return flat;
 }
+IntList get_carved_region_ranges() {
+  IntList flat;
+  for (const auto& [offset, size] : ::foundry::get_carved_region_ranges()) {
+    flat.push_back(static_cast<int64_t>(offset));
+    flat.push_back(static_cast<int64_t>(size));
+  }
+  return flat;
+}
 std::vector<std::pair<size_t, size_t>> range_pairs(const IntList& ranges_flat) {
   FOUNDRY_CHECK(ranges_flat.size() % 2 == 0, "ranges must be (offset, size) pairs");
   std::vector<std::pair<size_t, size_t>> ranges;
@@ -521,6 +529,7 @@ STABLE_TORCH_LIBRARY(foundry, m) {
   m.def("resume_allocation_region() -> ()");
   m.def("preallocate_region(int size) -> bool");
   m.def("get_live_region_ranges() -> int[]");
+  m.def("get_carved_region_ranges() -> int[]");
   m.def("preallocate_ranges(int[] ranges, int end_offset) -> bool");
   m.def("extend_preallocation(int[] ranges, int end_offset) -> bool");
   m.def("free_preallocated_region() -> ()");
@@ -583,6 +592,7 @@ STABLE_TORCH_LIBRARY_IMPL(foundry, CompositeExplicitAutograd, m) {
   m.impl("resume_allocation_region", TORCH_BOX(&resume_allocation_region));
   m.impl("preallocate_region", TORCH_BOX(&preallocate_region));
   m.impl("get_live_region_ranges", TORCH_BOX(&get_live_region_ranges));
+  m.impl("get_carved_region_ranges", TORCH_BOX(&get_carved_region_ranges));
   m.impl("preallocate_ranges", TORCH_BOX(&preallocate_ranges));
   m.impl("extend_preallocation", TORCH_BOX(&extend_preallocation));
   m.impl("free_preallocated_region", TORCH_BOX(&free_preallocated_region));
