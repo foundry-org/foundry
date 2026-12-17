@@ -38,6 +38,7 @@ __all__ = [
     "native_record_begin",
     "note_reserved_allocation",
     "pack_fatbins_to_folder",
+    "param_patch_counts",
     "preallocate_cublas_workspaces",
     "preallocate_ranges",
     "preallocate_region",
@@ -48,6 +49,7 @@ __all__ = [
     "set_current_alloc_offset",
     "set_nvshmem_auto_init",
     "set_pack_fatbins_on_exit",
+    "set_param_patches",
     "set_skip_fatbin_processing",
     "stop_allocation_region",
     "stream_wait_event",
@@ -229,6 +231,33 @@ def pack_fatbins_to_folder(folder_path: str) -> None:
 
 def load_cuda_modules_and_libraries(archive_dir: str) -> None:
     _C.load_cuda_modules_and_libraries(os.fsdecode(archive_dir))
+
+
+def set_param_patches(patches: Sequence[tuple]) -> None:
+    """LOAD of a shared archive: kernel-parameter patches written into every ``.cugraph``
+    read from now on, in memory, before any node is built from it (an empty list removes
+    them). Each patch is ``(graph_file, kernel, param, offset, width, value, expect[, node])``:
+    the ``.cugraph`` basename (``""``: every file), a substring of the kernel name, the
+    parameter index, the byte offset in it, the width (1, 2, 4 or 8 bytes), the value
+    written, the value the site must hold before the write, and the node index (``-1``,
+    the default: every kernel node whose name contains ``kernel``). A site that is missing
+    or does not hold ``expect``, and a ``.cugraph`` that cannot be read or whose template
+    would come from its JSON twin, fail the graph load. Set before the graph loads start
+    (include/ParamPatch.h)."""
+    files, kernels, fields = [], [], []
+    for p in patches:
+        graph_file, kernel, param, offset, width, value, expect = p[:7]
+        node = p[7] if len(p) > 7 else -1
+        files.append(os.fsdecode(graph_file))
+        kernels.append(str(kernel))
+        fields += (int(param), int(offset), int(width), _i64(value), _i64(expect), int(node))
+    _C.set_param_patches(files, kernels, fields)
+
+
+def param_patch_counts() -> tuple[int, int]:
+    """(files patched, words written) since the last :func:`set_param_patches`."""
+    files, words = _C.param_patch_counts()
+    return files, words
 
 
 def preallocate_cublas_workspaces() -> None:

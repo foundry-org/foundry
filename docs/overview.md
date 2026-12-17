@@ -9,6 +9,8 @@ Foundry ships two inference-engine integrations that wrap an unmodified serving 
 
 vLLM: a tiny shim in the host engine's source tree re-exports `install_hooks(...)` and `get_graph_extension_mode()`, and the shim is called once from the host engine's config object's `__post_init__`. `install_hooks` then installs a small set of runtime monkey-patches that wrap the engine's lifecycle methods. SGLang: SGLang declares Foundry as an optional dependency and calls `foundry.integration.sglang.api` from its own call sites through `sglang.srt.utils.foundry_adapter` (`--cuda-graph-persistence {save,load}`); no shim, no monkey-patches. Everything substantive — VMM region setup, graph save/load, warmup skipping — lives in the foundry package.
 
+For the checks an integration needs before reusing one rank's capture across a world, see [Shared rank-bound archives](shared-archive.md).
+
 ## Mental model
 
 ```mermaid

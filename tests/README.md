@@ -2,14 +2,15 @@
 
 | Directory | Markers (set by `tests/conftest.py`) | Needs |
 |---|---|---|
-| `unit/` | none | `foundry.ops` importable, no GPU device |
+| `unit/` | none | `foundry.ops` importable, no GPU device, C++17 compiler for kernel-parameter patch tests |
 | `core/` | `gpu` | 1 GPU, `libcuda_hook.so`; `nvcc` for the `.cu` cases |
 | `multigpu/` | `gpu`, `multigpu` | 2 GPUs; `deep_ep` + `nvidia-nvshmem` wheel for `test_deepep.py` |
 | `sgl/` | `sglang` | sglang installed, no GPU |
 | `sgl/e2e/` | `sglang`, `gpu`, `slow` (+ `multigpu`, `xlarge` per case) | GPUs, model weights or configs from the HF cache / network |
 
 `slow` and `xlarge` are deselected by default (`pyproject.toml` addopts); a `-m` on the command line replaces that default.
-Missing GPUs skip; missing sglang / deep_ep / triton / nvcc skip.
+Tests skip when required GPUs, sglang, deep_ep, triton or nvcc are missing.
+Unit tests that compile the parameter patch driver skip without `g++` or `c++`.
 
 ## Run
 

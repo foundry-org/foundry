@@ -22,6 +22,7 @@ PUBLIC_MODULES = [
     "foundry.ops",
     "foundry.graph",
     "foundry.allocation_region",
+    "foundry.shared_archive",
     # SGLang integration (no sglang import at module top)
     "foundry.integration.sglang",
     "foundry.integration.sglang.api",
