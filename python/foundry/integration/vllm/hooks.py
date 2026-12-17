@@ -837,9 +837,11 @@ def capture_one(desc: Any, forward: Callable[[], Any], *, pool: Any):
 
 
 def capture_one_breakable(
-    key: Any, capture_fn: Callable[[Any], Any], *, pool: Any, model: Any, input_addresses: Any
+    key: Any, capture_fn: Callable[..., Any], *, pool: Any, model: Any, input_addresses: Any
 ):
-    if not active():
+    if not active() or not _in_capture_scope:
+        # Outside capture_scope (vLLM's throwaway graph-memory profile, whose
+        # graphs it clears) vLLM captures natively, as for capture_one.
         return None
     from foundry.integration.vllm import breakable_ops
 
@@ -899,7 +901,9 @@ def log_init_summary() -> None:
     if mode == CUDAGraphExtensionMode.SAVE:
         done = f"{state.capture_index} graphs saved"
     else:
-        done = f"{len(state.loaded_graphs)} graphs restored"
+        # Breakable entries also keep their restored output there.
+        graphs = [k for k in state.loaded_graphs if k[0] != "breakable-output"]
+        done = f"{len(graphs)} graphs restored"
     if _memory_sizing is not None:
         done += f", memory {_memory_sizing}"
     if mode == CUDAGraphExtensionMode.LOAD and get_config().lean_load.enabled():
