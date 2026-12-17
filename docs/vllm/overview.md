@@ -8,7 +8,7 @@ The V1-runner integration, which needed the foundry-org/vllm fork, was removed b
 the V1 runner, vllm#63373); foundry-core 0.1.x keeps it.
 
 The design follows the SGLang integration: Foundry owns the logic behind a versioned API
-(`foundry.integration.vllm.api`, `INTEGRATION_API_VERSION = (1, 3)`), and vLLM is meant to carry only small, generic
+(`foundry.integration.vllm.api`, `INTEGRATION_API_VERSION = (1, 4)`), and vLLM is meant to carry only small, generic
 call sites that pass values. Until vLLM has a call site, Foundry installs a guarded stand-in for it (a monkeypatch,
 `patches.py`), one per hook. A vLLM with its own interface (`--cuda-graph-persistence`, below) needs no patches.
 
@@ -89,11 +89,12 @@ pin. FlashInfer is not tuned under persistence: SAVE and LOAD serve the tactics 
 and stored in vLLM's FlashInfer autotune cache, so the captured, restored and eager kernels are the ones that start
 picked (a tuning pass would allocate differently on SAVE and LOAD). Nothing of FlashInfer's is kept in the archive. The
 engine processes start with `spawn`: the hook is loaded through `LD_PRELOAD`, which only a newly executed process
-reads. vLLM's adapter needs API 1.3. That first interface covers FULL decode graphs:
-`capture_one_breakable`, the eager NCCL marker, the memory plan and the prepare step still need their vLLM call sites.
-So on this route vLLM profiles and runs its warm-ups on SAVE and LOAD alike (the identity records `warmups: "vllm"`, so
-its archives and the plugin's do not load in each other's place), and breakable graphs work only through the plugin on
-vLLM 0.34 for now.
+reads. vLLM's adapter needs API 1.3 for FULL decode graphs and calls `capture_one_breakable` from 1.4 on. For breakable
+graphs vLLM's capture takes a segment `graph_factory` (Foundry passes its graph class), records eager steps as
+`EagerStep(fn, args, kwargs)` values (archived as on the plugin route, without reading a closure) and, asked with
+`eager_collectives`, runs pynccl all-reduces as eager steps. The memory plan and the prepare step still need their vLLM
+call sites, so on this route vLLM profiles and runs its warm-ups on SAVE and LOAD alike (the identity records
+`warmups: "vllm"`, so its archives and the plugin's do not load in each other's place).
 
 With vLLM's weight-cache daemon (`vllm preload`, engines on `--load-format ipc_cache`), start the daemon with
 `--weight-cache-backend vmm_ipc`. The engine then maps each daemon allocation at an address it reserves, and Foundry's
