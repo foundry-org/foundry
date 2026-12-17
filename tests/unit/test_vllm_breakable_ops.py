@@ -279,3 +279,158 @@ def test_nccl_outside_a_capture_is_vllms_call(monkeypatch):
     monkeypatch.setattr(hooks, "active", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     assert hooks.eager_all_reduce(None, torch.zeros(4), None, eager_ok=False) is None
+
+
+# ---------------------------------------------------------------------------
+# vLLM's own interface (API 1.4): graph factory + EagerStep values
+# ---------------------------------------------------------------------------
+
+
+class _EagerStep:
+    """Stand-in for vLLM's ``breakable_cudagraph.EagerStep``."""
+
+    def __init__(self, fn, args, kwargs):
+        self.fn, self.args, self.kwargs = fn, args, kwargs
+
+    def __call__(self):
+        return self.fn(*self.args, **self.kwargs)
+
+
+class _Graph:
+    """Stand-in for a Foundry graph: ``save`` fails like an empty capture when
+    ``empty``."""
+
+    def __init__(self, empty=False):
+        self.empty, self.saved = empty, None
+
+    def replay(self):
+        return None
+
+    def save(self, path, _outputs):
+        if self.empty:
+            raise RuntimeError("graph has no nodes")
+        self.saved = path
+
+
+@pytest.fixture
+def interface(bops, monkeypatch, tmp_path):
+    """breakable_ops with vLLM's interface names, a workspace and a region."""
+    monkeypatch.setattr(bops.bcg, "EagerStep", _EagerStep, raising=False)
+    state = SimpleNamespace(capture_index=7, loaded_graphs={})
+    rt = SimpleNamespace(get_state=lambda: state, set_capture_active=lambda on: None)
+    monkeypatch.setattr(bops, "rt", rt)
+    monkeypatch.setattr(bops, "require_workspace_dir", lambda: str(tmp_path))
+    # No region: the address check needs CUDA tensors (covered above).
+    monkeypatch.setattr(bops, "region_bounds", lambda: None)
+    names = []
+    monkeypatch.setattr(
+        bops.graph_ops,
+        "build_graph_filename",
+        lambda index, mode, key, seg: names.append((index, seg)) or f"graph_{index}_{seg}",
+        raising=False,
+    )
+    monkeypatch.setattr(bops, "_desc_key", lambda key: "t4_r4_U_l0")
+    return SimpleNamespace(bops=bops, state=state, names=names, ws=tmp_path)
+
+
+def test_interface_save_archives_segments_and_eager_steps_in_order(interface):
+    import json
+
+    bops = interface.bops
+    model = _Model()
+    x, out = torch.zeros(4), torch.zeros(4)
+    empties = iter([False, True, False])
+    seen = {}
+
+    def capture_fn(*, graph_factory, eager_collectives):
+        seen["eager_collectives"] = eager_collectives
+        graphs = [graph_factory() for _ in range(3)]
+        for g in graphs:
+            g.empty = next(empties)
+        steps = [_EagerStep(_step_body, (model.layers[1], x, out), {"scale": 2.0})] * 2
+        segments = [graphs[0].replay, steps[0], graphs[1].replay, steps[1], graphs[2].replay]
+        return SimpleNamespace(segments=segments), out
+
+    real_graph = bops.FoundryCUDAGraph
+    bops.FoundryCUDAGraph = _Graph
+    try:
+        capture, output = bops._save_interface("key", capture_fn, model, [1, 2])
+    finally:
+        bops.FoundryCUDAGraph = real_graph
+    assert seen["eager_collectives"] is True and output is out
+    meta = json.loads((interface.ws / "bcg_t4_r4_U_l0.json").read_text())
+    # The empty middle segment is skipped and its name reused by the next one.
+    assert meta["items"] == [["g", 0], ["e", 0], ["empty"], ["e", 1], ["g", 1]]
+    assert interface.names == [(7, 0), (8, 1), (8, 1)] and interface.state.capture_index == 9
+    assert meta["breaks"][0]["callee"]["qualname"] == "_step_body"
+    assert meta["breaks"][0]["kwargs"] == {"dict": {"scale": {"v": 2.0}}}
+    assert meta["input_addresses"] == [1, 2]
+
+
+def test_interface_save_refuses_a_segment_it_did_not_build(interface):
+    def capture_fn(*, graph_factory, eager_collectives):
+        graph_factory()
+        return SimpleNamespace(segments=[_Graph().replay]), None
+
+    bops = interface.bops
+    real_graph = bops.FoundryCUDAGraph
+    bops.FoundryCUDAGraph = _Graph
+    try:
+        with pytest.raises(RuntimeError, match="neither an EagerStep"):
+            bops._save_interface("key", capture_fn, _Model(), [])
+    finally:
+        bops.FoundryCUDAGraph = real_graph
+
+
+def test_interface_restore_rebuilds_eager_steps_as_values(interface, monkeypatch):
+    import json
+
+    bops = interface.bops
+    model = _Model()
+    x = torch.zeros(4)
+    spec = bops._Spec({id(m): n for n, m in model.named_modules()})
+    step = dict(
+        callee=bops._callee_ref(_step_body),
+        args=spec.walk((model.layers[0], x)),
+        kwargs=spec.walk({"scale": 3.0}),
+    )
+    step["tensors"] = spec.tensors
+    out_spec = bops._Spec({})
+    meta = dict(
+        items=[["g", 0], ["e", 0], ["empty"], ["g", 1]],
+        breaks=[step],
+        output=dict(spec=out_spec.walk(x), tensors=out_spec.tensors),
+        input_addresses=[5],
+    )
+    (interface.ws / "bcg_t4_r4_U_l0.json").write_text(json.dumps(meta))
+    graphs = [_Graph(), _Graph()]
+    monkeypatch.setattr(
+        bops.graph_ops, "finish_graph_load", lambda ident: (graphs[ident[2]], None), raising=False
+    )
+    monkeypatch.setattr(bops, "_rebuild_tensors", lambda metas: [x for _ in metas])
+    built = {}
+
+    class _Capture:
+        @classmethod
+        def from_segments(cls, segments):
+            built["segments"] = segments
+            return "capture"
+
+    monkeypatch.setattr(bops.bcg, "BreakableCUDAGraphCapture", _Capture)
+    capture, output = bops._restore("key", None, model, [5])
+    assert capture == "capture" and output is x
+    s = built["segments"]
+    assert [type(v) for v in s] == [type(graphs[0].replay), _EagerStep, type(graphs[1].replay)]
+    assert s[0].__self__ is graphs[0] and s[2].__self__ is graphs[1]
+    assert s[1].fn is _step_body and s[1].args[0] is model.layers[0]
+    assert s[1].kwargs == {"scale": 3.0}
+
+
+def test_breakable_capture_outside_the_capture_scope_is_native(monkeypatch):
+    from foundry.integration.vllm import hooks
+
+    monkeypatch.setattr(hooks, "active", lambda: True)
+    monkeypatch.setattr(hooks, "_in_capture_scope", False)
+    assert (
+        hooks.capture_one_breakable("key", None, pool=None, model=None, input_addresses=[]) is None
+    )
