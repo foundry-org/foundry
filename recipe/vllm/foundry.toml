@@ -1,0 +1,18 @@
+# Foundry config for the vLLM recipes. The mode comes from FOUNDRY_VLLM_MODE (save | load);
+# a `mode` key here is used only when that variable is unset.
+# Foundry's address region: must match between SAVE and LOAD.
+base_addr = 0x600000000000
+region_size = "512GB"
+# Archive: default $VLLM_CACHE_ROOT/foundry/archive/<identity key>. A relative path is
+# relative to this file.
+# workspace_root = "/abs/path/foundry_archive"
+scratch_space_size = "2GB"
+
+# EXPERIMENTAL lean SAVE/LOAD (docs/vllm/overview.md): off by default, and each switch must
+# match between SAVE and LOAD. skip_profile_run needs --kv-cache-memory-bytes or
+# --num-gpu-blocks-override.
+# [experimental]
+# skip_cudagraph_memory_profile = true
+# skip_capture_warmup = true
+# skip_jit_warmup = true
+# skip_profile_run = true

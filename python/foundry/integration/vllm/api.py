@@ -1,0 +1,313 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the Foundry project
+"""Versioned API of the Foundry vLLM integration (V2 model runner, MRV2).
+
+These functions are the surface vLLM calls when CUDA graph persistence is on:
+the Foundry logic (what to capture, archive and restore, where memory must
+sit) stays here, and vLLM keeps small, generic call sites that pass values.
+Until vLLM has a call site, :mod:`.patches` installs a guarded stand-in that
+calls the same function; each patch names the vLLM hook meant to replace it
+and is skipped once vLLM has that hook. :mod:`.plugin` activates the
+integration on a plain ``vllm serve`` (a ``vllm.general_plugins`` entry point,
+inert unless ``FOUNDRY_VLLM_CONFIG`` names a TOML).
+
+Compatibility: a caller checks :data:`INTEGRATION_API_VERSION`. The major
+number changes when a function below is removed or changes its signature or
+call-site contract; the minor number when one is added (as in the SGLang
+integration). Version history:
+
+- 1.0: the functions below (FULL graphs of the decoder).
+
+Call sites (vLLM side, in process order). Each entry gives the vLLM site, the
+function(s), the seam ID of the vLLM hook spec, and today's interim stand-in:
+
+- config resolution / plugin load: :func:`activate` (a3; ``plugin.register``)
+- engine-core spawn (API server): :func:`configure_subprocess` (a4;
+  ``patches.patch_engine_core_spawn``)
+- ``init_worker_distributed_environment``: :func:`before_distributed_init`,
+  :func:`after_distributed_init` (c1; ``patches.patch_distributed_init``)
+- model loader, around the weight load: :func:`before_load_model`,
+  :func:`after_load_model` (c2; ``patches.patch_load_model``)
+- ``Worker.determine_available_memory``: :func:`replay_kv_budget`,
+  :func:`record_kv_budget` (c4; ``patches.patch_determine_available_memory``)
+- ``GPUModelRunner.capture_model``: :func:`capture_scope`,
+  :func:`lock_workspace_after_capture`, :func:`log_init_summary` (c3, e4, a5;
+  ``patches.patch_capture_model``)
+- ``CudaGraphManager.capture``, FULL graphs: :func:`capture_one`,
+  :func:`skip_capture_warmup` (b1-b3; ``capture_hook``, an interim
+  ``set_graph_capture_backend``)
+
+Fallback. Outside the configurations Foundry persists, a detection point raises
+:class:`Unsupported` before anything is set up; the caller catches exactly that
+type, calls :func:`deactivate` and continues natively (vLLM captures its graphs
+as without Foundry). The detection points are the source guards of the interim
+patches (``step="vllm source"``, before any patch is installed), the process
+(``"process"``: Foundry's hook is not preloaded), the engine configuration
+(``"config"``), the archive (``"archive"``: on LOAD a rank did not finish
+its SAVE, its identity differs from this engine's, or it cannot be read; on
+SAVE the target is not a Foundry archive or cannot be written) and the
+allocation region (``"region"``: it cannot be reserved). All of them run in
+:func:`before_distributed_init` or earlier, per rank and without a
+communicator. :func:`after_distributed_init` then runs on every rank, active or
+fallen back, and is the first Foundry collective: the ranks agree there, and
+when any rank fell back every rank does (step ``"distributed init"``), so no
+rank waits in a later collective the others skip. A ``"config"`` refusal needs
+no agreement (every rank refuses alike) and joins no collective, so the workers
+of a multi-node engine's other nodes, which never load the patches, cannot
+leave a rank waiting. Later checks agree the same way: LOAD's layout points
+and, on SAVE, the model state at :func:`capture_scope` (``"model state"``: a
+state that captures graphs of its own).
+
+LOAD then checks SAVE's memory layout at :func:`before_load_model`,
+:func:`after_load_model` and :func:`record_kv_budget` (steps ``"load_model"``,
+``"weights_loaded"``, ``"kv_cache"``: the region cursor must be where SAVE's
+was, and the GPU must hold SAVE's KV cache and graph memory). At
+``"weights_loaded"`` SAVE and LOAD also check that every weight lies inside
+Foundry's region. There the ranks
+agree over vLLM's world CPU group and fall back natively together; the
+function deactivates itself instead of raising. LOAD has no fallback once it
+mapped the KV cache: a failure after that is an error.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any
+
+logger = logging.getLogger("vllm.foundry.api")
+
+INTEGRATION_API_VERSION = (1, 0)
+MODES = ("save", "load")
+# Path of the Foundry TOML of the engine; unset means the integration is off.
+CONFIG_ENV = "FOUNDRY_VLLM_CONFIG"
+# Optional: replaces the TOML's mode, so one TOML serves SAVE and LOAD.
+MODE_ENV = "FOUNDRY_VLLM_MODE"
+
+
+class Unsupported(Exception):
+    """This configuration is outside what Foundry persists, detected at
+    ``step`` before anything was set up. The caller catches exactly this type,
+    calls :func:`deactivate` and continues natively."""
+
+    def __init__(self, step: str, reason: str, *, quiet: bool = False):
+        super().__init__(f"unsupported at {step}: {reason}")
+        self.step = step
+        self.reason = reason
+        # quiet: there is nothing to persist (no CUDA graphs); logged at INFO.
+        self.quiet = quiet
+
+
+# ---------------------------------------------------------------------------
+# Activation (every process)
+# ---------------------------------------------------------------------------
+
+
+def activate(*, mode: str | None, config_path: str) -> bool:
+    """Load the Foundry TOML at ``config_path`` into this process; ``mode``,
+    when given, replaces the TOML's. Returns whether persistence is on (mode
+    ``save`` or ``load``). Idempotent for the same arguments."""
+    from foundry.integration.vllm.config import (
+        CUDAGraphExtensionMode,
+        load_graph_extension_config,
+    )
+
+    if mode is not None and mode not in MODES:
+        raise ValueError(f"[foundry] mode must be one of {MODES}, got {mode!r}")
+    if not os.path.isfile(config_path):
+        raise FileNotFoundError(f"[foundry] Foundry config {config_path!r} does not exist")
+    cfg = load_graph_extension_config(config_path, mode=mode)
+    if cfg.mode == CUDAGraphExtensionMode.NONE:
+        return False
+    if cfg.experimental.enabled():
+        logger.warning(
+            "[foundry] EXPERIMENTAL lean switches on: %s", ", ".join(cfg.experimental.enabled())
+        )
+    return True
+
+
+def is_active() -> bool:
+    """Whether this process saves or restores CUDA graphs (activated, not
+    fallen back)."""
+    from foundry.integration.vllm.config import (
+        CUDAGraphExtensionMode,
+        get_graph_extension_mode,
+    )
+
+    return get_graph_extension_mode() != CUDAGraphExtensionMode.NONE
+
+
+def deactivate(*, step: str, reason: str, quiet: bool = False) -> None:
+    """After :class:`Unsupported`: every later function is a no-op (the mode
+    becomes none); the region and the kernel-binary dump stop. Idempotent."""
+    from foundry.integration.vllm import hooks
+
+    hooks.deactivate(step, reason, quiet)
+
+
+def child_environment(environ: Mapping[str, str] = os.environ) -> dict[str, str]:
+    """The variables an engine process needs to start with Foundry's hook:
+    ``LD_PRELOAD`` (the hook first), ``FOUNDRY_MODE`` and the early region
+    reservation read by the hook, and the ``spawn`` start method (a forked
+    child would not load the preload). Empty when inactive."""
+    from foundry.integration.vllm import hooks
+
+    return hooks.child_environment(environ)
+
+
+@contextlib.contextmanager
+def configure_subprocess() -> Iterator[None]:
+    """Around ``Process.start()`` of an engine core: the child gets
+    :func:`child_environment`; the parent's environment is restored on exit,
+    so the hook is preloaded only in the engine processes (workers inherit
+    it from the engine core)."""
+    updates = child_environment(os.environ)
+    saved = {k: os.environ.get(k) for k in updates}
+    os.environ.update(updates)
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+# ---------------------------------------------------------------------------
+# Worker lifecycle
+# ---------------------------------------------------------------------------
+
+
+def before_distributed_init(vllm_config: Any) -> None:
+    """Head of ``init_worker_distributed_environment`` (the CUDA device is set,
+    no communicator exists). Raises :class:`Unsupported` for what Foundry does
+    not persist; otherwise disables vLLM's custom all-reduce for this engine,
+    binds the rank's VMM region and, on LOAD, restores the CUDA modules."""
+    from foundry.integration.vllm import hooks
+
+    hooks.before_distributed_init(vllm_config)
+
+
+def after_distributed_init() -> None:
+    """Tail of ``init_worker_distributed_environment``, on EVERY rank of a
+    process where :func:`activate` returned True, also after a fallback: the
+    ranks agree over vLLM's world CPU group whether all of them are still
+    active, and every rank falls back if one did. Then allocations start past
+    the scratch space NCCL's process-dependent buffers use."""
+    from foundry.integration.vllm import hooks
+
+    hooks.after_distributed_init()
+
+
+def before_load_model() -> None:
+    """Right before the model loader loads weights (every rank). SAVE records
+    the allocation cursor; LOAD checks it and maps the weight ranges that were
+    live at the end of SAVE, so weights land where the graphs expect. Nothing
+    else of SAVE's span is mapped yet. May fall back natively (see above)."""
+    from foundry.integration.vllm import hooks
+
+    hooks.before_load_model()
+
+
+def after_load_model(model: Any = None) -> None:
+    """Right after the weight load (every rank), with the loaded model: SAVE
+    records the cursor; LOAD checks it. SAVE and LOAD both check that every
+    weight lies inside Foundry's region (weights attached from outside, such
+    as vLLM's weight-cache daemon over CUDA IPC, may move between starts);
+    without ``model`` that cannot be checked. May fall back natively."""
+    from foundry.integration.vllm import hooks
+
+    hooks.after_load_model(model)
+
+
+def replay_kv_budget() -> int | None:
+    """Top of ``Worker.determine_available_memory`` (every rank): the KV budget
+    to return without profiling, or None to profile. Only an (experimental)
+    lean LOAD returns one, after placing the KV cache as
+    :func:`record_kv_budget` does; a plain LOAD profiles like its SAVE so that
+    both allocate alike."""
+    from foundry.integration.vllm import hooks
+
+    return hooks.replay_kv_budget()
+
+
+def record_kv_budget(measured: int) -> int:
+    """End of ``Worker.determine_available_memory`` (every rank, after vLLM's
+    profiling and before the KV cache is allocated) with the profiled budget;
+    returns the budget to use. SAVE records ``measured`` and the cursor and
+    returns ``measured``. LOAD must allocate SAVE's KV cache at SAVE's
+    addresses (the graphs read it and the memory after it): when the cursor is
+    SAVE's, SAVE's budget is within what ``measured`` allows, and the GPU has
+    the free memory for the KV cache and graph memory, it maps them, starts
+    building the graph templates in the background and returns SAVE's budget;
+    otherwise every rank falls back natively and gets ``measured``."""
+    from foundry.integration.vllm import hooks
+
+    return hooks.record_kv_budget(measured)
+
+
+def capture_scope(
+    kind: str = "decoder",
+    *,
+    vllm_config: Any,
+    device: Any,
+    metadata_builders: list | None = None,
+    profile_only: bool = False,
+    model_state: Any = None,
+):
+    """Context manager around a capture set of ``GPUModelRunner.capture_model``;
+    1.0 persists ``kind="decoder"`` (vLLM 0.34 captures every graph in one set).
+    ``model_state``: the runner's; one that captures graphs of its own
+    (``ModelState.capture_inner_cudagraphs``) makes every rank start natively.
+    Before: the cuBLAS, attention and FlashInfer all-reduce workspaces at fixed
+    offsets (LOAD also starts the graph builds). After: SAVE writes the
+    manifest, kernel images, live ranges and identity and marks the rank
+    complete; LOAD releases the allocator cache; both stop the region."""
+    from foundry.integration.vllm import hooks
+
+    return hooks.capture_scope(
+        kind,
+        vllm_config=vllm_config,
+        device=device,
+        metadata_builders=metadata_builders or [],
+        profile_only=profile_only,
+        model_state=model_state,
+    )
+
+
+def lock_workspace_after_capture() -> bool:
+    """Whether vLLM locks its workspace after capture. False on LOAD: restored
+    graphs never use the workspace, and a LOAD without warmups has not sized it."""
+    from foundry.integration.vllm import hooks
+
+    return hooks.lock_workspace_after_capture()
+
+
+def skip_capture_warmup() -> bool:
+    """Whether the eager warmup forward before each capture is skipped
+    (EXPERIMENTAL ``skip_capture_warmup``; SAVE and LOAD must agree)."""
+    from foundry.integration.vllm import hooks
+
+    return hooks.skip_warmup("capture")
+
+
+def capture_one(desc: Any, forward: Callable[[], Any], *, pool: Any, stream: Any = None):
+    """In place of ``torch.cuda.graph`` for one FULL graph of MRV2's
+    ``CudaGraphManager``: ``forward`` runs the model once and returns its
+    output buffers. SAVE captures and archives the graph; LOAD restores it and
+    runs no forward. Returns ``(graph, output)`` (``graph`` has ``replay()``),
+    or None to capture natively (Foundry inactive). ``stream`` is accepted for
+    the seam's signature; Foundry captures on its own fixed stream."""
+    from foundry.integration.vllm import hooks
+
+    return hooks.capture_one(desc, forward, pool=pool)
+
+
+def log_init_summary() -> None:
+    """End of the worker's warmup: one line with what this rank saved or restored."""
+    from foundry.integration.vllm import hooks
+
+    hooks.log_init_summary()
