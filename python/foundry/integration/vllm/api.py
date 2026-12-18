@@ -176,7 +176,19 @@ def activate(*, mode: str | None, config_path: str | None) -> bool:
     # a possible SAVE. LOAD turns collection off when it restores the modules.
     cfg = load_graph_extension_config(config_path, mode="save" if mode == "auto" else mode)
     cfg.auto_mode = mode == "auto"
-    return cfg.mode != CUDAGraphExtensionMode.NONE
+    if cfg.mode == CUDAGraphExtensionMode.NONE:
+        return False
+    if cfg.identity.recorded():
+        logger.warning(
+            "[foundry] left out of the archive identity (TOML [identity]): %s",
+            cfg.identity.recorded(),
+        )
+    if cfg.accept_external_weights:
+        logger.warning(
+            "[foundry] accept_external_weights: weights declared outside the region at "
+            "fixed addresses are persisted (api.declare_external_weights)"
+        )
+    return True
 
 
 def is_active() -> bool:
@@ -446,6 +458,23 @@ def capture_one(desc: Any, forward: Callable[[], Any], *, pool: Any, stream: Any
     return hooks.capture_one(desc, forward, pool=pool)
 
 
+@contextlib.contextmanager
+def uncaptured_allocations() -> Iterator[None]:
+    """Around a third-party allocation that no captured graph reads and that
+    happens at a process-dependent point (seam c5: an EPLB communicator's
+    buffers, a UCX / NIXL agent): its memory comes from the driver, outside
+    Foundry's region, so SAVE and LOAD keep the same allocation sequence and
+    the region's cursor does not move. A no-op while Foundry is inactive or
+    its region is not live (before distributed init, after capture)."""
+    if not is_active():
+        yield
+        return
+    from foundry.integration.vllm import runtime as rt
+
+    with rt.uncaptured_allocations():
+        yield
+
+
 def capture_one_breakable(
     key: Any,
     capture_fn: Callable[..., Any],
@@ -471,23 +500,6 @@ def capture_one_breakable(
     return hooks.capture_one_breakable(
         key, capture_fn, pool=pool, model=model, input_addresses=input_addresses
     )
-
-
-@contextlib.contextmanager
-def uncaptured_allocations() -> Iterator[None]:
-    """Around a third-party allocation that no captured graph reads and that
-    happens at a process-dependent point (seam c5: an EPLB communicator's
-    buffers, a UCX / NIXL agent): its memory comes from the driver, outside
-    Foundry's region, so SAVE and LOAD keep the same allocation sequence and
-    the region's cursor does not move. A no-op while Foundry is inactive or
-    its region is not live (before distributed init, after capture)."""
-    if not is_active():
-        yield
-        return
-    from foundry.integration.vllm import runtime as rt
-
-    with rt.uncaptured_allocations():
-        yield
 
 
 def log_init_summary() -> None:
