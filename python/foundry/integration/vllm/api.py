@@ -28,6 +28,9 @@ function(s), the seam ID of the vLLM hook spec, and today's interim stand-in:
   :func:`after_distributed_init` (c1; ``patches.patch_distributed_init``)
 - model loader, around the weight load: :func:`before_load_model`,
   :func:`after_load_model` (c2; ``patches.patch_load_model``)
+- a model loader that maps weights outside the region at fixed addresses,
+  before :func:`after_load_model`: :func:`declare_external_weights` (no seam
+  yet; the loader calls it, feature-detected)
 - ``Worker.determine_available_memory``: :func:`replay_kv_budget`,
   :func:`record_kv_budget` (c4; ``patches.patch_determine_available_memory``)
 - ``GPUModelRunner.capture_model``: :func:`capture_scope`,
@@ -63,7 +66,8 @@ LOAD then checks SAVE's memory layout at :func:`before_load_model`,
 ``"weights_loaded"``, ``"kv_cache"``: the region cursor must be where SAVE's
 was, and the GPU must hold SAVE's KV cache and graph memory). At
 ``"weights_loaded"`` SAVE and LOAD also check that every weight lies inside
-Foundry's region. There the ranks
+Foundry's region or in declared external weights at SAVE's addresses
+(:func:`declare_external_weights`). There the ranks
 agree over vLLM's world CPU group and fall back natively together; the
 function deactivates itself instead of raising. LOAD has no fallback once it
 mapped the KV cache: a failure after that is an error.
@@ -216,11 +220,31 @@ def after_load_model(model: Any = None) -> None:
     """Right after the weight load (every rank), with the loaded model: SAVE
     records the cursor; LOAD checks it. SAVE and LOAD both check that every
     weight lies inside Foundry's region (weights attached from outside, such
-    as vLLM's weight-cache daemon over CUDA IPC, may move between starts);
-    without ``model`` that cannot be checked. May fall back natively."""
+    as vLLM's weight-cache daemon over CUDA IPC, may move between starts) or
+    in declared external weights (:func:`declare_external_weights`) at SAVE's
+    addresses; without ``model`` that cannot be checked. May fall back
+    natively."""
     from foundry.integration.vllm import hooks
 
     hooks.after_load_model(model)
+
+
+def declare_external_weights(name: str, ranges: Any, token: str) -> None:
+    """Declare weights that lie outside Foundry's region at addresses their
+    owner keeps fixed: ``ranges`` are ``(start, size)`` windows, ``token``
+    names what they hold (for a weight service with fixed-VA windows: the
+    windows and a digest of the allocation layout that fixes every address in
+    them). Call on each rank before :func:`after_load_model` (a model loader,
+    after it mapped the weights); a later call with the same ``name`` replaces
+    it. Never falls back by itself and joins no collective: the weight check
+    at :func:`after_load_model` decides, where the ranks agree. There SAVE
+    records the declarations and the model tensors inside them; LOAD restores
+    only when the same windows are declared with the same tokens and each of
+    those tensors lies at SAVE's address (nothing is relocated). Not for memory
+    whose address the driver picks per process (CUDA IPC handles)."""
+    from foundry.integration.vllm import hooks
+
+    hooks.declare_external_weights(name, ranges, token)
 
 
 def replay_kv_budget() -> int | None:

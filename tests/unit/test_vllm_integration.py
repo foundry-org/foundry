@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from foundry.allocation_region import parse_size
+from foundry.integration import external_weights
 from foundry.integration.vllm import api, config, hooks, identity, support
 
 try:
@@ -34,6 +34,9 @@ def _fresh_config(monkeypatch):
     monkeypatch.setattr(config, "_config", None)
     monkeypatch.setattr(hooks, "_identity", None)
     monkeypatch.setattr(hooks, "_fallback_step", None)
+    external_weights.clear()
+    yield
+    external_weights.clear()
 
 
 def _toml(tmp_path, text: str) -> str:
@@ -229,6 +232,7 @@ API_FUNCTIONS = (
     "after_distributed_init",
     "before_load_model",
     "after_load_model",
+    "declare_external_weights",
     "replay_kv_budget",
     "record_kv_budget",
     "capture_scope",
@@ -859,13 +863,14 @@ class _FakeRuntime:
     def premap_plan(self, step):
         return config.premap_ranges(self.layout, step, self.cursor)
 
-    def weights_refusal(self, model):
+    def weights_refusal(self, model, declared=()):
+        # The real check over this rank's storages (named t0, t1, ...).
+        from foundry.integration.vllm import runtime
+
         self.weights_seen.append(model)
-        cfg = config.get_config()
-        start = cfg.base_addr
-        return config.weights_outside_region_refusal(
-            self.weights, start, start + parse_size(cfg.region_size)
-        )
+        self.declared_seen = list(declared)
+        named = [(f"t{i}", ptr, nbytes) for i, (ptr, nbytes) in enumerate(self.weights)]
+        return runtime.check_weights(named, declared)
 
     def premap(self, step, ranges, end, nbytes):
         self.mapped.append((step, end, nbytes))
@@ -1040,6 +1045,147 @@ def test_after_load_model_is_a_no_op_when_inactive(tmp_path, fake_rt, monkeypatc
     monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: pytest.fail("collective"))
     api.after_load_model(MODEL)
     assert fake_rt.weights_seen == [] and fake_rt.points == {}
+
+
+# Declared external weights (API 1.5): a window below the region, as a weight
+# service with fixed-VA windows maps them (every allocation at the window base
+# plus the offset of its slot in the committed layout).
+EXT = 0x420000000000
+EXT_RANGES = [(EXT, 512 * GIB)]
+
+
+def _external_storages(fake_rt, shift=0):
+    fake_rt.weights = [
+        (EXT + shift, 4 * GIB),
+        (EXT + 2 * GIB + shift, GIB),
+        (REGION + 2 * GIB, GIB),
+    ]
+
+
+def _archive_external(tmp_path, token="layout-a"):
+    decl = external_weights.Declaration("gms:weights", tuple(EXT_RANGES), token)
+    named = [("t0", EXT, 4 * GIB), ("t1", EXT + 2 * GIB, GIB)]
+    (tmp_path / "external_weights.json").write_text(
+        json.dumps(external_weights.record(named, [decl]))
+    )
+
+
+def _load_external(tmp_path, fake_rt, token="layout-a", shift=0, declare=True):
+    _load_at(tmp_path, fake_rt)
+    fake_rt.cursor = 1 * GIB
+    api.before_load_model()
+    fake_rt.cursor = 101 * GIB
+    _external_storages(fake_rt, shift)
+    if declare:
+        api.declare_external_weights("gms:weights", EXT_RANGES, token)
+    api.after_load_model(MODEL)
+
+
+def test_save_records_declared_external_weights(tmp_path, fake_rt):
+    _activate_mode(tmp_path, "save")
+    _external_storages(fake_rt)
+    api.declare_external_weights("gms:weights", EXT_RANGES, "layout-a")
+    fake_rt.cursor = 101 * GIB
+    api.after_load_model(MODEL)
+    assert api.is_active()
+    assert [d.name for d in fake_rt.declared_seen] == ["gms:weights"]
+    rec = json.loads((tmp_path / "external_weights.json").read_text())
+    assert rec["declared"] == [
+        {"name": "gms:weights", "ranges": [[EXT, 512 * GIB]], "token": "layout-a"}
+    ]
+    # Only the tensors inside the window; the one in the region is Foundry's.
+    assert rec["storages"] == {"t0": [EXT, 4 * GIB], "t1": [EXT + 2 * GIB, GIB]}
+
+
+def test_save_without_declarations_writes_no_record(tmp_path, fake_rt):
+    _activate_mode(tmp_path, "save")
+    fake_rt.cursor = 101 * GIB
+    api.after_load_model(MODEL)
+    assert api.is_active() and not (tmp_path / "external_weights.json").exists()
+
+
+def test_load_restores_when_external_weights_are_where_save_had_them(tmp_path, fake_rt):
+    _archive_external(tmp_path)
+    _load_external(tmp_path, fake_rt)
+    assert api.is_active()
+    assert fake_rt.mapped == [("weights", 101 * GIB, 100 * GIB)]
+    fake_rt.cursor = 110 * GIB
+    assert api.record_kv_budget(40 * GIB) == 40 * GIB and fake_rt.builds == [1]
+
+
+def test_save_then_load_round_trip(tmp_path, fake_rt):
+    _activate_mode(tmp_path, "save")
+    _external_storages(fake_rt)
+    api.declare_external_weights("gms:weights", EXT_RANGES, "layout-a")
+    fake_rt.cursor = 101 * GIB
+    api.after_load_model(MODEL)
+    # A new process: nothing declared until its loader maps the weights.
+    external_weights.clear()
+    _load_external(tmp_path, fake_rt)
+    assert api.is_active()
+
+
+@pytest.mark.parametrize(
+    "archived, load, fragment",
+    [
+        # The service holds another allocation layout: its token says so.
+        (True, {"token": "layout-b"}, "token differs (archive 'layout-a', this engine 'layout-b')"),
+        # Same declaration, but the weights moved: refused, never relocated.
+        (True, {"shift": 2 << 20}, "lies at 0x420000200000"),
+        # The loader did not declare (an older loader): weights are outside.
+        (True, {"declare": False}, "lie outside Foundry's address region"),
+        # The archive was saved without external weights (or by an older integration).
+        (False, {}, "no record of SAVE's"),
+    ],
+)
+def test_load_falls_back_when_external_weights_differ(
+    tmp_path, fake_rt, monkeypatch, archived, load, fragment
+):
+    if archived:
+        _archive_external(tmp_path)
+    reasons = []
+    real = hooks.deactivate
+
+    def deactivate(step, reason, quiet=False):
+        reasons.append((step, reason))
+        real(step, reason, quiet)
+
+    monkeypatch.setattr(hooks, "deactivate", deactivate)
+    _load_external(tmp_path, fake_rt, **load)
+    assert not api.is_active() and fake_rt.builds == []
+    assert reasons[0][0] == "weights_loaded" and fragment in reasons[0][1]
+    assert api.capture_one(None, lambda: None, pool=None) is None
+
+
+def test_external_weights_overlapping_the_region_fall_back(tmp_path, fake_rt):
+    _activate_mode(tmp_path, "save")
+    api.declare_external_weights("bad", [(REGION - GIB, 2 * GIB)], "t")
+    fake_rt.cursor = 101 * GIB
+    api.after_load_model(MODEL)
+    assert not api.is_active()
+
+
+def test_external_weights_refusal_on_one_rank_joins_the_one_agreement(
+    tmp_path, fake_rt, monkeypatch
+):
+    """A rank whose external weights differ refuses at weights_loaded, after
+    distributed init: it enters the same single collective as every other rank
+    (which pass ``ok``), so no rank waits in a collective the others skip."""
+    _archive_external(tmp_path)
+    agreed = []
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: agreed.append(ok) or ok)
+    _load_external(tmp_path, fake_rt, token="layout-b")
+    # load_model (layout point) then weights_loaded: one collective each, this rank says no at the second.
+    assert agreed == [True, False] and not api.is_active()
+
+
+def test_declaration_is_process_state_and_joins_no_collective(monkeypatch):
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: pytest.fail("collective"))
+    assert not api.is_active()
+    api.declare_external_weights("gms:weights", EXT_RANGES, "layout-a")
+    assert [d.token for d in external_weights.declared()] == ["layout-a"]
+    with pytest.raises(ValueError, match="non-empty token"):
+        api.declare_external_weights("gms:weights", EXT_RANGES, "")
 
 
 def test_load_falls_back_with_the_other_ranks(tmp_path, fake_rt, monkeypatch):

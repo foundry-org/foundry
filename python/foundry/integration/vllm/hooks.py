@@ -239,6 +239,22 @@ def before_load_model() -> None:
         rt.premap("weights", *rt.premap_plan("weights"))
 
 
+def declare_external_weights(name: str, ranges: Any, token: str) -> None:
+    """Record a declaration (``external_weights.declare``); the weight check
+    at ``after_load_model`` uses it. Process state, kept also while inactive:
+    it never starts a collective and never falls back by itself."""
+    from foundry.integration import external_weights
+
+    decl = external_weights.declare(name, ranges, token)
+    log.info(
+        "[foundry] external weights %r: %d ranges (%.2f GiB), token %s",
+        decl.name,
+        len(decl.ranges),
+        sum(size for _, size in decl.ranges) / 2**30,
+        decl.token[:48],
+    )
+
+
 def after_load_model(model: Any = None) -> None:
     mode = get_graph_extension_mode()
     if mode == CUDAGraphExtensionMode.NONE:
@@ -247,11 +263,14 @@ def after_load_model(model: Any = None) -> None:
     if mode == CUDAGraphExtensionMode.SAVE:
         rt.record_layout_point("weights_loaded")
     # SAVE and LOAD: the graphs reference the weights by address, so the
-    # weights must sit inside the region (``config.weights_outside_region_refusal``).
+    # weights must sit inside the region (``config.weights_outside_region_refusal``)
+    # or in declared external weights at SAVE's addresses (``runtime.check_weights``).
     if model is None:
         reason = "after_load_model got no model, so the weights' addresses cannot be checked"
     else:
-        reason = rt.weights_refusal(model)
+        from foundry.integration import external_weights
+
+        reason = rt.weights_refusal(model, external_weights.declared())
     if reason is None and mode == CUDAGraphExtensionMode.LOAD:
         reason = rt.layout_mismatch("weights_loaded")
     _keeps_layout("weights_loaded", reason)

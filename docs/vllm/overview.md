@@ -58,6 +58,15 @@ archive; otherwise it falls back natively instead of deleting it.
 Archives are trusted input: they hold kernel images (and, with breakable graphs, the names of the Python functions
 LOAD calls between segments). Load only archives you wrote.
 
+Weights that another component maps outside Foundry's region at addresses it keeps fixed (for example a weight
+service whose readers map every allocation at a window base plus the offset of its slot in a committed layout) are
+declared by that component before the weight check: `api.declare_external_weights(name, ranges, token)`,
+with `ranges` the `(start, size)` windows and `token` what they hold (for such a service: the windows and a digest of
+the allocation layout that fixes every address in them). SAVE records the declarations and every model tensor inside
+them (`external_weights.json`); LOAD restores only when the same windows are declared with the same tokens and each of
+those tensors lies at SAVE's address. Nothing is relocated. The token
+is the owner's promise; do not declare memory whose address the driver picks (CUDA IPC handles).
+
 ## How it works
 
 - **Activation.** vLLM calls the `vllm.general_plugins` entry point (`foundry_vllm_plugin:register`) in every process.
@@ -136,7 +145,7 @@ too the ranks agree and all start natively together.
 | `archive` | LOAD: a rank has no finished SAVE, its `identity.json` differs from this engine's, or the archive cannot be read. SAVE: the rank directory is neither empty nor a Foundry archive, or cannot be read or written |
 | `region` | Foundry's allocation region cannot be reserved at `base_addr` (another mapping overlaps it) |
 | `distributed init` | another rank of the engine fell back at one of the steps above |
-| `weights_loaded` | SAVE and LOAD: a model weight lies outside Foundry's region, so its address can change between starts. This rules out vLLM's weight-cache daemon (`vllm preload`, `--load-format ipc_cache`) on vLLM 0.34, whose weights are attached over CUDA IPC at an address the driver picks per process |
+| `weights_loaded` | SAVE and LOAD: a model weight lies outside Foundry's region and outside declared external weights, so its address can change between starts. This rules out vLLM's weight-cache daemon (`vllm preload`, `--load-format ipc_cache`) on vLLM 0.34, whose weights are attached over CUDA IPC at an address the driver picks per process. Declared external weights: a window overlaps the region or another declaration; LOAD only: the archive declares other windows or tokens, or a model tensor in them lies elsewhere than on SAVE |
 | `load_model`, `weights_loaded` | LOAD only: the region cursor is not where SAVE's was |
 | `kv_cache` | LOAD only: the cursor differs, SAVE's KV budget exceeds what this start measured, or the free memory cannot hold SAVE's KV cache and graph memory |
 | `model state` | SAVE only, at capture: the runner's model state captures CUDA graphs of its own (`capture_inner_cudagraphs`; vLLM 0.34: DeepSeek V4.1) |

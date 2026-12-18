@@ -329,7 +329,10 @@ def _gib(n: int) -> str:
 
 
 def weights_outside_region_refusal(
-    storages: Iterable[tuple[int, int]], region_start: int, region_end: int
+    storages: Iterable[tuple[int, int]],
+    region_start: int,
+    region_end: int,
+    windows: Iterable[tuple[int, int]] = (),
 ) -> str | None:
     """Why the model's weights rule out persisting its CUDA graphs, or None.
 
@@ -339,11 +342,16 @@ def weights_outside_region_refusal(
     was allocated by something else, such as vLLM's weight-cache daemon
     (``vllm preload``, ``--load-format ipc_cache``) attaching weights over CUDA
     IPC at an address the driver picks per process: restored graphs would read
-    stale memory.
+    stale memory. ``windows`` (``[start, end)``) are declared external weights
+    (``api.declare_external_weights``), which their owner keeps at fixed
+    addresses: storages inside one are not outside.
     """
+    from foundry.integration import external_weights as ext
+
+    wins = [(region_start, region_end), *windows]
     outside: dict[int, int] = {}
     for ptr, nbytes in storages:
-        if nbytes > 0 and not (region_start <= ptr and ptr + nbytes <= region_end):
+        if nbytes > 0 and not ext.inside(ptr, nbytes, wins):
             outside[ptr] = max(outside.get(ptr, 0), int(nbytes))
     if not outside:
         return None
@@ -353,7 +361,9 @@ def weights_outside_region_refusal(
         "example weights attached over CUDA IPC by vLLM's weight-cache daemon, "
         "--load-format ipc_cache). With that daemon, CUDA graphs can be persisted only "
         "when it shares weights through VMM (--weight-cache-backend vmm_ipc, which vLLM "
-        "0.34 lacks), so that they are mapped inside the region"
+        "0.34 lacks), so that they are mapped inside the region. An owner that maps "
+        "weights outside the region at fixed addresses declares them "
+        "(api.declare_external_weights)"
     )
 
 
