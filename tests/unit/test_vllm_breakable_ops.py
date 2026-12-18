@@ -434,3 +434,19 @@ def test_breakable_capture_outside_the_capture_scope_is_native(monkeypatch):
     assert (
         hooks.capture_one_breakable("key", None, pool=None, model=None, input_addresses=[]) is None
     )
+
+
+def test_rebuild_builds_each_archived_tensor_once(bops, monkeypatch):
+    """Eager steps of every batch size mostly take the same archived tensors: LOAD
+    builds one view per distinct description and shares it."""
+    built = []
+    monkeypatch.setattr(
+        bops, "tensor_from_ptr", lambda *a: built.append(a) or object(), raising=True
+    )
+    a = dict(ptr=0x1000, shape=[2, 3], stride=[3, 1], dtype="float16", device=0)
+    b = dict(a, ptr=0x2000)
+    first = bops._rebuild_tensors([a, b])
+    second = bops._rebuild_tensors([dict(a), b])
+    assert len(built) == 2
+    assert first[0] is second[0] and first[1] is second[1] and first[0] is not first[1]
+    assert bops.stats()["tensors_built"] == 2 and bops.stats()["tensors_shared"] == 2

@@ -136,24 +136,49 @@ def _tensor_meta(t: torch.Tensor) -> dict[str, Any]:
     )
 
 
+_ITEMSIZE: dict[torch.dtype, int] = {}
+# LOAD: (ptr, shape, stride, dtype, device) -> view. The eager steps of every batch size
+# take mostly the same archived tensors (GLM-5.2: 83 sizes x 78 steps, ~94 % repeats), so
+# each distinct one is built once per process.
+_REBUILT: dict[tuple, torch.Tensor] = {}
+
+
+class _CudaArray:
+    """Holder of a ``__cuda_array_interface__`` (an instance attribute: no class per tensor)."""
+
+    __slots__ = ("__cuda_array_interface__",)
+
+    def __init__(self, cai: dict):
+        self.__cuda_array_interface__ = cai
+
+
+def _itemsize(dtype: torch.dtype) -> int:
+    n = _ITEMSIZE.get(dtype)
+    if n is None:
+        n = _ITEMSIZE[dtype] = torch.empty((), dtype=dtype).element_size()
+    return n
+
+
 def tensor_from_ptr(ptr: int, shape, stride, dtype: torch.dtype, device: int) -> torch.Tensor:
     """Non-owning view of device memory at ``ptr`` (owned by the graph pool /
     VMM region). Built as a uint8 view through ``__cuda_array_interface__``
     (which cannot describe bf16/fp8), then reinterpreted with the archived
     dtype, shape and stride."""
-    itemsize = torch.empty((), dtype=dtype).element_size()
     if any(s == 0 for s in shape):
         return torch.empty(shape, dtype=dtype, device=f"cuda:{device}")
     span = 1 + sum((s - 1) * st for s, st in zip(shape, stride))
-    nbytes = span * itemsize
-
-    class _View:
-        __cuda_array_interface__ = dict(
-            shape=(nbytes,), typestr="|u1", data=(int(ptr), False), version=3, strides=None
-        )
-
-    with torch.cuda.device(device):
-        base = torch.as_tensor(_View(), device=f"cuda:{device}")
+    cai = dict(
+        shape=(span * _itemsize(dtype),),
+        typestr="|u1",
+        data=(int(ptr), False),
+        version=3,
+        strides=None,
+    )
+    if device == torch.cuda.current_device():
+        base = torch.as_tensor(_CudaArray(cai), device=f"cuda:{device}")
+    else:
+        with torch.cuda.device(device):
+            base = torch.as_tensor(_CudaArray(cai), device=f"cuda:{device}")
     return base.view(dtype).as_strided(list(shape), list(stride))
 
 
@@ -242,11 +267,24 @@ def _build(spec: Any, tensors: list[torch.Tensor], root: torch.nn.Module) -> Any
 
 
 def _rebuild_tensors(metas: list[dict[str, Any]]) -> list[torch.Tensor]:
-    """Views at the archived addresses (SAVE checked they are in the region)."""
-    return [
-        tensor_from_ptr(m["ptr"], m["shape"], m["stride"], getattr(torch, m["dtype"]), m["device"])
-        for m in metas
-    ]
+    """Views at the archived addresses (SAVE checked they are in the region). A
+    description seen before in this process (same pointer, shape, stride, dtype,
+    device) returns the same view object: nothing writes through a view's
+    metadata, so sharing them is safe."""
+    out = []
+    for m in metas:
+        key = (m["ptr"], tuple(m["shape"]), tuple(m["stride"]), m["dtype"], m["device"])
+        t = _REBUILT.get(key)
+        if t is None:
+            t = tensor_from_ptr(
+                m["ptr"], m["shape"], m["stride"], getattr(torch, m["dtype"]), m["device"]
+            )
+            _REBUILT[key] = t
+            _STATS["tensors_built"] = _STATS.get("tensors_built", 0) + 1
+        else:
+            _STATS["tensors_shared"] = _STATS.get("tensors_shared", 0) + 1
+        out.append(t)
+    return out
 
 
 def _callee_ref(fn) -> dict[str, str]:
