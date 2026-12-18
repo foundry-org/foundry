@@ -381,6 +381,25 @@ def _preallocate_flashinfer_allreduce_workspace(vllm_config: Any) -> None:
     fused_ar_norm._can_use_flashinfer(probe, tp_size)
 
 
+def _eager_deep_gemm_init() -> None:
+    """Run vLLM's DeepGEMM ``_lazy_init`` before the first capture.
+
+    Its first call imports DeepGEMM and enables PDL, which calls
+    ``cudaFree(nullptr)``: inside a capture that is
+    cudaErrorStreamCaptureUnsupported and invalidates the capture. A SAVE
+    without the capture warm-up (experimental ``skip_capture_warmup``) makes
+    its first DeepGEMM call inside the first capture (block-FP8 MoE, e.g.
+    Qwen3-30B-A3B-FP8 with DeepEP low latency). A no-op where DeepGEMM is
+    off, absent or already initialized."""
+    try:
+        from vllm.utils import deep_gemm as dg
+
+        if dg.is_deep_gemm_supported():
+            dg._lazy_init()
+    except Exception as e:  # noqa: BLE001 - optional component
+        log.debug("[foundry] DeepGEMM eager init skipped: %s", e)
+
+
 def _eager_inductor_lazy_init(device: torch.device) -> None:
     """Run ``torch._inductor.fx_passes.joint_graph.lazy_init`` outside any capture.
 
@@ -402,9 +421,10 @@ def prepare_graph_capture(
 ) -> None:
     """Create the cuBLAS, attention and FlashInfer all-reduce workspaces at
     deterministic offsets, on the current stream and on Foundry's capture
-    stream, before the first capture or restore."""
+    stream, before the first capture or restore; initialize DeepGEMM."""
     if device is not None:
         _eager_inductor_lazy_init(device)
+    _eager_deep_gemm_init()
     fops.preallocate_cublas_workspaces()
     if vllm_config is not None:
         _preallocate_flashinfer_allreduce_workspace(vllm_config)

@@ -571,3 +571,28 @@ def test_identity_exclusions_reach_the_engine_identity(monkeypatch, tmp_path):
     assert digests[0] == digests[1]
     assert digests[0]["identity_excluded"]["env"] == ["VLLM_MY_LAUNCH_SWITCH"]
     assert digests[0]["external_weights"] is True
+
+
+# ---------------------------------------------------------------------------
+# DeepGEMM before the first capture
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_deep_gemm_is_initialized_before_the_first_capture(monkeypatch, supported):
+    from foundry.integration.vllm import runtime as rt
+
+    calls = []
+    dg = types.ModuleType("vllm.utils.deep_gemm")
+    dg.is_deep_gemm_supported = lambda: supported
+    dg._lazy_init = lambda: calls.append("init")
+    utils = types.ModuleType("vllm.utils")
+    utils.deep_gemm = dg
+    monkeypatch.setitem(sys.modules, "vllm", types.ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, "vllm.utils", utils)
+    monkeypatch.setitem(sys.modules, "vllm.utils.deep_gemm", dg)
+    rt._eager_deep_gemm_init()
+    assert calls == (["init"] if supported else [])
+    monkeypatch.delitem(sys.modules, "vllm.utils.deep_gemm")
+    monkeypatch.setattr(utils, "deep_gemm", None)
+    rt._eager_deep_gemm_init()  # absent: no error
