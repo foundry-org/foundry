@@ -439,6 +439,10 @@ def test_supported_config_is_accepted():
         ({"compilation_config__mode": 3}, "torch.compile", False),
         ({"cache_config__enable_extensible_kv_cache": True}, "extensible KV", False),
         ({"parallel_config__all2all_backend": "deepep_low_latency"}, "all2all", False),
+        ({"parallel_config__all2all_backend": "deepep_high_throughput"}, "all2all", False),
+        ({"parallel_config__all2all_backend": "flashinfer_nvlink_one_sided"}, "all2all", False),
+        ({"parallel_config__all2all_backend": "deepep_v2"}, "all2all", False),
+        ({"parallel_config__all2all_backend": "mori"}, "all2all", False),
         ({"parallel_config__enable_eplb": True}, "EPLB", False),
         ({"parallel_config__distributed_executor_backend": "ray"}, "executor", False),
         ({"parallel_config__enable_dbo": True}, "DBO", False),
@@ -500,6 +504,14 @@ def test_breakable_flag_with_full_graphs_only_is_accepted():
 def test_data_parallel_expert_parallel_world_is_accepted():
     dp = _vllm_config(parallel_config__data_parallel_size=8, parallel_config__world_size=1)
     assert support.config_unsupported_reason(dp, environ={}) is None
+
+
+def test_all2all_backend_is_irrelevant_without_expert_parallelism():
+    dense = _vllm_config(
+        parallel_config__all2all_backend="flashinfer_nvlink_one_sided",
+        parallel_config__enable_expert_parallel=False,
+    )
+    assert support.config_unsupported_reason(dense, environ={}) is None
 
 
 def test_multi_node_engine_is_still_refused():

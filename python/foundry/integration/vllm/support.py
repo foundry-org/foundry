@@ -135,8 +135,14 @@ CAPTURE_HOOK_SOURCES: dict[str, str] = {
     ),
 }
 
-# all2all backends whose buffers Foundry does not yet keep at fixed addresses.
-UNSUPPORTED_ALL2ALL = frozenset({"deepep_low_latency", "deepep_high_throughput", "nixl_ep"})
+# all2all backends of an expert-parallel engine whose buffers Foundry keeps
+# where the captured dispatch / combine kernels expect them: allocated by
+# torch's caching allocator inside the region, at the same offsets on SAVE and
+# LOAD. Any other backend is refused: the others allocate through NVSHMEM,
+# NIXL / UCX, CUDA IPC or a driver reserve without an address hint
+# (DeepEP, NIXL EP, FlashInfer NVLink one-sided / two-sided, pplx, mori,
+# ...), at addresses that need a mechanism of their own.
+VALIDATED_ALL2ALL = frozenset({"allgather_reducescatter"})
 
 HOOK_LIBRARY = "libcuda_hook.so"
 
@@ -353,8 +359,16 @@ def config_unsupported_reason(
     # world group then no longer spans the DP ranks the agreement needs.
     if getattr(parallel, "enable_elastic_ep", False):
         return "elastic expert parallelism is not supported yet", False
-    if getattr(parallel, "all2all_backend", None) in UNSUPPORTED_ALL2ALL:
-        return f"all2all backend {parallel.all2all_backend!r} is not supported yet", False
+    a2a = getattr(parallel, "all2all_backend", None)
+    if (
+        getattr(parallel, "enable_expert_parallel", True)
+        and a2a is not None
+        and a2a not in VALIDATED_ALL2ALL
+    ):
+        return (
+            f"all2all backend {a2a!r} is not supported yet (supported: "
+            f"{', '.join(sorted(VALIDATED_ALL2ALL))})"
+        ), False
     if getattr(parallel, "enable_eplb", False):
         return "EPLB is not supported yet", False
     if getattr(parallel, "enable_dbo", False) or getattr(parallel, "ubatch_size", 0) > 1:
