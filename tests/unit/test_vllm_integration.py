@@ -13,7 +13,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from foundry.allocation_region import parse_size
@@ -1076,3 +1076,28 @@ def test_graph_filename_round_trip():
     name = graph_ops.build_graph_filename(3, CUDAGraphMode.PIECEWISE, bd, 5)
     assert graph_ops.parse_graph_filename(name) == (3, CUDAGraphMode.PIECEWISE, bd, 5)
     assert graph_ops.parse_graph_filename("bcg_t8_rN_U_l0.json") is None
+
+
+# ---------------------------------------------------------------------------
+# DeepGEMM before the first capture
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_deep_gemm_is_initialized_before_the_first_capture(monkeypatch, supported):
+    from foundry.integration.vllm import runtime as rt
+
+    calls = []
+    dg = ModuleType("vllm.utils.deep_gemm")
+    dg.is_deep_gemm_supported = lambda: supported
+    dg._lazy_init = lambda: calls.append("init")
+    utils = ModuleType("vllm.utils")
+    utils.deep_gemm = dg
+    monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, "vllm.utils", utils)
+    monkeypatch.setitem(sys.modules, "vllm.utils.deep_gemm", dg)
+    rt._eager_deep_gemm_init()
+    assert calls == (["init"] if supported else [])
+    monkeypatch.delitem(sys.modules, "vllm.utils.deep_gemm")
+    monkeypatch.setattr(utils, "deep_gemm", None)
+    rt._eager_deep_gemm_init()  # absent: no error
