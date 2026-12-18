@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import weakref
 from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple
@@ -114,6 +115,30 @@ _RNG_RECORDED = 1
 # alloc events), so LOAD's event replay maps them; torch's default pools are left
 # exactly as LOAD (which does not capture) has them. Kept alive for the process.
 _RNG_POOLS: dict[int, torch.cuda.MemPool] = {}
+# SAVE cost: a capture looks at the blocks of the current RNG pool twice (capture_begin and
+# _capture_end), and every capture leaves its seed/offset pair alive there, so one pool
+# would make each capture O(captures so far) (6,600 graphs per GLM-5.2 rank with breakable
+# prefill: ~60 s of SAVE). After FOUNDRY_RNG_POOL_PAIRS captures the pool is retired (kept
+# alive with its pairs) and a new one takes the next captures; its first segment is
+# allocated inside that capture's record window like any later segment of one pool, so
+# LOAD replays it. 0 = one pool for the process (the old behaviour).
+_RNG_RETIRED: dict[int, list] = {}
+_RNG_POOL_CAPTURES: dict[int, int] = {}
+_RNG_PAIRS_PER_POOL = int(os.environ.get("FOUNDRY_RNG_POOL_PAIRS", "256"))
+# Addresses of capture pairs freed by their graph's finaliser, append-only per device: a
+# capture reads the ones freed since it began instead of copying the live set.
+_RNG_FREED: dict[int, list[int]] = {}
+# Whether captures also look for int64[1] state created by another thread in torch's
+# default pool. That needs a snapshot of every pool (the graph pool grows with every
+# capture); an integration whose captures run on one thread with nothing else allocating
+# (vLLM's capture loop) turns it off with scan_default_pool(False).
+_SCAN_DEFAULT_POOL = [os.environ.get("FOUNDRY_RNG_SCAN_DEFAULT_POOL", "1") != "0"]
+
+
+def scan_default_pool(enabled: bool) -> None:
+    """SAVE: whether each capture also checks torch's default pool for RNG state another
+    thread created during it (a snapshot of every pool per capture; default on)."""
+    _SCAN_DEFAULT_POOL[0] = bool(enabled)
 
 
 def _rng_pool(device: int) -> torch.cuda.MemPool:
@@ -122,6 +147,22 @@ def _rng_pool(device: int) -> torch.cuda.MemPool:
         with torch.cuda.device(device):
             pool = _RNG_POOLS[device] = torch.cuda.MemPool()
     return pool
+
+
+def _rng_pool_for_capture(device: int) -> torch.cuda.MemPool:
+    """The RNG pool the next capture routes into; retires a full one (see _RNG_PAIRS_PER_POOL).
+    Never before the self-test, which shares the first pool's segment."""
+    n = _RNG_POOL_CAPTURES.get(device, 0)
+    if _RNG_PAIRS_PER_POOL > 0 and n >= _RNG_PAIRS_PER_POOL and device in _RNG_SELF_TEST:
+        _RNG_RETIRED.setdefault(device, []).append(_RNG_POOLS.pop(device))
+        n = 0
+    _RNG_POOL_CAPTURES[device] = n + 1
+    return _rng_pool(device)
+
+
+def _on_pair_freed(device: int, live: set, pair: tuple) -> None:
+    live.difference_update(pair)
+    _RNG_FREED.setdefault(device, []).extend(pair)
 
 
 class CaptureUnsupported(RuntimeError):
@@ -234,12 +275,18 @@ class _Block(NamedTuple):
     requested: int
 
 
-def _live_blocks() -> dict[int, _Block]:
-    """address -> _Block of every live caching-allocator block of the current device. A
-    snapshot without the fields this relies on raises instead of hiding blocks."""
+def _live_blocks(pool_id: tuple[int, int] | None = None) -> dict[int, _Block]:
+    """address -> _Block of every live caching-allocator block of the current device (of
+    one pool if ``pool_id``: torch converts only that pool's blocks). A snapshot without
+    the fields this relies on raises instead of hiding blocks."""
     out = {}
     try:
-        for seg in torch.cuda.memory_snapshot():
+        snap = (
+            torch.cuda.memory_snapshot()
+            if pool_id is None
+            else torch.cuda.memory_snapshot(mempool_id=pool_id, include_traces=False)
+        )
+        for seg in snap:
             pool = tuple(seg["segment_pool_id"])
             for b in seg["blocks"]:
                 if b["state"] == "active_allocated":
@@ -247,6 +294,21 @@ def _live_blocks() -> dict[int, _Block]:
     except KeyError as e:
         raise _unsupported_torch(f"torch.cuda.memory_snapshot() has no {e} field") from None
     return out
+
+
+# SAVE: time spent in the captures' RNG bookkeeping (snapshots), for the integrations' logs.
+_CAPTURE_STATS = {"captures": 0, "rng_scan_s": 0.0, "pools": 1}
+
+
+def capture_stats() -> dict:
+    """Captures begun in this process, seconds spent looking at allocator blocks for RNG
+    state, RNG pools used (see _RNG_PAIRS_PER_POOL)."""
+    return dict(_CAPTURE_STATS, pools=1 + sum(len(v) for v in _RNG_RETIRED.values()))
+
+
+def _default_pool_int64() -> set[int]:
+    """Addresses of live int64[1]-sized blocks in torch's default pools (a full snapshot)."""
+    return {a for a, b in _live_blocks().items() if b.requested == 8 and b.pool == (0, 0)}
 
 
 def _stray_message(strays: dict[int, _Block]) -> str:
@@ -378,12 +440,17 @@ class CUDAGraph(ops.CUDAGraph):
         _CAPTURES_BEGUN.add(device)
         native = torch.cuda.CUDAGraph(keep_graph=True)
         self._native_capture_stream = torch.cuda.current_stream().cuda_stream
-        rng_pool = _rng_pool(device)
+        rng_pool = _rng_pool_for_capture(device)
         self._rng_pool_id = tuple(rng_pool.id)
-        # Blocks live before the capture: anything new at capture end was created by this
-        # capture (or by another thread meanwhile).
-        self._blocks_before = _live_blocks()
-        self._rng_live_before = set(_RNG_LIVE.get(device, ()))
+        # Blocks of the RNG pool live before the capture: anything new at capture end was
+        # created by this capture (or by another thread meanwhile). Torch's default pool
+        # only when scanned (see scan_default_pool).
+        t_scan = time.perf_counter()
+        self._blocks_before = _live_blocks(self._rng_pool_id)
+        self._default_before = _default_pool_int64() if _SCAN_DEFAULT_POOL[0] else None
+        _CAPTURE_STATS["captures"] += 1
+        _CAPTURE_STATS["rng_scan_s"] += time.perf_counter() - t_scan
+        self._freed_mark = len(_RNG_FREED.get(device, ()))
         self._alloc_offset_before = ops.get_current_alloc_offset()
         # Hook record window: opened before torch's beginAllocateToPool, closed by
         # adopt_native_capture after torch's endAllocateToPool (same as capture_begin/_end).
@@ -474,8 +541,15 @@ class CUDAGraph(ops.CUDAGraph):
                     f"RNG self-test capture of Tensor.uniform_: {_RNG_SELF_TEST[device]}"
                 )
         graph_pool = tuple(native.pool())
-        now = _live_blocks()
+        t_scan = time.perf_counter()
+        now = _live_blocks(rng_pool_id)  # the RNG pool's blocks only
         new = {a: b for a, b in now.items() if a not in before}
+        new_default = (
+            _default_pool_int64() - self._default_before
+            if self._default_before is not None
+            else set()
+        )
+        _CAPTURE_STATS["rng_scan_s"] += time.perf_counter() - t_scan
         increment = int(intragraph.item())
         seed = gen.initial_seed()  # diagnostic only: LOAD takes the seed from torch
         outside = [a for a in pair if a not in now or now[a].pool != rng_pool_id]
@@ -496,14 +570,12 @@ class CUDAGraph(ops.CUDAGraph):
         # body's tensors (int64 scalars too), never RNG state; other user pools are not
         # touched by torch's RNG.
         held = _held_addresses(device)
-        freed_live = self._rng_live_before - _RNG_LIVE.get(device, set())
+        # Pairs freed during the capture (a superset of live-before minus live-now). Those of
+        # retired pools cannot be reused: nothing routes into a retired pool.
+        freed_live = set(_RNG_FREED.get(device, [])[self._freed_mark :])
         candidates = sorted(
-            {
-                a
-                for a, b in new.items()
-                if a not in held
-                and (b.pool == rng_pool_id or (b.requested == 8 and b.pool == (0, 0)))
-            }
+            {a for a, b in new.items() if a not in held and b.pool == rng_pool_id}
+            | {a for a in new_default if a not in held}
             | {a for a in freed_live if a in now}
         )
         archived = super().adopt_native_capture(
@@ -542,7 +614,7 @@ class CUDAGraph(ops.CUDAGraph):
             # Alive as long as torch's graph keeps the capture state.
             live = _RNG_LIVE.setdefault(device, set())
             live.update(pair)
-            weakref.finalize(native, live.difference_update, pair)
+            weakref.finalize(native, _on_pair_freed, device, live, pair)
         del seed_buf, offset_buf
         # The RNG pool must hold nothing new from this capture but torch's RNG state: anything
         # else this thread allocated on a non-capturing stream inside the routing scope (in
