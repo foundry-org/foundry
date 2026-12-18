@@ -799,6 +799,10 @@ def capture_scope(
     log.info(
         "[foundry TIMING] capture_model (%s): %.3f s", mode.value, time.perf_counter() - started
     )
+    if mode == CUDAGraphExtensionMode.SAVE:
+        from foundry.graph import capture_stats
+
+        log.info("[foundry TIMING] capture RNG bookkeeping: %s", capture_stats())
 
 
 def lock_workspace_after_capture() -> bool:
