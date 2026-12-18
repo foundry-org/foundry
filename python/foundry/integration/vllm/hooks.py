@@ -670,7 +670,6 @@ def capture_scope(
             raise RuntimeError(f"[foundry] LOAD cannot restore the CUDA graphs: {reason}")
     import torch
 
-    from foundry import ops as fops
     from foundry.integration.vllm import graph_ops
 
     prep = _prepare()
@@ -693,7 +692,7 @@ def capture_scope(
         yield
     except BaseException:
         # Leave no region active behind an error (the process is failing).
-        fops.stop_allocation_region()
+        rt.stop_region()
         raise
     finally:
         _in_capture_scope = False
@@ -707,7 +706,7 @@ def capture_scope(
         # reference. Return those segments before inference.
         torch.accelerator.empty_cache()
     # Only memory referenced by captured graphs needs Foundry's region.
-    fops.stop_allocation_region()
+    rt.stop_region()
     if mode == CUDAGraphExtensionMode.SAVE and not profile_only:
         from foundry.integration.vllm import breakable_ops
 

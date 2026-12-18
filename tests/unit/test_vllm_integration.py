@@ -300,6 +300,7 @@ API_FUNCTIONS = (
     "before_load_model",
     "after_load_model",
     "declare_external_weights",
+    "uncaptured_allocations",
     "replay_kv_budget",
     "record_kv_budget",
     "prepare_profile_run",
@@ -1550,6 +1551,7 @@ def test_save_writes_no_archive_when_a_graph_captured_an_nccl_kernel(
     written, votes = [], []
     hooks._prepare().missed = lambda: None
     fake_rt.write_archive = lambda *args: written.append(args)
+    fake_rt.stop_region = lambda: None
     monkeypatch.setattr(hooks, "_runtime", lambda: fake_rt)
     monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: votes.append(ok) or ok)
     monkeypatch.setattr(vllm_pkg, "graph_ops", graph_ops, raising=False)
@@ -1700,7 +1702,7 @@ def test_marlin_found_after_the_load_starts_every_rank_natively(
     assert agreed == [False] and not api.is_active()
 
 
-# Declared external weights (API 1.5): a window below the region, as a weight
+# Declared external weights: a window below the region, as a weight
 # service with fixed-VA windows maps them (every allocation at the window base
 # plus the offset of its slot in the committed layout).
 EXT = 0x420000000000

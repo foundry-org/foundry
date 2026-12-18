@@ -59,6 +59,9 @@ function(s), the seam ID of the vLLM hook spec, and today's interim stand-in:
 - a model loader that maps weights outside the region at fixed addresses,
   before :func:`after_load_model`: :func:`declare_external_weights` (no seam
   yet; the loader calls it, feature-detected)
+- an allocation no captured graph reads, made at a process-dependent point
+  (an EPLB communicator, an all-to-all backend's agents):
+  :func:`uncaptured_allocations` (c5; ``patches.patch_eplb_communicator``)
 - ``Worker.determine_available_memory``: :func:`replay_kv_budget`,
   :func:`record_kv_budget` (c4; ``patches.patch_determine_available_memory``)
 - start of ``GPUModelRunner.profile_run``: :func:`prepare_profile_run` (e0, as
@@ -468,6 +471,23 @@ def capture_one_breakable(
     return hooks.capture_one_breakable(
         key, capture_fn, pool=pool, model=model, input_addresses=input_addresses
     )
+
+
+@contextlib.contextmanager
+def uncaptured_allocations() -> Iterator[None]:
+    """Around a third-party allocation that no captured graph reads and that
+    happens at a process-dependent point (seam c5: an EPLB communicator's
+    buffers, a UCX / NIXL agent): its memory comes from the driver, outside
+    Foundry's region, so SAVE and LOAD keep the same allocation sequence and
+    the region's cursor does not move. A no-op while Foundry is inactive or
+    its region is not live (before distributed init, after capture)."""
+    if not is_active():
+        yield
+        return
+    from foundry.integration.vllm import runtime as rt
+
+    with rt.uncaptured_allocations():
+        yield
 
 
 def log_init_summary() -> None:

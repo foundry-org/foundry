@@ -198,6 +198,21 @@ CAPTURE_HOOK_SOURCES: dict[str, str] = {
     ),
 }
 
+# Expert-parallel features that Foundry supports only through an interim
+# patch (``patches``, ``patches.ep_patched``), with the sources each patch
+# wraps or relies on. Checked at ``config`` and only for an engine that uses
+# the feature, so a vLLM patch release that changed one of them refuses that
+# feature alone. vLLM's own interface has no seam for them yet (c5, L4): there
+# they stay refused.
+EP_SOURCES: dict[str, dict[str, str]] = {
+    # patches.patch_eplb_communicator (seam c5).
+    "eplb": {
+        "vllm.distributed.eplb.eplb_communicator:create_eplb_communicator": (
+            "1cdb9db5c8206319c4242431a01bb402f21c6ece99d776683b8bf11cb15f1ec6"
+        ),
+    },
+}
+
 # all2all backends of an expert-parallel engine whose buffers Foundry keeps
 # where the captured dispatch / combine kernels expect them: allocated by
 # torch's caching allocator inside the region, at the same offsets on SAVE and
@@ -402,17 +417,40 @@ def allocator_unsupported_reason(environ: Mapping[str, str]) -> str | None:
     return None
 
 
+def ep_feature_unsupported_reason(
+    feature: str, digest: Callable[[str], str] = source_digest
+) -> str | None:
+    """Why the expert-parallel ``feature`` (a key of ``EP_SOURCES``) cannot be
+    persisted in this process, or None: its interim patch must be installed
+    and the sources it covers unchanged."""
+    from foundry.integration.vllm import patches
+
+    if not patches.ep_patched(feature):
+        return (
+            f"Foundry's interim patch for {feature} is not installed (vLLM's own "
+            "--cuda-graph-persistence interface has no hook for it yet)"
+        )
+    changed = changed_sources(EP_SOURCES[feature], digest)
+    if changed:
+        return f"vLLM differs from the source Foundry's {feature} patch covers: {changed}"
+    return None
+
+
 def config_unsupported_reason(
-    vllm_config: Any, environ: Mapping[str, str] = os.environ
+    vllm_config: Any,
+    environ: Mapping[str, str] = os.environ,
+    *,
+    digest: Callable[[str], str] = source_digest,
 ) -> tuple[str, bool] | None:
     """``(reason, quiet)`` when this engine configuration cannot be persisted,
     else None. ``quiet``: there is nothing to persist (no CUDA graphs).
+    ``digest``: source digests of ``EP_SOURCES`` (tests).
 
     The checks read the configuration fields by name, without defaults: a
     vLLM that renamed or dropped one is refused (a check that silently passed
     could persist what cannot be replayed)."""
     try:
-        return _config_unsupported_reason(vllm_config, environ)
+        return _config_unsupported_reason(vllm_config, environ, digest)
     except AttributeError as e:
         return (
             f"this vLLM's configuration lacks a field Foundry's checks read ({e}); "
@@ -421,10 +459,8 @@ def config_unsupported_reason(
 
 
 def _config_unsupported_reason(
-    vllm_config: Any, environ: Mapping[str, str] = os.environ
+    vllm_config: Any, environ: Mapping[str, str], digest: Callable[[str], str]
 ) -> tuple[str, bool] | None:
-    """``(reason, quiet)`` when this engine configuration cannot be persisted,
-    else None. ``quiet``: there is nothing to persist (no CUDA graphs)."""
     model = vllm_config.model_config
     parallel = vllm_config.parallel_config
     cache = vllm_config.cache_config
@@ -479,7 +515,13 @@ def _config_unsupported_reason(
             f"{', '.join(sorted(VALIDATED_ALL2ALL))})"
         ), False
     if parallel.enable_eplb:
-        return "EPLB is not supported yet", False
+        # EPLB's expert maps and load counters are tensors the model allocates
+        # in the region; a rebalance rewrites expert weights and maps in place
+        # (same addresses). Only its communicator allocates at process-dependent
+        # points: built outside the region (patches.patch_eplb_communicator).
+        reason = ep_feature_unsupported_reason("eplb", digest)
+        if reason is not None:
+            return f"EPLB: {reason}", False
     if parallel.enable_dbo or parallel.ubatch_size > 1:
         return (
             "microbatched (DBO / ubatch) CUDA graphs are not persisted yet: drop "
