@@ -493,6 +493,7 @@ def _vllm_config(**changes):
             data_parallel_size=1,
             nnodes=1,
             all2all_backend="allgather_reducescatter",
+            enable_expert_parallel=True,
             enable_eplb=False,
             world_size=2,
             rank=0,
@@ -614,6 +615,10 @@ def test_a_kv_transfer_on_vllm_0_34_gets_its_own_reason():
         ({"compilation_config__mode": 3}, "torch.compile", False),
         ({"cache_config__enable_extensible_kv_cache": True}, "extensible KV", False),
         ({"parallel_config__all2all_backend": "deepep_low_latency"}, "all2all", False),
+        ({"parallel_config__all2all_backend": "deepep_high_throughput"}, "all2all", False),
+        ({"parallel_config__all2all_backend": "flashinfer_nvlink_one_sided"}, "all2all", False),
+        ({"parallel_config__all2all_backend": "deepep_v2"}, "all2all", False),
+        ({"parallel_config__all2all_backend": "mori"}, "all2all", False),
         ({"parallel_config__enable_eplb": True}, "EPLB", False),
         ({"parallel_config__distributed_executor_backend": "ray"}, "executor", False),
         ({"parallel_config__enable_dbo": True}, "DBO", False),
@@ -656,6 +661,14 @@ def test_allocator_settings_foundry_cannot_capture_with_are_refused(environ, fra
 def test_data_parallel_expert_parallel_world_is_accepted():
     dp = _vllm_config(parallel_config__data_parallel_size=8, parallel_config__world_size=1)
     assert support.config_unsupported_reason(dp, environ={}) is None
+
+
+def test_all2all_backend_is_irrelevant_without_expert_parallelism():
+    dense = _vllm_config(
+        parallel_config__all2all_backend="flashinfer_nvlink_one_sided",
+        parallel_config__enable_expert_parallel=False,
+    )
+    assert support.config_unsupported_reason(dense, environ={}) is None
 
 
 def test_multi_node_engine_is_still_refused():

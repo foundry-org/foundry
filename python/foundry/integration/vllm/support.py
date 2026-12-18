@@ -198,8 +198,14 @@ CAPTURE_HOOK_SOURCES: dict[str, str] = {
     ),
 }
 
-# all2all backends whose buffers Foundry does not yet keep at fixed addresses.
-UNSUPPORTED_ALL2ALL = frozenset({"deepep_low_latency", "deepep_high_throughput", "nixl_ep"})
+# all2all backends of an expert-parallel engine whose buffers Foundry keeps
+# where the captured dispatch / combine kernels expect them: allocated by
+# torch's caching allocator inside the region, at the same offsets on SAVE and
+# LOAD. Any other backend is refused: the others allocate through NVSHMEM,
+# NIXL / UCX, CUDA IPC or a driver reserve without an address hint
+# (DeepEP, NIXL EP, FlashInfer NVLink one-sided / two-sided, pplx, mori,
+# ...), at addresses that need a mechanism of their own.
+VALIDATED_ALL2ALL = frozenset({"allgather_reducescatter"})
 
 # Attention backends that need vLLM's warm-up forward: KIMI_K3_KV_BALANCED_MLA
 # raises when a decode shape first runs inside a capture.
@@ -466,8 +472,12 @@ def _config_unsupported_reason(
     # world group then no longer spans the DP ranks the agreement needs.
     if parallel.enable_elastic_ep:
         return "elastic expert parallelism is not supported yet", False
-    if parallel.all2all_backend in UNSUPPORTED_ALL2ALL:
-        return f"all2all backend {parallel.all2all_backend!r} is not supported yet", False
+    a2a = parallel.all2all_backend
+    if parallel.enable_expert_parallel and a2a is not None and a2a not in VALIDATED_ALL2ALL:
+        return (
+            f"all2all backend {a2a!r} is not supported yet (supported: "
+            f"{', '.join(sorted(VALIDATED_ALL2ALL))})"
+        ), False
     if parallel.enable_eplb:
         return "EPLB is not supported yet", False
     if parallel.enable_dbo or parallel.ubatch_size > 1:
