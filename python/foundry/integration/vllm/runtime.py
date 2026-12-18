@@ -184,6 +184,9 @@ def skip_to_scratch_boundary() -> None:
 # LOAD: SAVE's ``archive.json``, read once.
 _points: dict[str, int] = {}
 _kv_budget: dict[str, Any] | None = None
+# SAVE: the declared external weights and the model storages inside them
+# (``foundry.integration.external_weights.record``), None without declarations.
+_external_weights: dict[str, Any] | None = None
 _archive: dict[str, Any] | None = None
 
 
@@ -262,6 +265,7 @@ def write_archive(workspace_dir: str, identity: dict[str, Any], seconds: float) 
     data = {
         "identity": identity,
         "kv_budget": _kv_budget,
+        "external_weights": _external_weights,
         "layout": {"final_alloc_offset": offset, "live_ranges": ranges, "points": _points},
     }
     path = Path(workspace_dir) / ARCHIVE
@@ -299,19 +303,62 @@ def layout_mismatch(point: str) -> str | None:
     return fconfig.layout_mismatch(archived_layout(), point, alloc_offset())
 
 
-def weights_refusal(model: torch.nn.Module) -> str | None:
-    """SAVE and LOAD, after the weight load: why the model's weights rule out
-    persisting its graphs (some lie outside the region), or None."""
-    cfg = get_config()
-    start = cfg.base_addr
-    storages = [
-        (t.untyped_storage().data_ptr(), t.untyped_storage().nbytes())
-        for t in (*model.parameters(), *model.buffers())
-        if t.is_cuda
+def model_storages(model: torch.nn.Module) -> list[tuple[str, int, int]]:
+    """``(tensor name, storage address, storage bytes)`` of every CUDA parameter
+    and buffer of ``model`` (every name of a shared tensor)."""
+    return [
+        (name, t.untyped_storage().data_ptr(), t.untyped_storage().nbytes())
+        for name, t in (
+            *model.named_parameters(remove_duplicate=False),
+            *model.named_buffers(remove_duplicate=False),
+        )
+        if t is not None and t.is_cuda
     ]
-    return fconfig.weights_outside_region_refusal(
-        storages, start, start + parse_size(cfg.region_size)
-    )
+
+
+def weights_refusal(model: torch.nn.Module, declared: list | tuple = ()) -> str | None:
+    """SAVE and LOAD, after the weight load: why the model's weights rule out
+    persisting its graphs, or None (``check_weights``; ``declared``: the
+    process's external weights, ``external_weights.declared()``)."""
+    return check_weights(model_storages(model), declared)
+
+
+def check_weights(storages: list[tuple[str, int, int]], declared: list | tuple = ()) -> str | None:
+    """Every storage must lie in the region or in a declared external window.
+    With declarations, SAVE records them and the storages inside them (in
+    ``archive.json``, ``write_archive``); LOAD refuses unless its own record equals SAVE's
+    (same windows and tokens, every such storage at SAVE's address)."""
+    from foundry.integration import external_weights as ext
+
+    cfg = get_config()
+    region = (cfg.base_addr, cfg.base_addr + parse_size(cfg.region_size))
+    declared = list(declared)
+    reason = ext.declaration_refusal(declared, region)
+    if reason is None:
+        reason = fconfig.weights_outside_region_refusal(
+            [(ptr, nbytes) for _, ptr, nbytes in storages], *region, ext.windows(declared)
+        )
+    if reason is not None:
+        return reason
+    global _external_weights
+    current = ext.record(storages, declared)
+    if cfg.mode == CUDAGraphExtensionMode.SAVE:
+        if declared:
+            _external_weights = current
+            log.info(
+                "[foundry] SAVE: %d model tensors in external weights %s",
+                len(current["storages"]),
+                [d.name for d in declared],
+            )
+        return None
+    reason = ext.mismatch(archived().get("external_weights"), current)
+    if reason is None and declared:
+        log.info(
+            "[foundry] LOAD: external weights %s as on SAVE (%d model tensors at SAVE's addresses)",
+            [d.name for d in declared],
+            len(current["storages"]),
+        )
+    return reason
 
 
 def premap_plan(step: str) -> tuple[list[tuple[int, int]], int, int]:
