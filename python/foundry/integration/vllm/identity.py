@@ -20,6 +20,7 @@ recorded: they can hold paths and secrets.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.metadata
 import json
@@ -72,6 +73,9 @@ RUNTIME_ONLY_VLLM_ENV = (
     "VLLM_PLUGINS",
     "VLLM_PORT",
     "VLLM_RPC_TIMEOUT",
+    # Mounts development routes (e.g. pause / resume) in the API server only;
+    # vLLM leaves it out of its own compile cache key (envs.compile_factors).
+    "VLLM_SERVER_DEV_MODE",
     "VLLM_WORKER_MULTIPROC_METHOD",
 )
 
@@ -109,20 +113,54 @@ _COMPARED = (
     "experimental",
     "world_size",
     "region",
+    "identity_excluded",
+    "external_weights",
 )
+# Parts recorded only when set; an archive without them compares as their default.
+_DEFAULTS = {"identity_excluded": {}, "external_weights": False}
 
 
 def _sha256(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def vllm_config_digest(vllm_config: Any) -> str:
+def _resolve(root: Any, path: str) -> Any:
+    obj = root
+    for part in path.split("."):
+        obj = getattr(obj, part, None)
+        if obj is None:
+            return None
+    return obj
+
+
+@contextlib.contextmanager
+def _fields_left_out(vllm_config: Any, excluded: tuple[tuple[str, str], ...]):
+    """``vllm_config`` with each ``(object path, field)`` of ``excluded`` set to
+    None for the duration (restored after)."""
+    saved = []
+    try:
+        for path, name in excluded:
+            owner = _resolve(vllm_config, path)
+            if owner is None or not hasattr(owner, name):
+                continue
+            saved.append((owner, name, getattr(owner, name)))
+            object.__setattr__(owner, name, None)
+        yield
+    finally:
+        for owner, name, value in reversed(saved):
+            object.__setattr__(owner, name, value)
+
+
+def vllm_config_digest(vllm_config: Any, excluded: tuple[tuple[str, str], ...] = ()) -> str:
     """sha256 of vLLM's compile factors and ``EXTRA_CONFIG_FACTORS``.
 
     ``compile_factors`` already leaves out the rank, ports and other launch
     details, so the digest is the same on every rank of one engine.
+    ``excluded``: ``(object path, field)`` pairs left out as well (the TOML's
+    ``[identity] excluded_fields``).
     """
-    factors = vllm_config.compile_factors()
+    with _fields_left_out(vllm_config, excluded):
+        factors = vllm_config.compile_factors()
     extra = {
         f"{owner}.{name}": getattr(getattr(vllm_config, owner, None), name, None)
         for owner, name in EXTRA_CONFIG_FACTORS
@@ -130,15 +168,15 @@ def vllm_config_digest(vllm_config: Any) -> str:
     return _sha256({"compile_factors": factors, "extra": extra})
 
 
-def vllm_env_digest(environ: Mapping[str, str]) -> str:
+def vllm_env_digest(environ: Mapping[str, str], excluded: tuple[str, ...] = ()) -> str:
     """sha256 of the ``VLLM_*`` variables that can change the graphs (many of
-    vLLM's switches are environment variables)."""
+    vLLM's switches are environment variables). ``excluded``: more runtime-only
+    names (prefixes), the TOML's ``[identity] excluded_env``."""
+    skip = RUNTIME_ONLY_VLLM_ENV + tuple(excluded)
     described = sorted(
         (name, value)
         for name, value in environ.items()
-        if name.startswith("VLLM_")
-        and not name.startswith(RUNTIME_ONLY_VLLM_ENV)
-        and not _ADDRESS_ENV.search(name)
+        if name.startswith("VLLM_") and not name.startswith(skip) and not _ADDRESS_ENV.search(name)
     )
     return _sha256(described)
 
@@ -191,11 +229,15 @@ def compute_identity(
     world_size: int,
     api_version: tuple[int, int],
     region: Mapping[str, Any],
+    identity_excluded: Mapping[str, list[str]] | None = None,
+    external_weights: bool = False,
 ) -> dict[str, Any]:
     """``region``: Foundry's allocation region (base address and sizes). The
     graphs hold absolute addresses inside it, so a LOAD with another region
-    cannot use the archive; the layout checks compare offsets and cannot tell."""
-    return {
+    cannot use the archive; the layout checks compare offsets and cannot tell.
+    ``identity_excluded`` (the TOML's ``[identity]``) and ``external_weights``
+    (``accept_external_weights``) are recorded only when set."""
+    out = {
         "format": ARCHIVE_FORMAT,
         "integration_api": list(api_version),
         "hardware": dict(hardware),
@@ -206,13 +248,20 @@ def compute_identity(
         "world_size": world_size,
         "region": dict(region),
     }
+    if identity_excluded:
+        out["identity_excluded"] = {k: list(v) for k, v in identity_excluded.items()}
+    if external_weights:
+        out["external_weights"] = True
+    return out
 
 
 def mismatch(recorded: Mapping[str, Any], current: Mapping[str, Any]) -> str | None:
     """The first part of ``current`` that differs from the recorded identity."""
     for key in _COMPARED:
-        if recorded.get(key) != current[key]:
-            return f"{key} differs: archive {recorded.get(key)!r}, this engine {current[key]!r}"
+        default = _DEFAULTS.get(key)
+        archived, here = recorded.get(key, default), current.get(key, default)
+        if archived != here:
+            return f"{key} differs: archive {archived!r}, this engine {here!r}"
     return None
 
 

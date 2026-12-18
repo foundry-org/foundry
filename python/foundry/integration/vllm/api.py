@@ -128,6 +128,16 @@ def activate(*, mode: str | None, config_path: str) -> bool:
     cfg = load_graph_extension_config(config_path, mode=mode)
     if cfg.mode == CUDAGraphExtensionMode.NONE:
         return False
+    if cfg.identity.recorded():
+        logger.warning(
+            "[foundry] left out of the archive identity (TOML [identity]): %s",
+            cfg.identity.recorded(),
+        )
+    if cfg.accept_external_weights:
+        logger.warning(
+            "[foundry] accept_external_weights: weights declared outside the region at "
+            "fixed addresses are persisted (api.declare_external_weights)"
+        )
     if cfg.experimental.enabled():
         logger.warning(
             "[foundry] EXPERIMENTAL lean switches on: %s", ", ".join(cfg.experimental.enabled())

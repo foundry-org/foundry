@@ -110,8 +110,12 @@ def before_distributed_init(vllm_config: Any) -> None:
     _uses_nvshmem = getattr(parallel, "enable_expert_parallel", True) and (
         getattr(parallel, "all2all_backend", None) in support.NVSHMEM_ALL2ALL
     )
+    excluded = cfg.identity
     try:
-        config_digest = identity.vllm_config_digest(vllm_config)
+        if excluded.excluded_fields:
+            config_digest = identity.vllm_config_digest(vllm_config, excluded.fields())
+        else:
+            config_digest = identity.vllm_config_digest(vllm_config)
     except (TypeError, ValueError) as e:
         raise Unsupported("config", f"the vLLM config cannot be fingerprinted: {e}") from e
 
@@ -135,13 +139,19 @@ def before_distributed_init(vllm_config: Any) -> None:
     ranks = fconfig.engine_ranks(parallel)
     _identity = identity.compute_identity(
         config_digest=config_digest,
-        env_digest=identity.vllm_env_digest(os.environ),
+        env_digest=(
+            identity.vllm_env_digest(os.environ, tuple(excluded.excluded_env))
+            if excluded.excluded_env
+            else identity.vllm_env_digest(os.environ)
+        ),
         hardware=identity.describe_device(),
         software=identity.software_versions(),
         experimental=cfg.experimental.enabled(),
         world_size=len(ranks),
         api_version=INTEGRATION_API_VERSION,
         region=fconfig.region_identity(cfg),
+        identity_excluded=excluded.recorded(),
+        external_weights=cfg.accept_external_weights,
     )
     if cfg.workspace_root is None:
         cfg.workspace_root = fconfig.default_workspace_root(_vllm_cache_root(), _identity)
@@ -295,7 +305,14 @@ def after_load_model(model: Any = None) -> None:
     else:
         from foundry.integration import external_weights
 
-        reason = rt.weights_refusal(model, external_weights.declared())
+        declared = external_weights.declared()
+        if declared and not get_config().accept_external_weights:
+            reason = (
+                f"external weights {[d.name for d in declared]} were declared, but the TOML "
+                "does not set accept_external_weights = true"
+            )
+        else:
+            reason = rt.weights_refusal(model, declared)
     if reason is None:
         reason = _ep_buffer_refusal
     if reason is None and mode == CUDAGraphExtensionMode.LOAD:

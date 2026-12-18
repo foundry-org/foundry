@@ -454,3 +454,120 @@ def test_flashinfer_one_sided_reserve_elsewhere_raises_and_frees(tmp_path, monke
     with pytest.raises(RuntimeError, match="window is taken"):
         manager().initialize()
     assert reserves[-1][0] == "free"
+
+
+# ---------------------------------------------------------------------------
+# Identity: launch details an expert-parallel deployment varies per start
+# ---------------------------------------------------------------------------
+
+
+def _placement_config(path):
+    eplb = SimpleNamespace(num_redundant_experts=19, initial_placement=path)
+    ns = _ep_config(enable_eplb=True)
+    ns.parallel_config.eplb_config = eplb
+    ns.compile_factors = lambda: {"eplb": dict(vars(ns.parallel_config.eplb_config))}
+    return ns
+
+
+def test_identity_table_leaves_an_eplb_placement_file_out_of_the_config_digest():
+    from foundry.integration.vllm import identity
+
+    ident = config.CUDAGraphExtensionConfig.from_mapping(
+        {"identity": {"excluded_fields": ["parallel_config.eplb_config.initial_placement"]}}
+    ).identity
+    a, b = _placement_config("/run/a/placement.json"), _placement_config("/run/b/placement.json")
+    assert identity.vllm_config_digest(a) != identity.vllm_config_digest(b)
+    assert identity.vllm_config_digest(a, ident.fields()) == identity.vllm_config_digest(
+        b, ident.fields()
+    )
+    # The field is back afterwards, and other EPLB settings still count.
+    assert a.parallel_config.eplb_config.initial_placement == "/run/a/placement.json"
+    b.parallel_config.eplb_config.num_redundant_experts = 37
+    assert identity.vllm_config_digest(a, ident.fields()) != identity.vllm_config_digest(
+        b, ident.fields()
+    )
+
+
+def test_identity_records_its_exclusions_and_compares_them():
+    from foundry.integration.vllm import identity
+
+    base = dict(
+        config_digest="c" * 64,
+        env_digest="e" * 64,
+        hardware={},
+        software={},
+        experimental=[],
+        world_size=8,
+        api_version=api.INTEGRATION_API_VERSION,
+        region={"base_addr": "0x600000000000"},
+    )
+    plain = identity.compute_identity(**base)
+    assert "identity_excluded" not in plain and "external_weights" not in plain
+    excl = {"fields": ["parallel_config.eplb_config.initial_placement"]}
+    wide = identity.compute_identity(**base, identity_excluded=excl, external_weights=True)
+    assert wide["identity_excluded"] == excl and wide["external_weights"] is True
+    assert identity.mismatch(plain, plain) is None and identity.mismatch(wide, wide) is None
+    assert "identity_excluded differs" in identity.mismatch(plain, wide)
+    only_ext = identity.compute_identity(**base, external_weights=True)
+    assert "external_weights differs" in identity.mismatch(plain, only_ext)
+
+
+def test_server_dev_mode_and_declared_env_names_are_left_out_of_the_env_digest():
+    from foundry.integration.vllm import identity
+
+    base = {"VLLM_USE_DEEP_GEMM": "1"}
+    dev = {**base, "VLLM_SERVER_DEV_MODE": "1"}
+    assert identity.vllm_env_digest(base) == identity.vllm_env_digest(dev)
+    mine = {**base, "VLLM_MY_LAUNCH_SWITCH": "on"}
+    assert identity.vllm_env_digest(base) != identity.vllm_env_digest(mine)
+    assert identity.vllm_env_digest(base, ("VLLM_MY_LAUNCH",)) == identity.vllm_env_digest(
+        mine, ("VLLM_MY_LAUNCH",)
+    )
+
+
+@pytest.mark.parametrize(
+    "data, fragment",
+    [
+        ({"identity": {"excluded_fields": "x.y"}}, "list of names"),
+        ({"identity": {"excluded_fields": ["placement"]}}, "'<config object>.<field>'"),
+        ({"identity": {"excluded_env": ["PATH"]}}, "not VLLM_*"),
+        ({"identity": {"exclude": []}}, "unknown keys in [identity]"),
+        ({"accept_external_weights": "yes"}, "true or false"),
+    ],
+)
+def test_identity_and_external_weights_keys_are_checked(data, fragment):
+    with pytest.raises(ValueError) as exc:
+        config.CUDAGraphExtensionConfig.from_mapping(data)
+    assert fragment in str(exc.value)
+
+
+def test_identity_exclusions_reach_the_engine_identity(monkeypatch, tmp_path):
+    from foundry.integration.vllm import identity
+
+    path = tmp_path / "foundry.toml"
+    path.write_text(
+        'mode = "save"\nhook_library_path = "/opt/foundry/libcuda_hook.so"\n'
+        "accept_external_weights = true\n"
+        '[identity]\nexcluded_fields = ["parallel_config.eplb_config.initial_placement"]\n'
+        'excluded_env = ["VLLM_MY_LAUNCH_SWITCH"]\n'
+    )
+    assert api.activate(mode=None, config_path=str(path))
+    monkeypatch.setattr(patches, "_EP_PATCHED", {"eplb"})
+    monkeypatch.setattr(support, "source_digest", _pinned)
+    monkeypatch.setattr(support, "config_unsupported_reason", lambda c: None)
+    monkeypatch.setattr(support, "hook_preloaded", lambda: True)
+    monkeypatch.setattr(identity, "describe_device", lambda: {})
+    monkeypatch.setattr(identity, "software_versions", lambda: {})
+    monkeypatch.setattr(config, "save_target_refusal", lambda d: None)
+    from foundry.integration.vllm import runtime as rt
+
+    monkeypatch.setattr(rt, "setup_graph_extension", lambda p: None)
+    digests = []
+    for placement in ("/a.json", "/b.json"):
+        monkeypatch.setenv("VLLM_MY_LAUNCH_SWITCH", placement)
+        config.get_config().workspace_root = str(tmp_path / "archive")
+        hooks.before_distributed_init(_placement_config(placement))
+        digests.append(dict(hooks._identity))
+    assert digests[0] == digests[1]
+    assert digests[0]["identity_excluded"]["env"] == ["VLLM_MY_LAUNCH_SWITCH"]
+    assert digests[0]["external_weights"] is True

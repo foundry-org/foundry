@@ -975,14 +975,14 @@ def fake_rt(monkeypatch):
     return rt
 
 
-def _activate_mode(tmp_path, mode):
-    api.activate(mode=mode, config_path=_toml(tmp_path, ""))
+def _activate_mode(tmp_path, mode, toml=""):
+    api.activate(mode=mode, config_path=_toml(tmp_path, toml))
     config.get_config().workspace_dir = str(tmp_path)
 
 
-def _load_at(tmp_path, rt, budget=40 * GIB):
+def _load_at(tmp_path, rt, budget=40 * GIB, toml=""):
     (tmp_path / hooks.KV_CACHE_BUDGET).write_text(json.dumps({"available_bytes": budget}))
-    _activate_mode(tmp_path, "load")
+    _activate_mode(tmp_path, "load", toml)
     rt.layout = LAYOUT
 
 
@@ -1130,6 +1130,8 @@ def test_after_load_model_is_a_no_op_when_inactive(tmp_path, fake_rt, monkeypatc
 # plus the offset of its slot in the committed layout).
 EXT = 0x420000000000
 EXT_RANGES = [(EXT, 512 * GIB)]
+# The engine's TOML opts in to declared external weights.
+ACCEPT = "accept_external_weights = true\n"
 
 
 def _external_storages(fake_rt, shift=0):
@@ -1148,8 +1150,8 @@ def _archive_external(tmp_path, token="layout-a"):
     )
 
 
-def _load_external(tmp_path, fake_rt, token="layout-a", shift=0, declare=True):
-    _load_at(tmp_path, fake_rt)
+def _load_external(tmp_path, fake_rt, token="layout-a", shift=0, declare=True, toml=ACCEPT):
+    _load_at(tmp_path, fake_rt, toml=toml)
     fake_rt.cursor = 1 * GIB
     api.before_load_model()
     fake_rt.cursor = 101 * GIB
@@ -1160,7 +1162,7 @@ def _load_external(tmp_path, fake_rt, token="layout-a", shift=0, declare=True):
 
 
 def test_save_records_declared_external_weights(tmp_path, fake_rt):
-    _activate_mode(tmp_path, "save")
+    _activate_mode(tmp_path, "save", ACCEPT)
     _external_storages(fake_rt)
     api.declare_external_weights("gms:weights", EXT_RANGES, "layout-a")
     fake_rt.cursor = 101 * GIB
@@ -1173,6 +1175,19 @@ def test_save_records_declared_external_weights(tmp_path, fake_rt):
     ]
     # Only the tensors inside the window; the one in the region is Foundry's.
     assert rec["storages"] == {"t0": [EXT, 4 * GIB], "t1": [EXT + 2 * GIB, GIB]}
+
+
+def test_declared_external_weights_need_the_toml_opt_in(tmp_path, fake_rt, monkeypatch):
+    reasons = []
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: reasons.append(ok) or ok)
+    _activate_mode(tmp_path, "save")
+    _external_storages(fake_rt)
+    api.declare_external_weights("gms:weights", EXT_RANGES, "layout-a")
+    fake_rt.cursor = 101 * GIB
+    api.after_load_model(MODEL)
+    # The one weights_loaded agreement, with this rank's refusal in it.
+    assert reasons == [False] and not api.is_active()
+    assert hooks._fallback_step == "weights_loaded"
 
 
 def test_save_without_declarations_writes_no_record(tmp_path, fake_rt):
@@ -1192,7 +1207,7 @@ def test_load_restores_when_external_weights_are_where_save_had_them(tmp_path, f
 
 
 def test_save_then_load_round_trip(tmp_path, fake_rt):
-    _activate_mode(tmp_path, "save")
+    _activate_mode(tmp_path, "save", ACCEPT)
     _external_storages(fake_rt)
     api.declare_external_weights("gms:weights", EXT_RANGES, "layout-a")
     fake_rt.cursor = 101 * GIB
