@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import os
 import time
 
 log = logging.getLogger("vllm.foundry.patches")
@@ -50,6 +51,8 @@ def install() -> None:
     patch_full_capture()
     patch_eplb_communicator()
     patch_deepep_low_latency()
+    patch_nixl_ep()
+    patch_fi_one_sided()
     _INSTALLED = True
     log.info("[foundry] interim vLLM patches installed")
 
@@ -421,3 +424,122 @@ def patch_deepep_low_latency() -> None:
 
     DeepEPLLAll2AllManager._make_all2all_kwargs = patched
     _EP_PATCHED.add("deepep_low_latency")
+
+
+def patch_nixl_ep() -> None:
+    """Replaced by: seam c5 around NIXL EP's buffer init, plus NIXL EP's own
+    fixed-VA window (``NIXL_EP_VA_BASE``, a NIXL EP built with it).
+
+    vLLM builds one NIXL EP buffer while it constructs the MoE layers: NIXL /
+    UCX agents, registrations and peer mappings at process-dependent points,
+    so it is built outside the region. The buffers the captured kernels use
+    come from NIXL EP's window, at the same addresses on SAVE and LOAD:
+    checked here (its regions start on 2 GiB boundaries, the RDMA buffer
+    second). A NIXL EP that did not use the window is a refusal at
+    ``weights_loaded`` (every rank starts natively), not an error."""
+    from vllm.distributed.device_communicators.all2all import NixlEPAll2AllManager
+
+    from foundry.integration.vllm import api, hooks
+
+    cls = NixlEPAll2AllManager
+    orig = cls._init_buffer
+
+    @functools.wraps(orig)
+    def patched(self, *args, **kwargs):
+        if not api.is_active():
+            return orig(self, *args, **kwargs)
+        import torch
+
+        base = int(os.environ["NIXL_EP_VA_BASE"], 0)  # support.fixed_va_window_refusal
+        t = time.perf_counter()
+        with api.uncaptured_allocations():
+            out = orig(self, *args, **kwargs)
+        state = cls._buffer
+        rdma = state.buffer.get_local_buffer_tensor(
+            dtype=torch.int8, use_rdma_buffer=True
+        ).data_ptr()
+        want = base + (2 << 30)
+        if rdma != want:
+            hooks.refuse_ep_buffer(
+                f"NIXL EP's RDMA buffer is at {rdma:#x}, not {want:#x} in its fixed-VA window "
+                "(a NIXL EP without the window, or not first on the path)"
+            )
+        else:
+            log.info(
+                "[foundry] NIXL EP buffer (RDMA at %#x) built outside the region in %.3f s",
+                rdma,
+                time.perf_counter() - t,
+            )
+        return out
+
+    cls._init_buffer = patched
+    _EP_PATCHED.add("nixl_ep")
+
+
+def _fixed_va_reserve(mnnvl, base: int):
+    """FlashInfer's ``MnnvlMemory.new_mnnvl_memory_address``, reserving at
+    ``base`` exactly (FlashInfer 0.7.3 passes no address hint)."""
+    M = mnnvl.MnnvlMemory
+    cuda, check = mnnvl.cuda, mnnvl.checkCudaErrors
+
+    def new_mnnvl_memory_address(mapping, size):
+        page = M.fabric_page_size
+        stride = (size + page - 1) // page * page
+        total = stride * M.get_comm(mapping).Get_size()
+        ptr = int(check(cuda.cuMemAddressReserve(total, page, base, 0)))
+        if ptr != base:
+            check(cuda.cuMemAddressFree(cuda.CUdeviceptr(ptr), total))
+            raise RuntimeError(
+                f"[foundry] FlashInfer MNNVL workspace: the reserve of {total} B at {base:#x} "
+                f"returned {ptr:#x} (the window is taken)"
+            )
+        M.current_start_address, M.current_rank_stride, M.current_mem_offset = ptr, stride, 0
+
+    return new_mnnvl_memory_address
+
+
+def patch_fi_one_sided() -> None:
+    """Replaced by: seam c5 around the manager's ``initialize`` plus a
+    fixed-VA option in FlashInfer's MNNVL memory (``FI_MNNVL_VA_BASE``).
+
+    FlashInfer's NVLink one-sided all-to-all reserves its workspace (world
+    size x stride, fabric memory mapped on every peer) without an address
+    hint, and the captured dispatch / combine kernels hold workspace
+    pointers. Under Foundry the reserve is pinned at ``FI_MNNVL_VA_BASE`` and
+    built outside the region on SAVE and LOAD. A workspace elsewhere is a
+    refusal (before the weights are checked) or an error (after)."""
+    from vllm.distributed.device_communicators.all2all import FlashInferNVLinkOneSidedManager
+
+    from foundry.integration.vllm import api, hooks
+
+    cls = FlashInferNVLinkOneSidedManager
+    orig = cls.initialize
+
+    @functools.wraps(orig)
+    def patched(self, *args, **kwargs):
+        if not api.is_active():
+            return orig(self, *args, **kwargs)
+        from flashinfer.comm import mnnvl
+
+        base = int(os.environ["FI_MNNVL_VA_BASE"], 0)  # support.fixed_va_window_refusal
+        mnnvl.MnnvlMemory.new_mnnvl_memory_address = staticmethod(_fixed_va_reserve(mnnvl, base))
+        t = time.perf_counter()
+        with api.uncaptured_allocations():
+            out = orig(self, *args, **kwargs)
+        ws = self.get_communication().workspace
+        if ws.data_ptr() != base:
+            hooks.refuse_ep_buffer(
+                f"FlashInfer's one-sided workspace is at {ws.data_ptr():#x}, not {base:#x}"
+            )
+        else:
+            log.info(
+                "[foundry] FlashInfer one-sided workspace (%d ranks, at %#x) built outside the "
+                "region in %.3f s",
+                ws.shape[0],
+                base,
+                time.perf_counter() - t,
+            )
+        return out
+
+    cls.initialize = patched
+    _EP_PATCHED.add("flashinfer_nvlink_one_sided")

@@ -150,6 +150,18 @@ EP_SOURCES: dict[str, dict[str, str]] = {
             "1cdb9db5c8206319c4242431a01bb402f21c6ece99d776683b8bf11cb15f1ec6"
         ),
     },
+    # patches.patch_nixl_ep (seams c5 and L4).
+    "nixl_ep": {
+        f"{_ALL2ALL}:NixlEPAll2AllManager._init_buffer": (
+            "407ee927d08216d1251a4ab9945d9a1d53bed768382a5b990eb86a46751d33c7"
+        ),
+    },
+    # patches.patch_fi_one_sided (seams c5 and L4).
+    "flashinfer_nvlink_one_sided": {
+        f"{_ALL2ALL}:FlashInferNVLinkOneSidedManager.initialize": (
+            "6eb004e4c5f9f281140db52104e11b2dd99f6f6a8b0ffbf0905412d2a8818ee3"
+        ),
+    },
     # patches.patch_deepep_low_latency (seam L4).
     "deepep_low_latency": {
         f"{_ALL2ALL}:DeepEPLLAll2AllManager._make_all2all_kwargs": (
@@ -161,7 +173,15 @@ EP_SOURCES: dict[str, dict[str, str]] = {
 # all2all backends whose buffers an interim patch keeps where the archived
 # graphs expect them (``EP_SOURCES``): accepted with the patch, refused
 # without it (vLLM's own interface, a changed source).
-PATCHED_ALL2ALL = frozenset({"deepep_low_latency"})
+PATCHED_ALL2ALL = frozenset({"deepep_low_latency", "nixl_ep", "flashinfer_nvlink_one_sided"})
+# all2all backends whose captured kernels hold addresses in a window the
+# backend reserves at a fixed address given by an environment variable
+# (``patches.patch_nixl_ep``, ``patch_fi_one_sided``): refused without it, or
+# when it lies inside Foundry's region.
+FIXED_VA_ALL2ALL = {
+    "nixl_ep": "NIXL_EP_VA_BASE",
+    "flashinfer_nvlink_one_sided": "FI_MNNVL_VA_BASE",
+}
 # all2all backends that allocate through NVSHMEM: a LOAD binds NVSHMEM's
 # device state into the restored CUDA modules once the backend brought
 # NVSHMEM up (``hooks.after_load_model``).
@@ -358,6 +378,34 @@ def ep_feature_unsupported_reason(
     return None
 
 
+def fixed_va_window_refusal(backend: str, environ: Mapping[str, str]) -> str | None:
+    """Why ``backend``'s fixed-VA window (``FIXED_VA_ALL2ALL``) is unusable, or
+    None (also for a backend without one)."""
+    var = FIXED_VA_ALL2ALL.get(backend)
+    if var is None:
+        return None
+    value = environ.get(var, "")
+    if not value:
+        return (
+            f"its buffers need a fixed-VA window outside Foundry's region: set {var} "
+            "(the same on SAVE and LOAD)"
+        )
+    try:
+        base = int(value, 0)
+    except ValueError:
+        return f"{var}={value!r} is not an address"
+    from foundry.integration.vllm.config import get_config
+
+    cfg = get_config()
+    if cfg is not None:
+        from foundry.allocation_region import parse_size
+
+        start, end = cfg.base_addr, cfg.base_addr + parse_size(cfg.region_size)
+        if start <= base < end:
+            return f"{var}={value} lies inside Foundry's region [{start:#x}, {end:#x})"
+    return None
+
+
 def config_unsupported_reason(
     vllm_config: Any,
     environ: Mapping[str, str] = os.environ,
@@ -425,7 +473,7 @@ def config_unsupported_reason(
                 f"all2all backend {a2a!r} is not supported yet (supported: "
                 f"{', '.join(sorted(VALIDATED_ALL2ALL | PATCHED_ALL2ALL))})"
             ), False
-        reason = ep_feature_unsupported_reason(a2a, digest)
+        reason = ep_feature_unsupported_reason(a2a, digest) or fixed_va_window_refusal(a2a, environ)
         if reason is not None:
             return f"all2all backend {a2a!r}: {reason}", False
     if getattr(parallel, "enable_eplb", False):

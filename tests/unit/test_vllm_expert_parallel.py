@@ -23,6 +23,8 @@ def _fresh(monkeypatch):
     monkeypatch.setattr(hooks, "_fallback_step", None)
     monkeypatch.setattr(patches, "_EP_PATCHED", set())
     monkeypatch.setattr(hooks, "_uses_nvshmem", False)
+    monkeypatch.setattr(hooks, "_ep_buffer_refusal", None)
+    monkeypatch.setattr(hooks, "_weights_checked", False)
 
 
 def _ep_config(**parallel):
@@ -183,14 +185,36 @@ def _activate(tmp_path, mode):
     assert api.activate(mode=None, config_path=str(path))
 
 
-@pytest.mark.parametrize("backend", ["deepep_low_latency"])
+WINDOWS = {"NIXL_EP_VA_BASE": "0x500000000000", "FI_MNNVL_VA_BASE": "0x510000000000"}
+
+
+@pytest.mark.parametrize(
+    "backend", ["deepep_low_latency", "nixl_ep", "flashinfer_nvlink_one_sided"]
+)
 def test_patched_all2all_is_accepted_only_with_its_patch(monkeypatch, backend):
-    reason, _ = _refusal(_ep_config(all2all_backend=backend))
+    reason, _ = _refusal(_ep_config(all2all_backend=backend), WINDOWS)
     assert backend in reason and "not installed" in reason
     monkeypatch.setattr(patches, "_EP_PATCHED", {backend})
-    assert _refusal(_ep_config(all2all_backend=backend)) is None
-    reason, _ = _refusal(_ep_config(all2all_backend=backend), digest=lambda t: "0" * 64)
+    assert _refusal(_ep_config(all2all_backend=backend), WINDOWS) is None
+    reason, _ = _refusal(_ep_config(all2all_backend=backend), WINDOWS, digest=lambda t: "0" * 64)
     assert "differs" in reason
+
+
+@pytest.mark.parametrize(
+    "backend, var",
+    [("nixl_ep", "NIXL_EP_VA_BASE"), ("flashinfer_nvlink_one_sided", "FI_MNNVL_VA_BASE")],
+)
+def test_fixed_va_all2all_needs_a_window_outside_the_region(tmp_path, monkeypatch, backend, var):
+    monkeypatch.setattr(patches, "_EP_PATCHED", {backend})
+    cfg = _ep_config(all2all_backend=backend)
+    reason, _ = _refusal(cfg, {"PATH": "/bin"})
+    assert var in reason and "fixed-VA window" in reason
+    reason, _ = _refusal(cfg, {var: "somewhere"})
+    assert "not an address" in reason
+    _activate(tmp_path, "save")  # region at the default 0x600000000000
+    reason, _ = _refusal(cfg, {var: "0x600000100000"})
+    assert "inside Foundry's region" in reason
+    assert _refusal(cfg, {var: "0x500000000000"}) is None
 
 
 def test_deepep_high_throughput_stays_refused(monkeypatch):
@@ -301,3 +325,132 @@ def test_before_distributed_init_notes_an_nvshmem_all2all(monkeypatch):
     with pytest.raises(api.Unsupported) as exc:
         hooks.before_distributed_init(cfg)
     assert exc.value.step == "process" and hooks._uses_nvshmem is True
+
+
+# ---------------------------------------------------------------------------
+# All-to-all: NIXL EP and FlashInfer one-sided (fixed-VA windows)
+# ---------------------------------------------------------------------------
+
+
+def _fake_all2all_module(monkeypatch, **classes):
+    for name in ("vllm", "vllm.distributed", "vllm.distributed.device_communicators"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    a2a = types.ModuleType("vllm.distributed.device_communicators.all2all")
+    for k, v in classes.items():
+        setattr(a2a, k, v)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.device_communicators.all2all", a2a)
+
+
+def _fake_nixl(monkeypatch, rdma_addr):
+    class _T:
+        def data_ptr(self):
+            return rdma_addr
+
+    class Manager:
+        _buffer = None
+
+        def _init_buffer(self):
+            Manager._buffer = SimpleNamespace(
+                buffer=SimpleNamespace(get_local_buffer_tensor=lambda **k: _T())
+            )
+            return "buffer"
+
+    _fake_all2all_module(monkeypatch, NixlEPAll2AllManager=Manager)
+    return Manager
+
+
+@pytest.mark.parametrize("good", [True, False])
+def test_nixl_ep_buffer_outside_its_window_is_a_refusal_at_weights_loaded(
+    tmp_path, monkeypatch, good
+):
+    from foundry.integration.vllm import runtime as rt
+
+    base = 0x500000000000
+    monkeypatch.setenv("NIXL_EP_VA_BASE", hex(base))
+    manager = _fake_nixl(monkeypatch, base + (2 << 30) if good else 0x7F0000000000)
+    paused = []
+    monkeypatch.setattr(rt, "_region_live", True)
+    monkeypatch.setattr(rt.fops, "stop_allocation_region", lambda: paused.append("stop"))
+    monkeypatch.setattr(rt.fops, "resume_allocation_region", lambda: paused.append("resume"))
+    patches.patch_nixl_ep()
+    _activate(tmp_path, "load")
+    assert manager()._init_buffer() == "buffer"
+    assert paused == ["stop", "resume"]  # built outside the region
+    assert (hooks._ep_buffer_refusal is None) is good
+    # The refusal joins the weights_loaded agreement: every rank falls back.
+    votes = []
+    monkeypatch.setattr(hooks, "_runtime", lambda: _Rt())
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: votes.append(ok) or ok)
+    monkeypatch.setattr(support, "hook_preloaded", lambda: False)
+    hooks.after_load_model(object())
+    assert votes == [good] and api.is_active() is good
+
+
+def test_an_all2all_buffer_moved_after_the_weight_check_is_an_error(tmp_path, monkeypatch):
+    _activate(tmp_path, "load")
+    monkeypatch.setattr(hooks, "_weights_checked", True)
+    with pytest.raises(RuntimeError, match="workspace"):
+        hooks.refuse_ep_buffer("FlashInfer's one-sided workspace is at 0x1, not 0x2")
+
+
+def _fake_fi(monkeypatch, returned):
+    reserves = []
+
+    class MnnvlMemory:
+        fabric_page_size = 1 << 29
+
+        @staticmethod
+        def get_comm(mapping):
+            return SimpleNamespace(Get_size=lambda: 4)
+
+    cuda = SimpleNamespace(
+        cuMemAddressReserve=lambda total, page, base, flags: (
+            reserves.append((total, page, base)) or returned
+        ),
+        cuMemAddressFree=lambda ptr, total: reserves.append(("free", total)),
+        CUdeviceptr=int,
+    )
+    mnnvl = types.ModuleType("flashinfer.comm.mnnvl")
+    mnnvl.MnnvlMemory, mnnvl.cuda, mnnvl.checkCudaErrors = MnnvlMemory, cuda, lambda r: r
+    comm = types.ModuleType("flashinfer.comm")
+    comm.mnnvl = mnnvl
+    monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
+    monkeypatch.setitem(sys.modules, "flashinfer.comm", comm)
+    monkeypatch.setitem(sys.modules, "flashinfer.comm.mnnvl", mnnvl)
+
+    class Manager:
+        def initialize(self):
+            MnnvlMemory.new_mnnvl_memory_address(None, 3 << 28)
+            self.ws = SimpleNamespace(
+                data_ptr=lambda: MnnvlMemory.current_start_address, shape=(4,)
+            )
+            return "ok"
+
+        def get_communication(self):
+            return SimpleNamespace(workspace=self.ws)
+
+    _fake_all2all_module(monkeypatch, FlashInferNVLinkOneSidedManager=Manager)
+    return Manager, MnnvlMemory, reserves
+
+
+def test_flashinfer_one_sided_workspace_is_reserved_at_its_window(tmp_path, monkeypatch):
+    base = 0x510000000000
+    monkeypatch.setenv("FI_MNNVL_VA_BASE", hex(base))
+    manager, mem, reserves = _fake_fi(monkeypatch, base)
+    patches.patch_fi_one_sided()
+    _activate(tmp_path, "save")
+    assert manager().initialize() == "ok"
+    # 4 ranks x (768 MiB rounded up to 512 MiB fabric pages), at the window exactly.
+    assert reserves == [(4 * (1 << 29) * 2, 1 << 29, base)]
+    assert mem.current_start_address == base and hooks._ep_buffer_refusal is None
+
+
+def test_flashinfer_one_sided_reserve_elsewhere_raises_and_frees(tmp_path, monkeypatch):
+    base = 0x510000000000
+    monkeypatch.setenv("FI_MNNVL_VA_BASE", hex(base))
+    manager, _mem, reserves = _fake_fi(monkeypatch, 0x7F0000000000)
+    patches.patch_fi_one_sided()
+    _activate(tmp_path, "save")
+    with pytest.raises(RuntimeError, match="window is taken"):
+        manager().initialize()
+    assert reserves[-1][0] == "free"
