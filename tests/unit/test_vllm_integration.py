@@ -591,13 +591,28 @@ def test_a_config_field_this_vllm_lacks_is_a_refusal(section, field):
     assert field in reason and quiet is False
 
 
+def test_a_kv_transfer_on_vllm_0_34_gets_its_own_reason():
+    """vLLM 0.34.0 has no compilation_config.cuda_graph_persistence (only vLLM's own
+    interface does): a KV transfer there is refused for what it is, not for a missing field."""
+    transfer = SimpleNamespace(
+        kv_connector="NixlConnector",
+        kv_connector_module_path=None,
+        kv_role="kv_producer",
+        kv_buffer_device="cuda",
+        kv_connector_extra_config={},
+    )
+    vllm_config = _vllm_config()
+    vllm_config.kv_transfer_config = transfer
+    reason, quiet = support.config_unsupported_reason(vllm_config, environ={})
+    assert "KV transfer requires native persistence" in reason and quiet is False
+
+
 @pytest.mark.parametrize(
     "change, fragment, quiet",
     [
         ({"model_config__enforce_eager": True}, "enforce_eager", True),
         ({"compilation_config__mode": 3}, "torch.compile", False),
         ({"cache_config__enable_extensible_kv_cache": True}, "extensible KV", False),
-        ({"parallel_config__data_parallel_size": 2}, "data parallelism", False),
         ({"parallel_config__all2all_backend": "deepep_low_latency"}, "all2all", False),
         ({"parallel_config__enable_eplb": True}, "EPLB", False),
         ({"parallel_config__distributed_executor_backend": "ray"}, "executor", False),
@@ -636,6 +651,32 @@ def test_allocator_settings_foundry_cannot_capture_with_are_refused(environ, fra
     assert fragment in reason and quiet is False
     fine = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False,backend:native"}
     assert support.config_unsupported_reason(_vllm_config(), environ=fine) is None
+
+
+def test_data_parallel_expert_parallel_world_is_accepted():
+    dp = _vllm_config(parallel_config__data_parallel_size=8, parallel_config__world_size=1)
+    assert support.config_unsupported_reason(dp, environ={}) is None
+
+
+def test_multi_node_engine_is_still_refused():
+    reason, quiet = support.config_unsupported_reason(
+        _vllm_config(parallel_config__nnodes=2), environ={}
+    )
+    assert "multi-node" in reason and quiet is False
+
+
+@pytest.mark.parametrize(
+    "dp, dp_index, ws, expected",
+    [
+        (1, 0, 2, range(0, 2)),  # one engine of TP 2
+        (8, 5, 1, range(0, 8)),  # MoE DP 8 (external LB): one engine of 8 ranks
+        (4, 1, 2, range(0, 8)),  # MoE DP 4 x TP 2
+        (1, 3, 2, range(6, 8)),  # dense DP replica 3 of TP 2: an engine of its own
+    ],
+)
+def test_engine_ranks_span_every_dp_rank_of_an_expert_parallel_world(dp, dp_index, ws, expected):
+    parallel = SimpleNamespace(data_parallel_size=dp, data_parallel_index=dp_index, world_size=ws)
+    assert config.engine_ranks(parallel) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -716,6 +757,17 @@ def test_vllm_env_digest_ignores_runtime_only_variables():
     assert identity.vllm_env_digest(base) == identity.vllm_env_digest(links)
     changed = {**base, "VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}
     assert identity.vllm_env_digest(base) != identity.vllm_env_digest(changed)
+
+
+def test_vllm_env_digest_is_the_same_on_every_dp_rank_but_not_every_dp_size():
+    base = {"VLLM_DP_SIZE": "8", "VLLM_USE_BREAKABLE_CUDAGRAPH": "1"}
+    ranks = [
+        {**base, "VLLM_DP_RANK": str(r), "VLLM_DP_RANK_LOCAL": "0", "VLLM_DP_MASTER_IP": "10.0.0.1"}
+        for r in range(8)
+    ]
+    assert len({identity.vllm_env_digest(env) for env in ranks}) == 1
+    assert identity.vllm_env_digest(ranks[0]) == identity.vllm_env_digest(base)
+    assert identity.vllm_env_digest({**base, "VLLM_DP_SIZE": "7"}) != identity.vllm_env_digest(base)
 
 
 def _activate_load(tmp_path, monkeypatch, archive_identity):
@@ -801,6 +853,35 @@ def test_identity_mismatch_falls_back_natively(tmp_path, monkeypatch):
     # Every later call is a no-op: vLLM captures natively.
     api.before_distributed_init(vllm_config)
     assert api.capture_one(None, lambda: None, pool=None) is None
+
+
+def test_dp_load_needs_every_dp_rank_of_the_world(tmp_path, monkeypatch):
+    # External-LB DP 4: each rank is its own process with world_size 1; LOAD
+    # checks the SAVE of all four, not only rank_0.
+    root = tmp_path / "archive"
+    _activate_load(tmp_path, monkeypatch, _identity(world_size=4))
+    for r in (2, 3):
+        (root / f"rank_{r}").mkdir()
+    for r in (2,):
+        archive = {"identity": _identity(world_size=4)}
+        (root / f"rank_{r}" / config.ARCHIVE).write_text(json.dumps(archive))
+    dp = dict(
+        parallel_config__data_parallel_size=4,
+        parallel_config__world_size=1,
+        parallel_config__data_parallel_index=1,
+    )
+    with pytest.raises(api.Unsupported) as exc:
+        api.before_distributed_init(_vllm_config(**dp))
+    assert exc.value.step == "archive" and "rank 3" in exc.value.reason
+    assert hooks._identity["world_size"] == 4
+    archive = {"identity": _identity(world_size=4)}
+    (root / "rank_3" / config.ARCHIVE).write_text(json.dumps(archive))
+    regions = []
+    from foundry.integration.vllm import runtime
+
+    monkeypatch.setattr(runtime, "setup_graph_extension", lambda p: regions.append(p))
+    api.before_distributed_init(_vllm_config(**dp))
+    assert len(regions) == 1 and api.is_active()
 
 
 def test_process_without_the_hook_falls_back(tmp_path, monkeypatch):

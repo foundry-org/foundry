@@ -444,8 +444,13 @@ def _config_unsupported_reason(
     backend = parallel.distributed_executor_backend
     if backend not in (None, "mp", "uni"):
         return f"executor {backend!r} is not supported", False
-    if parallel.data_parallel_size > 1:
-        return "data parallelism is not supported yet", False
+    # Data parallelism needs no rule of its own. vLLM resets a dense model's DP
+    # replicas to data_parallel_size 1 (each is an engine of its own), so
+    # data_parallel_size > 1 is an expert-parallel (MoE) world: one engine
+    # across every DP rank (``config.engine_ranks``), whose ranks agree over
+    # vLLM's world group, which spans all DP ranks of the world
+    # (``init_distributed_environment``: world size = world_size_across_dp,
+    # except under elastic EP, refused below).
     if parallel.nnodes > 1:
         return "multi-node engines are not supported yet", False
     if parallel.pipeline_parallel_size > 1:
@@ -456,6 +461,9 @@ def _config_unsupported_reason(
     for name in ("prefill_context_parallel_size", "decode_context_parallel_size"):
         if getattr(parallel, name) > 1:
             return f"context parallelism ({name} > 1) is not supported yet", False
+    # Elastic EP rebuilds the EP world and its all-to-all buffers while the
+    # engine runs (captured graphs would point at the old ones), and vLLM's
+    # world group then no longer spans the DP ranks the agreement needs.
     if parallel.enable_elastic_ep:
         return "elastic expert parallelism is not supported yet", False
     if parallel.all2all_backend in UNSUPPORTED_ALL2ALL:
@@ -495,6 +503,7 @@ def _config_unsupported_reason(
     # startup and transfers outside graph replay. Layerwise connectors may
     # require Python synchronization that FULL replay would skip.
     if transfer is not None and (
+        # Only vLLM's own interface has this field (not 0.34.0's plugin route).
         not getattr(compilation, "cuda_graph_persistence", None)
         or transfer.kv_connector != "NixlConnector"
         or transfer.kv_connector_module_path is not None
