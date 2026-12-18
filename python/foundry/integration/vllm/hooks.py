@@ -66,6 +66,10 @@ _uses_nvshmem = False
 _vllm_config: Any = None
 # What vLLM selected for the loaded model, from after_load_model.
 _selection: Selection | None = None
+# An all-to-all buffer not where the archived graphs expect it, found while the
+# model was built (``refuse_ep_buffer``); refused at ``weights_loaded``.
+_ep_buffer_refusal: str | None = None
+_weights_checked = False
 
 # Steps whose refusal follows only from the engine configuration, which every
 # rank of an engine shares: they refuse on every rank alike, so the ranks need
@@ -334,11 +338,26 @@ def declare_external_weights(name: str, ranges: Any, token: str) -> None:
     )
 
 
+def refuse_ep_buffer(reason: str) -> None:
+    """An interim all-to-all patch found its buffer outside the fixed window
+    the archived graphs use. Before the weights are checked (the buffers are
+    built with the model) every rank falls back there, together; after, the
+    graphs may already be restored, so it is an error."""
+    global _ep_buffer_refusal
+    if not active():
+        return
+    if _weights_checked:
+        raise RuntimeError(f"[foundry] {reason}")
+    log.warning("[foundry] %s", reason)
+    _ep_buffer_refusal = _ep_buffer_refusal or reason
+
+
 def after_load_model(model: Any = None) -> None:
-    global _selection
+    global _selection, _weights_checked
     mode = get_graph_extension_mode()
     if mode == CUDAGraphExtensionMode.NONE:
         return
+    _weights_checked = True
     rt = _runtime()
     if mode == CUDAGraphExtensionMode.SAVE:
         rt.record_layout_point("weights_loaded")
@@ -356,6 +375,8 @@ def after_load_model(model: Any = None) -> None:
         _selection = select(model, _vllm_config)
         log.info("[foundry] vLLM selected: %s", _selection.summary())
         reason = support.model_unsupported_reason(_selection)
+    if reason is None:
+        reason = _ep_buffer_refusal
     if reason is None and mode == CUDAGraphExtensionMode.LOAD:
         reason = rt.layout_mismatch("weights_loaded")
     if _keeps_layout("weights_loaded", reason) and mode == CUDAGraphExtensionMode.LOAD:
