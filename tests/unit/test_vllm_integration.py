@@ -233,6 +233,7 @@ API_FUNCTIONS = (
     "before_load_model",
     "after_load_model",
     "declare_external_weights",
+    "uncaptured_allocations",
     "replay_kv_budget",
     "record_kv_budget",
     "capture_scope",
@@ -1124,7 +1125,7 @@ def test_after_load_model_is_a_no_op_when_inactive(tmp_path, fake_rt, monkeypatc
     assert fake_rt.weights_seen == [] and fake_rt.points == {}
 
 
-# Declared external weights (API 1.5): a window below the region, as a weight
+# Declared external weights: a window below the region, as a weight
 # service with fixed-VA windows maps them (every allocation at the window base
 # plus the offset of its slot in the committed layout).
 EXT = 0x420000000000

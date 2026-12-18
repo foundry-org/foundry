@@ -23,6 +23,14 @@ log = logging.getLogger("vllm.foundry.patches")
 
 # Survives fork: a forked child inherits the patched functions.
 _INSTALLED = False
+# Expert-parallel features whose patch is installed (``support.EP_SOURCES``
+# names them); ``support.config_unsupported_reason`` refuses a feature that
+# is used without its patch (vLLM's own interface has no such seam yet).
+_EP_PATCHED: set[str] = set()
+
+
+def ep_patched(feature: str) -> bool:
+    return feature in _EP_PATCHED
 
 
 def install() -> None:
@@ -40,6 +48,7 @@ def install() -> None:
     patch_capture_model()
     patch_nccl_all_reduce()
     patch_full_capture()
+    patch_eplb_communicator()
     _INSTALLED = True
     log.info("[foundry] interim vLLM patches installed")
 
@@ -341,3 +350,36 @@ def patch_nccl_all_reduce() -> None:
         return orig(self, in_tensor, out_tensor, *args, **kwargs)
 
     PyNcclCommunicator.all_reduce = patched
+
+
+def patch_eplb_communicator() -> None:
+    """Replaced by: seam c5, ``with api.uncaptured_allocations():`` around
+    vLLM's EPLB communicator creation (``EplbState``).
+
+    The communicator moves expert weights between ranks when EPLB rebalances;
+    no captured graph reads its buffers. Its construction allocates at
+    process-dependent points (NCCL / NIXL / UCX buffers and agents, e.g.
+    UCX's protocol probe maps a 2 MiB VA while NIXL initializes), so it is
+    built outside the region on SAVE and LOAD alike: the archived allocation
+    sequence never sees it. ``EplbState`` calls ``create_eplb_communicator``
+    by its name in ``eplb_state``; the patch rebinds that name, only when it
+    is still ``eplb_communicator``'s function."""
+    from vllm.distributed.eplb import eplb_communicator, eplb_state
+
+    from foundry.integration.vllm import api
+
+    orig = getattr(eplb_state, "create_eplb_communicator", None)
+    if orig is None or orig is not getattr(eplb_communicator, "create_eplb_communicator", None):
+        log.warning(
+            "[foundry] eplb_state.create_eplb_communicator is not eplb_communicator's: "
+            "EPLB stays unsupported"
+        )
+        return
+
+    @functools.wraps(orig)
+    def patched(*args, **kwargs):
+        with api.uncaptured_allocations():
+            return orig(*args, **kwargs)
+
+    eplb_state.create_eplb_communicator = patched
+    _EP_PATCHED.add("eplb")
