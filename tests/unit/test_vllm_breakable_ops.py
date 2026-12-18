@@ -180,6 +180,34 @@ def test_spec_refuses_tensors_outside_the_region(bops):
     assert bops._Spec({}).walk(t) == {"t": 0}
 
 
+def test_spec_accepts_tensors_in_declared_external_weights(bops, monkeypatch):
+    # Declared external weights keep SAVE's addresses (checked at weights_loaded),
+    # so an eager step may read them: the check takes every persistent window.
+    class _OnDevice(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    t = torch.zeros(4).as_subclass(_OnDevice)
+    p = t.data_ptr()
+    with pytest.raises(RuntimeError, match="outside declared external weights"):
+        bops._Spec({}, region=[(0, 1)]).walk(t)
+    assert bops._Spec({}, region=[(0, 1), (p, p + 16)]).walk(t) == {"t": 0}
+    with pytest.raises(RuntimeError):
+        bops._Spec({}, region=[(0, 1), (p, p + 8)]).walk(t)
+
+    from foundry.integration import external_weights
+
+    monkeypatch.setattr(bops, "region_bounds", lambda: (0, 1))
+    external_weights.clear()
+    try:
+        assert bops.persistent_windows() == [(0, 1)]
+        external_weights.declare("svc", [(p, 16)], "tok")
+        assert bops.persistent_windows() == [(0, 1), (p, p + 16)]
+    finally:
+        external_weights.clear()
+
+
 def test_region_check_covers_the_whole_view(bops, monkeypatch):
     spec = bops._Spec({}, region=(1000, 2000))
     fake = SimpleNamespace(is_cuda=True)

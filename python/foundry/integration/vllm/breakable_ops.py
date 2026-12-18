@@ -23,11 +23,13 @@ LOAD  no capture and no forward: the segment graphs are restored in archived
 
 Under Foundry's VMM region the activation addresses are identical on SAVE and
 LOAD, so a tensor is archived by address. SAVE therefore checks that every
-tensor of an eager step (and of the entry's output) lies in the region; one
-outside it (memory not at a fixed address, such as weights attached over CUDA
-IPC) fails the SAVE with its address, since LOAD would read it at SAVE's
-address. An eager step with an argument that is not a tensor, module, scalar,
-string, None or container of those fails the SAVE too.
+tensor of an eager step (and of the entry's output) lies in the region or in
+declared external weights (``api.declare_external_weights``, kept at SAVE's
+addresses by their owner and checked at ``weights_loaded``); one outside both
+(memory not at a fixed address, such as weights attached over CUDA IPC) fails
+the SAVE with its address, since LOAD would read it at SAVE's address. An
+eager step with an argument that is not a tensor, module, scalar, string, None
+or container of those fails the SAVE too.
 """
 
 from __future__ import annotations
@@ -166,28 +168,45 @@ def region_bounds() -> tuple[int, int]:
     return cfg.base_addr, cfg.base_addr + parse_size(cfg.region_size)
 
 
+def persistent_windows() -> list[tuple[int, int]] | None:
+    """[start, end) of the memory whose addresses LOAD keeps: Foundry's region
+    and the declared external weights (None without a region: no check)."""
+    from foundry.integration import external_weights
+
+    region = region_bounds()
+    if region is None:
+        return None
+    return [region, *external_weights.windows(external_weights.declared())]
+
+
 class _Spec:
     """Archive the argument structure of an eager step. With ``region``
-    (``[start, end)``), every tensor must be a CUDA tensor inside it."""
+    (``[start, end)``, or a list of them: ``persistent_windows``), every tensor
+    must be a CUDA tensor inside one."""
 
-    def __init__(self, module_names: dict[int, str], region: tuple[int, int] | None = None):
+    def __init__(
+        self,
+        module_names: dict[int, str],
+        region: tuple[int, int] | list[tuple[int, int]] | None = None,
+    ):
         self.module_names = module_names
-        self.region = region
+        self.region = [region] if isinstance(region, tuple) else region
         self.tensors: list[dict[str, Any]] = []
 
     def _check_address(self, t: torch.Tensor) -> None:
         if self.region is None or t.numel() == 0:
             return
-        start, end = self.region
         first = t.data_ptr()
         last = first + (1 + sum((s - 1) * st for s, st in zip(t.shape, t.stride()))) * (
             t.element_size()
         )
-        if not t.is_cuda or first < start or last > end:
+        if not t.is_cuda or not any(start <= first and last <= end for start, end in self.region):
+            start, end = self.region[0]
             raise RuntimeError(
                 f"breakable SAVE: an eager step reads a {t.device} tensor at {first:#x} outside "
-                f"Foundry's region [{start:#x}, {end:#x}); LOAD would read it at SAVE's address. "
-                "Start this model without Foundry, or keep that memory in the region"
+                f"Foundry's region [{start:#x}, {end:#x}) and outside declared external weights; "
+                "LOAD would read it at SAVE's address. Start this model without Foundry, or keep "
+                "that memory in the region"
             )
 
     def walk(self, o: Any) -> Any:
@@ -303,7 +322,7 @@ class _SaveCapture(bcg.BreakableCUDAGraphCapture):
         self.items: list[list[Any]] = []
         self.breaks: list[dict[str, Any]] = []
         self._seg = 0
-        self._region = region_bounds()
+        self._region = persistent_windows()
 
     def _begin_segment(self) -> None:
         g = FoundryCUDAGraph()
