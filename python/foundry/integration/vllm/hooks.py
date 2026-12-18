@@ -39,6 +39,8 @@ _identity: dict[str, Any] | None = None
 _full_graph_keys: dict[Any, Any] = {}
 # The step of this process's fallback, if any (``deactivate``).
 _fallback_step: str | None = None
+# The engine's all-to-all allocates through NVSHMEM (``support.NVSHMEM_ALL2ALL``).
+_uses_nvshmem = False
 
 # Steps whose refusal follows only from the engine configuration, which every
 # rank of an engine shares: they refuse on every rank alike, so the ranks need
@@ -92,7 +94,7 @@ def before_distributed_init(vllm_config: Any) -> None:
     can differ per rank (the hook, the archive), so that the communicators vLLM
     creates next are built alike; ``after_distributed_init`` then makes every
     rank fall back if any did."""
-    global _identity
+    global _identity, _uses_nvshmem
     if not active():
         return
     cfg = get_config()
@@ -101,6 +103,9 @@ def before_distributed_init(vllm_config: Any) -> None:
         reason, quiet = refused
         raise Unsupported("config", reason, quiet=quiet)
     parallel = vllm_config.parallel_config
+    _uses_nvshmem = getattr(parallel, "enable_expert_parallel", True) and (
+        getattr(parallel, "all2all_backend", None) in support.NVSHMEM_ALL2ALL
+    )
     try:
         config_digest = identity.vllm_config_digest(vllm_config)
     except (TypeError, ValueError) as e:
@@ -273,7 +278,27 @@ def after_load_model(model: Any = None) -> None:
         reason = rt.weights_refusal(model, external_weights.declared())
     if reason is None and mode == CUDAGraphExtensionMode.LOAD:
         reason = rt.layout_mismatch("weights_loaded")
-    _keeps_layout("weights_loaded", reason)
+    if _keeps_layout("weights_loaded", reason) and mode == CUDAGraphExtensionMode.LOAD:
+        _bind_nvshmem()
+
+
+def _bind_nvshmem() -> None:
+    """LOAD: the restored CUDA modules were loaded before NVSHMEM existed (at
+    ``before_distributed_init``), so the NVSHMEM device state they hold is not
+    initialized. The model's construction built the all-to-all buffer, which
+    brought NVSHMEM up: bind it into those modules before any restored graph
+    runs. Nothing to do for an all-to-all without NVSHMEM."""
+    if not _uses_nvshmem:
+        return
+    from foundry import ops as fops
+
+    t = time.perf_counter()
+    n = fops.init_nvshmem_for_loaded_modules()
+    log.info(
+        "[foundry] LOAD bound NVSHMEM into %d restored CUDA modules (%.3f s)",
+        n,
+        time.perf_counter() - t,
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -135,6 +135,8 @@ CAPTURE_HOOK_SOURCES: dict[str, str] = {
     ),
 }
 
+_ALL2ALL = "vllm.distributed.device_communicators.all2all"
+
 # Expert-parallel features that Foundry supports only through an interim
 # patch (``patches``, ``patches.ep_patched``), with the sources each patch
 # wraps or relies on. Checked at ``config`` and only for an engine that uses
@@ -148,7 +150,22 @@ EP_SOURCES: dict[str, dict[str, str]] = {
             "1cdb9db5c8206319c4242431a01bb402f21c6ece99d776683b8bf11cb15f1ec6"
         ),
     },
+    # patches.patch_deepep_low_latency (seam L4).
+    "deepep_low_latency": {
+        f"{_ALL2ALL}:DeepEPLLAll2AllManager._make_all2all_kwargs": (
+            "9f83c40762c6348719a08070d829598e69d8d929c73aa8448431b354ea3a7030"
+        ),
+    },
 }
+
+# all2all backends whose buffers an interim patch keeps where the archived
+# graphs expect them (``EP_SOURCES``): accepted with the patch, refused
+# without it (vLLM's own interface, a changed source).
+PATCHED_ALL2ALL = frozenset({"deepep_low_latency"})
+# all2all backends that allocate through NVSHMEM: a LOAD binds NVSHMEM's
+# device state into the restored CUDA modules once the backend brought
+# NVSHMEM up (``hooks.after_load_model``).
+NVSHMEM_ALL2ALL = frozenset({"deepep_low_latency"})
 
 # all2all backends of an expert-parallel engine whose buffers Foundry keeps
 # where the captured dispatch / combine kernels expect them: allocated by
@@ -403,10 +420,14 @@ def config_unsupported_reason(
         and a2a is not None
         and a2a not in VALIDATED_ALL2ALL
     ):
-        return (
-            f"all2all backend {a2a!r} is not supported yet (supported: "
-            f"{', '.join(sorted(VALIDATED_ALL2ALL))})"
-        ), False
+        if a2a not in PATCHED_ALL2ALL:
+            return (
+                f"all2all backend {a2a!r} is not supported yet (supported: "
+                f"{', '.join(sorted(VALIDATED_ALL2ALL | PATCHED_ALL2ALL))})"
+            ), False
+        reason = ep_feature_unsupported_reason(a2a, digest)
+        if reason is not None:
+            return f"all2all backend {a2a!r}: {reason}", False
     if getattr(parallel, "enable_eplb", False):
         # EPLB's expert maps and load counters are tensors the model allocates
         # in the region; a rebalance rewrites expert weights and maps in place

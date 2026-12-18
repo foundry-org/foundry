@@ -49,6 +49,7 @@ def install() -> None:
     patch_nccl_all_reduce()
     patch_full_capture()
     patch_eplb_communicator()
+    patch_deepep_low_latency()
     _INSTALLED = True
     log.info("[foundry] interim vLLM patches installed")
 
@@ -383,3 +384,40 @@ def patch_eplb_communicator() -> None:
 
     eplb_state.create_eplb_communicator = patched
     _EP_PATCHED.add("eplb")
+
+
+def patch_deepep_low_latency() -> None:
+    """Replaced by: seam L4, a DeepEP buffer option in vLLM's all-to-all
+    manager under graph persistence (fabric memory, no NVLink buffer).
+
+    DeepEP low-latency moves tokens through its NVSHMEM (RDMA) buffer, which
+    lives in NVSHMEM's symmetric heap. Under Foundry's hook that heap is a
+    large reserve placed at a deterministic hint above the region (the same
+    VA on SAVE and LOAD while the reserve sequence is the same), backed by
+    VMM fabric memory the hook tracks (``use_fabric`` where DeepEP has it).
+    The NVLink buffer is not used by the low-latency kernels; it is
+    allocated with cudaMalloc and opened on the peers through CUDA IPC at
+    driver-chosen addresses, so it is dropped (``num_nvl_bytes = 0``).
+    Unchanged while Foundry is inactive."""
+    from vllm.distributed.device_communicators.all2all import DeepEPLLAll2AllManager
+
+    from foundry.integration.vllm import api
+
+    orig = DeepEPLLAll2AllManager._make_all2all_kwargs
+
+    @functools.wraps(orig)
+    def patched(self, *args, **kwargs):
+        out = orig(self, *args, **kwargs)
+        if not isinstance(out, dict) or not api.is_active():
+            return out
+        import inspect
+
+        import deep_ep  # type: ignore[import-not-found]
+
+        if "use_fabric" in inspect.signature(deep_ep.Buffer.__init__).parameters:
+            out["use_fabric"] = True
+        out["num_nvl_bytes"] = 0
+        return out
+
+    DeepEPLLAll2AllManager._make_all2all_kwargs = patched
+    _EP_PATCHED.add("deepep_low_latency")

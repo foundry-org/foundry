@@ -22,6 +22,7 @@ def _fresh(monkeypatch):
     monkeypatch.setattr(hooks, "_identity", None)
     monkeypatch.setattr(hooks, "_fallback_step", None)
     monkeypatch.setattr(patches, "_EP_PATCHED", set())
+    monkeypatch.setattr(hooks, "_uses_nvshmem", False)
 
 
 def _ep_config(**parallel):
@@ -54,6 +55,7 @@ def _ep_config(**parallel):
         lora_config=None,
         kv_transfer_config=None,
     )
+    ns.compile_factors = lambda: {"model": "m", "parallel": {"dp": p["data_parallel_size"]}}
     return ns
 
 
@@ -168,3 +170,134 @@ def test_api_uncaptured_allocations_is_free_while_inactive(monkeypatch):
     with api.uncaptured_allocations():
         pass
     assert api.INTEGRATION_API_VERSION >= (1, 0)
+
+
+# ---------------------------------------------------------------------------
+# All-to-all: DeepEP low latency
+# ---------------------------------------------------------------------------
+
+
+def _activate(tmp_path, mode):
+    path = tmp_path / "foundry.toml"
+    path.write_text(f'mode = "{mode}"\nhook_library_path = "/opt/foundry/libcuda_hook.so"\n')
+    assert api.activate(mode=None, config_path=str(path))
+
+
+@pytest.mark.parametrize("backend", ["deepep_low_latency"])
+def test_patched_all2all_is_accepted_only_with_its_patch(monkeypatch, backend):
+    reason, _ = _refusal(_ep_config(all2all_backend=backend))
+    assert backend in reason and "not installed" in reason
+    monkeypatch.setattr(patches, "_EP_PATCHED", {backend})
+    assert _refusal(_ep_config(all2all_backend=backend)) is None
+    reason, _ = _refusal(_ep_config(all2all_backend=backend), digest=lambda t: "0" * 64)
+    assert "differs" in reason
+
+
+def test_deepep_high_throughput_stays_refused(monkeypatch):
+    # Its NVLink buffer is opened on the peers through CUDA IPC (driver-chosen
+    # addresses) and no patch moves it: refused even with every patch in.
+    monkeypatch.setattr(patches, "_EP_PATCHED", set(support.EP_SOURCES))
+    reason, _ = _refusal(_ep_config(all2all_backend="deepep_high_throughput"))
+    assert "not supported yet" in reason
+
+
+def _fake_deepep(monkeypatch, has_fabric=True):
+    class Manager:
+        def _make_all2all_kwargs(self, *a, **k):
+            return {"num_nvl_bytes": 1 << 30, "num_rdma_bytes": 1 << 31}
+
+    a2a = types.ModuleType("vllm.distributed.device_communicators.all2all")
+    a2a.DeepEPLLAll2AllManager = Manager
+
+    class Buffer:
+        if has_fabric:
+
+            def __init__(self, group, num_nvl_bytes=0, num_rdma_bytes=0, use_fabric=False):
+                pass
+
+        else:
+
+            def __init__(self, group, num_nvl_bytes=0, num_rdma_bytes=0):
+                pass
+
+    deep_ep = types.ModuleType("deep_ep")
+    deep_ep.Buffer = Buffer
+    for name in ("vllm", "vllm.distributed", "vllm.distributed.device_communicators"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "vllm.distributed.device_communicators.all2all", a2a)
+    monkeypatch.setitem(sys.modules, "deep_ep", deep_ep)
+    return Manager
+
+
+@pytest.mark.parametrize("has_fabric", [True, False])
+def test_deepep_ll_buffer_is_fabric_memory_without_nvlink_buffer(tmp_path, monkeypatch, has_fabric):
+    manager = _fake_deepep(monkeypatch, has_fabric)
+    patches.patch_deepep_low_latency()
+    assert patches.ep_patched("deepep_low_latency")
+    native = manager()._make_all2all_kwargs()
+    assert native == {"num_nvl_bytes": 1 << 30, "num_rdma_bytes": 1 << 31}  # inactive
+    _activate(tmp_path, "save")
+    kw = manager()._make_all2all_kwargs()
+    assert kw["num_nvl_bytes"] == 0 and kw["num_rdma_bytes"] == 1 << 31
+    assert kw.get("use_fabric") is (True if has_fabric else None)
+
+
+class _Rt:
+    def __init__(self, refusal=None):
+        self.refusal = refusal
+
+    def weights_refusal(self, model, declared):
+        return self.refusal
+
+    def layout_mismatch(self, step):
+        return None
+
+    def record_layout_point(self, step):
+        pass
+
+    def leave_graph_extension(self):
+        pass
+
+
+@pytest.mark.parametrize(
+    "mode, uses_nvshmem, refusal, binds",
+    [
+        ("load", True, None, 1),
+        ("load", True, "a weight moved", 0),  # every rank falls back: native, nothing to bind
+        ("load", False, None, 0),  # no NVSHMEM all-to-all
+        ("save", True, None, 0),  # SAVE captures with NVSHMEM as DeepEP set it up
+    ],
+)
+def test_load_binds_nvshmem_after_the_weights(
+    tmp_path, monkeypatch, mode, uses_nvshmem, refusal, binds
+):
+    from foundry import ops as fops
+
+    _activate(tmp_path, mode)
+    monkeypatch.setattr(hooks, "_runtime", lambda: _Rt(refusal))
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: ok)
+    monkeypatch.setattr(support, "hook_preloaded", lambda: False)
+    monkeypatch.setattr(hooks, "_uses_nvshmem", uses_nvshmem)
+    bound = []
+    monkeypatch.setattr(
+        fops, "init_nvshmem_for_loaded_modules", lambda: bound.append(1) or 7, raising=False
+    )
+    hooks.after_load_model(object())
+    assert len(bound) == binds
+
+
+def test_before_distributed_init_notes_an_nvshmem_all2all(monkeypatch):
+    monkeypatch.setattr(patches, "_EP_PATCHED", {"deepep_low_latency"})
+    monkeypatch.setattr(support, "source_digest", _pinned)
+    cfg = _ep_config(all2all_backend="deepep_low_latency")
+    assert _refusal(cfg) is None
+    # The flag is set right after the config refusals; the per-rank checks
+    # that follow need a GPU, so stop there.
+    monkeypatch.setattr(support, "hook_preloaded", lambda: False)
+    config._config = config.CUDAGraphExtensionConfig.from_mapping(
+        {"mode": "load", "hook_library_path": "/opt/foundry/libcuda_hook.so"}
+    )
+    monkeypatch.setattr(support, "config_unsupported_reason", lambda c: None)
+    with pytest.raises(api.Unsupported) as exc:
+        hooks.before_distributed_init(cfg)
+    assert exc.value.step == "process" and hooks._uses_nvshmem is True
