@@ -59,6 +59,11 @@ RUNTIME_ONLY_VLLM_ENV = (
     "VLLM_CACHE_ROOT",
     "VLLM_CONFIG_ROOT",
     "VLLM_DIST_IDENT",
+    # External-LB data parallelism: the environment form of ParallelConfig's
+    # data_parallel_rank (and _rank_local), which compile_factors leaves out;
+    # it differs on every rank of one engine. VLLM_DP_SIZE stays: it shapes
+    # the world. VLLM_DP_MASTER_IP / _PORT are addresses (below).
+    "VLLM_DP_RANK",
     "VLLM_ENABLE_V1_MULTIPROCESSING",
     "VLLM_ENGINE_ITERATION_TIMEOUT_S",
     "VLLM_HOST_IP",

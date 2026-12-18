@@ -122,13 +122,15 @@ def before_distributed_init(vllm_config: Any) -> None:
             "Foundry's libcuda_hook.so is not preloaded in this process (an in-process "
             "engine core, or the plugin did not run before the engine processes started)",
         )
+    # Every rank of the engine: all DP ranks of an expert-parallel world.
+    ranks = fconfig.engine_ranks(parallel)
     _identity = identity.compute_identity(
         config_digest=config_digest,
         env_digest=identity.vllm_env_digest(os.environ),
         hardware=identity.describe_device(),
         software=identity.software_versions(),
         experimental=cfg.experimental.enabled(),
-        world_size=parallel.world_size,
+        world_size=len(ranks),
         api_version=INTEGRATION_API_VERSION,
         region=fconfig.region_identity(cfg),
     )
@@ -136,9 +138,7 @@ def before_distributed_init(vllm_config: Any) -> None:
         cfg.workspace_root = fconfig.default_workspace_root(_vllm_cache_root(), _identity)
         log.info("[foundry] archive %s (default under VLLM_CACHE_ROOT)", cfg.workspace_root)
     if cfg.mode == CUDAGraphExtensionMode.LOAD:
-        reason = identity.archive_unusable_reason(
-            cfg.workspace_root, range(parallel.world_size), _identity
-        )
+        reason = identity.archive_unusable_reason(cfg.workspace_root, ranks, _identity)
         if reason is not None:
             raise Unsupported("archive", reason)
     else:

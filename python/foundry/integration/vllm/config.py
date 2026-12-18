@@ -408,3 +408,20 @@ def compute_rank(parallel_config: Any) -> int:
     """
     dp_index = getattr(parallel_config, "data_parallel_index", 0) or 0
     return dp_index * parallel_config.world_size + parallel_config.rank
+
+
+def engine_ranks(parallel_config: Any) -> range:
+    """The archive ranks (``compute_rank``) of the engine this rank belongs to:
+    those whose finished SAVE a LOAD needs, and the identity's world size.
+
+    One engine spans every data-parallel rank of an expert-parallel (MoE)
+    world, which keeps ``data_parallel_size`` (each DP rank may run in its own
+    process, external load balancing); a dense DP replica, reset to
+    ``data_parallel_size`` 1, is an engine of its own: the shard
+    ``data_parallel_index`` of the root."""
+    ws = parallel_config.world_size
+    dp = getattr(parallel_config, "data_parallel_size", 1) or 1
+    if dp > 1:
+        return range(dp * ws)
+    dp_index = getattr(parallel_config, "data_parallel_index", 0) or 0
+    return range(dp_index * ws, (dp_index + 1) * ws)

@@ -331,8 +331,13 @@ def config_unsupported_reason(
     backend = getattr(parallel, "distributed_executor_backend", None)
     if backend not in (None, "mp", "uni"):
         return f"executor {backend!r} is not supported", False
-    if getattr(parallel, "data_parallel_size", 1) > 1:
-        return "data parallelism is not supported yet", False
+    # Data parallelism needs no rule of its own. vLLM resets a dense model's DP
+    # replicas to data_parallel_size 1 (each is an engine of its own), so
+    # data_parallel_size > 1 is an expert-parallel (MoE) world: one engine
+    # across every DP rank (``config.engine_ranks``), whose ranks agree over
+    # vLLM's world group, which spans all DP ranks of the world
+    # (``init_distributed_environment``: world size = world_size_across_dp,
+    # except under elastic EP, refused below).
     if getattr(parallel, "nnodes", 1) > 1:
         return "multi-node engines are not supported yet", False
     if getattr(parallel, "pipeline_parallel_size", 1) > 1:
@@ -343,6 +348,9 @@ def config_unsupported_reason(
     for name in ("prefill_context_parallel_size", "decode_context_parallel_size"):
         if getattr(parallel, name, 1) > 1:
             return f"context parallelism ({name} > 1) is not supported yet", False
+    # Elastic EP rebuilds the EP world and its all-to-all buffers while the
+    # engine runs (captured graphs would point at the old ones), and vLLM's
+    # world group then no longer spans the DP ranks the agreement needs.
     if getattr(parallel, "enable_elastic_ep", False):
         return "elastic expert parallelism is not supported yet", False
     if getattr(parallel, "all2all_backend", None) in UNSUPPORTED_ALL2ALL:
