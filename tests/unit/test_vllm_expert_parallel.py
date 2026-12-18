@@ -647,3 +647,37 @@ def test_dsa_indexer_unit_scales_skipped(monkeypatch, case):
     rt, dg = _fake_unit_scales(monkeypatch, use_mx=case != "not_sm100")
     rt._preallocate_mqa_logits_unit_scales(_cfg(heads=None if case == "no_indexer" else 64))
     assert dg._unit_mx_scales == {}
+
+
+# ---------------------------------------------------------------------------
+# Lean LOAD (experimental): what the skipped profile run creates before the KV point
+# ---------------------------------------------------------------------------
+
+
+def test_lean_load_creates_the_profile_run_workspaces_before_the_kv_point(tmp_path, monkeypatch):
+    # GPU (W204, Qwen3-30B-A3B-FP8 DP8/EP8): the lean SAVE's skipped profile run still ran
+    # prepare_profile_run (FlashInfer's 394 MiB workspace in the region) before the kv_cache
+    # point; a lean LOAD that skipped it fell 0x18a00000 behind there and started natively.
+    import json
+
+    path = tmp_path / "foundry.toml"
+    path.write_text(
+        'mode = "load"\nhook_library_path = "/opt/foundry/libcuda_hook.so"\n'
+        "[experimental]\nskip_profile_run = true\nskip_cudagraph_memory_profile = true\n"
+    )
+    assert api.activate(mode=None, config_path=str(path))
+    config.get_config().workspace_dir = str(tmp_path)
+    (tmp_path / config.KV_CACHE_BUDGET).write_text(json.dumps({"available_bytes": 123}))
+    order = []
+    rt = SimpleNamespace(
+        prepare_profiling_state=lambda c: order.append(("prepare", c)),
+        leave_graph_extension=lambda: None,
+    )
+    monkeypatch.setattr(hooks, "_runtime", lambda: rt)
+    monkeypatch.setattr(
+        hooks, "_place_kv_cache", lambda archived, measured: order.append(("kv", archived)) or True
+    )
+    cfg = object()
+    monkeypatch.setattr(hooks, "_vllm_config", cfg)
+    assert api.replay_kv_budget() == 123
+    assert order == [("prepare", cfg), ("kv", 123)]

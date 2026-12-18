@@ -52,6 +52,9 @@ _full_graph_keys: dict[Any, Any] = {}
 _fallback_step: str | None = None
 # The engine's all-to-all allocates through NVSHMEM (``support.NVSHMEM_ALL2ALL``).
 _uses_nvshmem = False
+# The worker's VllmConfig, from before_distributed_init (the lean LOAD's stand-in
+# for the profile run it skips needs it: ``replay_kv_budget``).
+_vllm_config: Any = None
 # An all-to-all buffer not where the archived graphs expect it, found while the
 # model was built (``refuse_ep_buffer``); refused at ``weights_loaded``.
 _ep_buffer_refusal: str | None = None
@@ -109,9 +112,10 @@ def before_distributed_init(vllm_config: Any) -> None:
     can differ per rank (the hook, the archive), so that the communicators vLLM
     creates next are built alike; ``after_distributed_init`` then makes every
     rank fall back if any did."""
-    global _identity, _uses_nvshmem
+    global _identity, _uses_nvshmem, _vllm_config
     if not active():
         return
+    _vllm_config = vllm_config
     cfg = get_config()
     refused = support.config_unsupported_reason(vllm_config)
     if refused is not None:
@@ -402,9 +406,18 @@ def replay_kv_budget() -> int | None:
 
     # EXPERIMENTAL lean LOAD: profiling measures nothing it keeps. Keep only
     # what it does to the allocator (gc + empty_cache around an empty
-    # profile), so the allocation sequence matches the lean SAVE's.
+    # profile), so the allocation sequence matches the lean SAVE's. The lean
+    # SAVE's skipped profile run still began with prepare_profile_run, which
+    # creates the attention and all-reduce workspaces inside the region (394
+    # MiB of FlashInfer workspace on Qwen3-30B-A3B-FP8) before SAVE recorded the
+    # kv_cache point: create them here too, or every LOAD falls behind SAVE's
+    # cursor there and starts natively.
     gc.collect()
     torch.accelerator.empty_cache()
+    if _vllm_config is not None:
+        prepare_profile_run(_vllm_config)
+        gc.collect()
+        torch.accelerator.empty_cache()
     archived = _archived_kv_budget(require_workspace_dir())
     if not _place_kv_cache(archived, None):
         return None  # native: vLLM profiles
