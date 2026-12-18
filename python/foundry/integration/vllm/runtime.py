@@ -103,6 +103,13 @@ def setup_graph_extension(parallel_config: Any) -> None:
     log.info("[foundry] rank=%d workspace_dir=%s", rank, workspace_dir)
 
     if cfg.mode == CUDAGraphExtensionMode.SAVE:
+        # vLLM captures on one thread with nothing else allocating meanwhile: no
+        # capture needs the all-pools snapshot that looks for another thread's RNG
+        # state (O(captures so far) per capture). FOUNDRY_RNG_SCAN_DEFAULT_POOL=1
+        # turns it back on.
+        from foundry.graph import scan_default_pool
+
+        scan_default_pool(os.environ.get("FOUNDRY_RNG_SCAN_DEFAULT_POOL", "0") != "0")
         # SAVE starts over: whatever an earlier SAVE left here is no archive
         # until this one writes ``archive.json`` last. Nothing is set up yet: a
         # filesystem error is a native start, not a failed engine.
