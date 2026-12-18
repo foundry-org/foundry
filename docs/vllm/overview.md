@@ -108,7 +108,7 @@ declared by that component before the weight check: `api.declare_external_weight
 with `ranges` the `(start, size)` windows and `token` what they hold (for such a service: the windows and a digest of
 the allocation layout that fixes every address in them). SAVE records the declarations and every model tensor inside
 them (in `archive.json`); LOAD restores only when the same windows are declared with the same tokens and each of
-those tensors lies at SAVE's address. Nothing is relocated. The token
+those tensors lies at SAVE's address. Nothing is relocated, and breakable eager steps may read such tensors. The token
 is the owner's promise; do not declare memory whose address the driver picks (CUDA IPC handles).
 
 ## How it works
