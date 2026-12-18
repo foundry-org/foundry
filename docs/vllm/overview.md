@@ -65,7 +65,39 @@ with `ranges` the `(start, size)` windows and `token` what they hold (for such a
 the allocation layout that fixes every address in them). SAVE records the declarations and every model tensor inside
 them (`external_weights.json`); LOAD restores only when the same windows are declared with the same tokens and each of
 those tensors lies at SAVE's address. Nothing is relocated. The token
-is the owner's promise; do not declare memory whose address the driver picks (CUDA IPC handles).
+is the owner's promise; do not declare memory whose address the driver picks (CUDA IPC handles). The engine's TOML
+must opt in (`accept_external_weights = true`, logged and recorded in the identity); without it a declaration is a
+refusal at `weights_loaded`.
+
+### Expert-parallel engines
+
+An expert-parallel (MoE) engine whose data-parallel ranks run as separate processes (external load balancing) is one
+engine across every DP rank: a LOAD needs every DP rank's finished SAVE with the same identity (`config.engine_ranks`),
+`VLLM_DP_RANK*` is left out of the identity, and the ranks agree over vLLM's world group, which spans every DP rank
+(vLLM 0.34 builds it from `world_size_across_dp`). What else each feature needs, through the interim patches on vLLM
+0.34 (vLLM's own interface has no hook for them yet, so there they stay refused):
+
+| Feature | Where its memory is | What Foundry does |
+|---|---|---|
+| EPLB | expert maps and load counters: model tensors in the region; rebalancing rewrites them and the expert weights in place | builds the EPLB communicator (NCCL / NIXL / UCX buffers at process-dependent points) outside the region (`api.uncaptured_allocations`, seam c5) |
+| DeepEP low latency | RDMA buffer in NVSHMEM's symmetric heap: a large reserve at the hook's deterministic hint above the region | fabric memory, no NVLink buffer (cudaMalloc + CUDA IPC, unused by the low-latency kernels); LOAD binds NVSHMEM into the restored CUDA modules after the weights |
+| NIXL EP | NIXL EP's fixed-VA window (`NIXL_EP_VA_BASE`, a NIXL EP built with it) | builds its agents and registrations outside the region; checks the RDMA buffer is in the window |
+| FlashInfer NVLink one-sided | MNNVL workspace reserved at `FI_MNNVL_VA_BASE` | pins the reserve at the window, builds it outside the region; checks the workspace address |
+
+A window variable must name a free range outside Foundry's region, the same on SAVE and LOAD; a buffer found elsewhere
+while the model is built is a refusal at `weights_loaded` on every rank. DeepEP high-throughput (its kernels use the
+NVLink buffer), the other all-to-all backends, elastic EP and multi-node engines stay refused.
+
+Launch details that differ between starts of one deployment but only feed tensors the graphs read by address, for
+example EPLB's expert-placement file per survivor set, can be left out of the identity in the TOML:
+
+```toml
+[identity]
+excluded_fields = ["parallel_config.eplb_config.initial_placement"]
+excluded_env = []   # VLLM_* names (prefixes)
+```
+
+The exclusions are logged and recorded in the identity, so an archive restores only under the same exclusions.
 
 ## How it works
 
@@ -141,11 +173,11 @@ too the ranks agree and all start natively together.
 |---|---|
 | `vllm source` | vLLM is not a 0.34.x release, or a pinned function's source differs from 0.34.0's |
 | `process` | the worker started without Foundry's hook (for example `VLLM_ENABLE_V1_MULTIPROCESSING=0`) |
-| `config` | torch.compile on (pass `--compilation-config '{"mode": 0}'`), breakable PIECEWISE graphs (pass `"cudagraph_mode": "FULL_DECODE_ONLY"`), extensible KV cache, sleep mode, DP > 1, multi-node, pipeline parallelism, prefill or decode context parallelism, DeepEP / NIXL EP all-to-all, EPLB, elastic EP, DBO / microbatching, weight offloading to CPU, KV cache offloading, multimodal encoder CUDA graphs, speculative decoding, LoRA, KV transfer, a non-`mp`/`uni` executor, `PYTORCH_CUDA_ALLOC_CONF` (or `PYTORCH_ALLOC_CONF`) with `expandable_segments:True` or a backend other than `native`; `enforce_eager` is a quiet no-op |
+| `config` | torch.compile on (pass `--compilation-config '{"mode": 0}'`), breakable PIECEWISE graphs (pass `"cudagraph_mode": "FULL_DECODE_ONLY"`), extensible KV cache, sleep mode, multi-node, pipeline parallelism, prefill or decode context parallelism, an all-to-all backend other than `allgather_reducescatter` without its mechanism (above: its patch, an unchanged pinned source, its window), EPLB without its communicator patch, elastic EP, DBO / microbatching, weight offloading to CPU, KV cache offloading, multimodal encoder CUDA graphs, speculative decoding, LoRA, KV transfer, a non-`mp`/`uni` executor, `PYTORCH_CUDA_ALLOC_CONF` (or `PYTORCH_ALLOC_CONF`) with `expandable_segments:True` or a backend other than `native`; `enforce_eager` is a quiet no-op |
 | `archive` | LOAD: a rank has no finished SAVE, its `identity.json` differs from this engine's, or the archive cannot be read. SAVE: the rank directory is neither empty nor a Foundry archive, or cannot be read or written |
 | `region` | Foundry's allocation region cannot be reserved at `base_addr` (another mapping overlaps it) |
 | `distributed init` | another rank of the engine fell back at one of the steps above |
-| `weights_loaded` | SAVE and LOAD: a model weight lies outside Foundry's region and outside declared external weights, so its address can change between starts. This rules out vLLM's weight-cache daemon (`vllm preload`, `--load-format ipc_cache`) on vLLM 0.34, whose weights are attached over CUDA IPC at an address the driver picks per process. Declared external weights: a window overlaps the region or another declaration; LOAD only: the archive declares other windows or tokens, or a model tensor in them lies elsewhere than on SAVE |
+| `weights_loaded` | SAVE and LOAD: an all-to-all buffer is not in its fixed-VA window; a model weight lies outside Foundry's region and outside declared external weights (or they were declared without `accept_external_weights`), so its address can change between starts. This rules out vLLM's weight-cache daemon (`vllm preload`, `--load-format ipc_cache`) on vLLM 0.34, whose weights are attached over CUDA IPC at an address the driver picks per process. Declared external weights: a window overlaps the region or another declaration; LOAD only: the archive declares other windows or tokens, or a model tensor in them lies elsewhere than on SAVE |
 | `load_model`, `weights_loaded` | LOAD only: the region cursor is not where SAVE's was |
 | `kv_cache` | LOAD only: the cursor differs, SAVE's KV budget exceeds what this start measured, or the free memory cannot hold SAVE's KV cache and graph memory |
 | `model state` | SAVE only, at capture: the runner's model state captures CUDA graphs of its own (`capture_inner_cudagraphs`; vLLM 0.34: DeepSeek V4.1) |
@@ -183,8 +215,9 @@ match between SAVE and LOAD (the identity records them), and are kept for a foll
 ## Not supported yet
 
 Breakable PIECEWISE graphs (the default for frontier models such as GLM-5 and DeepSeek V3.2 on vLLM 0.34), custom
-all-reduce restore (not planned: FlashInfer all-reduce is vLLM 0.34's default), EP with DeepEP / NIXL EP, EPLB,
-DP, multi-node, pipeline and context parallelism, elastic EP, DBO, CPU offloading, multimodal encoder graphs, model
+all-reduce restore (not planned: FlashInfer all-reduce is vLLM 0.34's default), DeepEP high-throughput and the
+other all-to-all backends, expert-parallel features on vLLM's own interface (no hooks yet), multi-node, pipeline and
+context parallelism, elastic EP, DBO, CPU offloading, multimodal encoder graphs, model
 states with graphs of their own, speculative decoding, LoRA, torch.compile archives, the extensible KV cache, weights
 from vLLM's weight-cache daemon (`--load-format ipc_cache`; on newer vLLM the daemon's `--weight-cache-backend
 vmm_ipc` maps them inside Foundry's region, with the vLLM hooks), and vLLM releases outside the 0.34 series until vLLM
