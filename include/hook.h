@@ -58,6 +58,10 @@ class SuspendAllocationRegion {
 bool preallocate_region(size_t size);
 std::vector<std::pair<size_t, size_t>> get_live_region_ranges();
 bool preallocate_ranges(const std::vector<std::pair<size_t, size_t>>& ranges, size_t end_offset);
+// Like preallocate_ranges, but keeps the span already mapped (and the memory
+// carved from it) and grows it to end_offset; the new ranges start at the
+// cursor. A LOAD maps in steps, each right before the allocations that need it.
+bool extend_preallocation(const std::vector<std::pair<size_t, size_t>>& ranges, size_t end_offset);
 void free_preallocated_region();
 size_t get_current_alloc_offset();
 void set_current_alloc_offset(size_t offset);
@@ -77,7 +81,9 @@ void note_saved_hook_events(const boost::json::object& events_obj);
 // SAVE and LOAD alike: a driver allocation made outside any record window at a program point
 // both execute (foundry.graph.reserve_rng_pool) counts as recorded.
 void note_reserved_allocation(uint64_t ptr, size_t size);
-void replay_hook_events_from_json(const boost::json::object& events_obj);
+// LOAD: map a graph's recorded allocations at SAVE's addresses. Returns why it
+// cannot (the region cursor is already past the graph's start), else empty.
+std::string replay_hook_events_from_json(const boost::json::object& events_obj);
 // [addr, addr+len) lies inside one driver allocation that a closed record window
 // recorded in saved graphs' windows (SAVE) or replay_hook_events_from_json made (LOAD), not freed
 // since.

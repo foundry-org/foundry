@@ -2021,7 +2021,10 @@ GraphLoadResult CUDAGraph::load(const std::string& json_path, MempoolId_t pool) 
   }
 
   const json::object& allocator_events = root.at("allocator_events").as_object();
-  foundry::replay_hook_events_from_json(allocator_events);
+  {
+    const std::string replay_error = foundry::replay_hook_events_from_json(allocator_events);
+    FOUNDRY_CHECK(replay_error.empty(), replay_error);
+  }
   graph->verify_native_rng();
 
   CUgraph cuGraph;

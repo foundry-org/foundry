@@ -101,7 +101,7 @@ A refusal Foundry raises as `foundry capture: unsupported:` / `foundry save: uns
 
 | item | Rec | App | Det |
 |---|---|---|---|
-| `cuMemAlloc_v2` / `cuMemAllocPitch_v2` inside the region (caching-allocator segments and the graph pool) | alloc/free event log per graph, `start_base_addr` | replayed in order | `Memory offset mismatch` and `Allocation address mismatch` abort (`tests/core/test_allocation_region.py`, `tests/core/test_save_load.py`) |
+| `cuMemAlloc_v2` / `cuMemAllocPitch_v2` inside the region (caching-allocator segments and the graph pool) | alloc/free event log per graph, `start_base_addr` | replayed in order | a cursor past the graph's start raises before replay (`tests/core/test_save_load.py`); `Allocation address mismatch` aborts (`tests/core/test_allocation_region.py`) |
 | `cuMemAddressReserve` (expandable segments, symmetric memory, NVSHMEM) | reserve events | pointer advance | mismatch aborts |
 | an allocation outside the region | n/a | n/a | `[HOOK] ERROR: Allocated address ... is outside allocation region`; printed, not fatal |
 | pointers never in the region (pre-region memory, async pools, managed memory, pinned or zero-copy host memory, driver-internal allocations) | raw bytes | replayed raw | no scan of kernel params at SAVE; none of these entry points is hooked. `FOUNDRY_SGLANG_CHECK_ARCHIVE=1` (or `python -m foundry.integration.sglang.archive_check`) scans a saved archive for in-region pointers that lie outside the recorded layout |
