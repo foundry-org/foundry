@@ -52,7 +52,7 @@ flowchart BT
 
 | Aspect | vLLM | SGLang |
 |---|---|---|
-| Graph capture seam | MRV2 `CudaGraphManager.capture` (FULL); breakable PIECEWISE graphs refused (native fallback) for now | `FullCudaGraphBackend.capture_one` (inside the decode / prefill runner `capture`) |
+| Graph capture seam | MRV2 `CudaGraphManager.capture` (FULL) and `BreakableCUDAGraphWrapper._capture` (breakable PIECEWISE) | `FullCudaGraphBackend.capture_one` (inside the decode / prefill runner `capture`) |
 | Pre-graph warmup | `kernel_warmup` skipped; vLLM's other warmups run on SAVE and LOAD alike (experimental lean switches skip them) | sglang's own `BaseRunner.warmup()` (no model forward), unchanged on SAVE and LOAD |
 | Profile forward | yes on SAVE and LOAD (LOAD uses SAVE's KV budget); single-pass SAVE | no startup profile forward (LOAD replays the saved `MemoryPoolConfig` instead of running `_resolve_memory_pool_config`) → single-pass SAVE |
 | Compile interaction | `torch.compile` must be off (`--compilation-config '{"mode": 0}'`), else native fallback | `TORCHDYNAMO_DISABLE=1` is pinned (`pins.ENV_PINS`), so sglang's compiled helpers run eagerly |
