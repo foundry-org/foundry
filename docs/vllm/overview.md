@@ -208,6 +208,18 @@ The exclusions are logged and recorded in the identity, so an archive restores o
   experimental switches, the world size and Foundry's allocation region (`base_addr`, `region_size`,
   `scratch_space_size`: the graphs hold absolute addresses inside it).
 
+## Disaggregated prefill and decode
+
+With vLLM's native persistence interface, use the built-in `NixlConnector` with CUDA buffers and
+one-way pull transfers. Set `--kv-transfer-config` to
+`'{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'` on prefill and
+`'{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'` on decode.
+
+Use a separate archive directory for each role. SAVE and LOAD must agree on the transfer
+configuration except for `engine_id`. Let vLLM generate a fresh ID on each start. NIXL registers
+the live KV cache and exchanges connection information at runtime. The archive contains no
+transfer handles or request KV data.
+
 ## Fallback
 
 `api.Unsupported` is raised before distributed init, per rank; the worker logs it and vLLM captures natively. Right
@@ -221,7 +233,7 @@ too the ranks agree and all start natively together.
 |---|---|
 | `vllm source` | vLLM is not a 0.34.x release, or a pinned function's source differs from 0.34.0's |
 | `process` | the worker started without Foundry's hook (for example `VLLM_ENABLE_V1_MULTIPROCESSING=0`) |
-| `config` | torch.compile on (pass `--compilation-config '{"mode": 0}'`), extensible KV cache, sleep mode, multi-node, pipeline parallelism, prefill or decode context parallelism, an all-to-all backend other than `allgather_reducescatter` without its mechanism (above: its patch, an unchanged pinned source, its window), EPLB without its communicator patch, elastic EP, DBO / microbatching, weight offloading to CPU, KV cache offloading, multimodal encoder CUDA graphs, speculative decoding, LoRA, KV transfer, a non-`mp`/`uni` executor, `PYTORCH_CUDA_ALLOC_CONF` (or `PYTORCH_ALLOC_CONF`) with `expandable_segments:True` or a backend other than `native`; `enforce_eager` is a quiet no-op |
+| `config` | torch.compile on (pass `--compilation-config '{"mode": 0}'`), extensible KV cache, sleep mode, multi-node, pipeline parallelism, prefill or decode context parallelism, an all-to-all backend other than `allgather_reducescatter` without its mechanism (above: its patch, an unchanged pinned source, its window), EPLB without its communicator patch, elastic EP, DBO / microbatching, weight offloading to CPU, KV cache offloading, multimodal encoder CUDA graphs, speculative decoding, LoRA, KV transfer outside [native NIXL pull](#disaggregated-prefill-and-decode), a non-`mp`/`uni` executor, `PYTORCH_CUDA_ALLOC_CONF` (or `PYTORCH_ALLOC_CONF`) with `expandable_segments:True` or a backend other than `native`; `enforce_eager` is a quiet no-op |
 | `archive` | LOAD: a rank has no finished SAVE, its `identity.json` differs from this engine's, or the archive cannot be read. SAVE: the rank directory is neither empty nor a Foundry archive, or cannot be read or written |
 | `region` | Foundry's allocation region cannot be reserved at `base_addr` (another mapping overlaps it) |
 | `distributed init` | another rank of the engine fell back at one of the steps above |
