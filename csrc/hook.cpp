@@ -4583,7 +4583,7 @@ boost::json::object save_hook_events_to_json() {
   return root;
 }
 
-void replay_hook_events_from_json(const boost::json::object& events_obj) {
+std::string replay_hook_events_from_json(const boost::json::object& events_obj) {
   namespace json = boost::json;
 
   if (events_obj.contains("start_base_addr")) {
@@ -4591,21 +4591,20 @@ void replay_hook_events_from_json(const boost::json::object& events_obj) {
     if (start_base_addr >= tls_storage.current_alloc_base_addr) {
       tls_storage.current_alloc_base_addr = static_cast<CUdeviceptr>(start_base_addr);
     } else {
-      // LOAD mode consumed more memory than SAVE mode before graph loading.
-      // This means allocations happened in a different order or additional allocations
-      // occurred that weren't present during SAVE.
-      fprintf(stderr, "[HOOK] ERROR: Memory offset mismatch during replay\n");
-      fprintf(stderr, "[HOOK]   Current offset: 0x%llx (%.2f MB from base)\n",
-              (unsigned long long)tls_storage.current_alloc_base_addr,
-              (tls_storage.current_alloc_base_addr - (size_t)tls_storage.region.base) /
-                  (1024.0 * 1024.0));
-      fprintf(stderr, "[HOOK]   Expected start: 0x%llx (%.2f MB from base)\n",
-              (unsigned long long)start_base_addr,
-              (start_base_addr - (size_t)tls_storage.region.base) / (1024.0 * 1024.0));
-      fprintf(stderr, "[HOOK]   Difference: %.2f MB\n",
-              (tls_storage.current_alloc_base_addr - start_base_addr) / (1024.0 * 1024.0));
-      fprintf(stderr, "[HOOK] HINT: Ensure LOAD mode has identical initialization as SAVE mode\n");
-      abort();
+      // LOAD allocated in the region before this graph what SAVE did not (or in
+      // another order). Nothing of this graph is mapped yet: the caller raises.
+      const auto base = reinterpret_cast<uint64_t>(tls_storage.region.base);
+      const auto current = static_cast<uint64_t>(tls_storage.current_alloc_base_addr);
+      char msg[512];
+      std::snprintf(msg, sizeof(msg),
+                    "LOAD's region cursor 0x%llx (%.2f MB from base) is past SAVE's start 0x%llx "
+                    "(%.2f MB) for this graph, %.2f MB ahead: LOAD allocated in the region before "
+                    "this graph what SAVE did not",
+                    (unsigned long long)current, (current - base) / (1024.0 * 1024.0),
+                    (unsigned long long)start_base_addr,
+                    (start_base_addr - base) / (1024.0 * 1024.0),
+                    (current - start_base_addr) / (1024.0 * 1024.0));
+      return msg;
     }
   }
 
@@ -4683,6 +4682,7 @@ void replay_hook_events_from_json(const boost::json::object& events_obj) {
       note_recorded_event("free", static_cast<CUdeviceptr>(ptr), 0);
     }
   }
+  return {};
 }
 
 void set_pack_fatbins_on_exit(bool enabled) {
