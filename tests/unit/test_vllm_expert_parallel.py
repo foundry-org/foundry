@@ -596,3 +596,54 @@ def test_deep_gemm_is_initialized_before_the_first_capture(monkeypatch, supporte
     monkeypatch.delitem(sys.modules, "vllm.utils.deep_gemm")
     monkeypatch.setattr(utils, "deep_gemm", None)
     rt._eager_deep_gemm_init()  # absent: no error
+
+
+def _fake_unit_scales(monkeypatch, use_mx=True):
+    from foundry.integration.vllm import runtime as rt
+
+    dg = types.ModuleType("vllm.utils.deep_gemm")
+    dg._unit_mx_scales = {}
+    dg._UNIT_UE8M0_X4 = 0x7F7F7F7F
+    dg.mqa_logits_use_mx_scales = lambda: use_mx
+    utils = types.ModuleType("vllm.utils")
+    utils.deep_gemm = dg
+    monkeypatch.setitem(sys.modules, "vllm", types.ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, "vllm.utils", utils)
+    monkeypatch.setitem(sys.modules, "vllm.utils.deep_gemm", dg)
+    monkeypatch.setattr(rt.torch.cuda, "current_device", lambda: 0)
+    real_full = rt.torch.full
+    monkeypatch.setattr(
+        rt.torch, "full", lambda size, v, dtype, device: real_full(size, v, dtype=dtype)
+    )
+    return rt, dg
+
+
+def _cfg(heads=64, tokens=8192, capture=512):
+    return types.SimpleNamespace(
+        model_config=types.SimpleNamespace(
+            hf_text_config=types.SimpleNamespace(index_n_heads=heads)
+            if heads
+            else types.SimpleNamespace()
+        ),
+        scheduler_config=types.SimpleNamespace(max_num_batched_tokens=tokens),
+        compilation_config=types.SimpleNamespace(max_cudagraph_capture_size=capture),
+    )
+
+
+def test_dsa_indexer_unit_scales_exist_before_the_first_capture(monkeypatch):
+    """SAVE and LOAD create vLLM's unit MX scales before the captures, filled and
+    sized for the largest batch, so no capture or eager step creates or grows them."""
+    rt, dg = _fake_unit_scales(monkeypatch)
+    rt._preallocate_mqa_logits_unit_scales(_cfg())
+    (bufs,) = dg._unit_mx_scales.values()
+    assert len(bufs) == 1 and bufs[0].numel() == 8192 * 64
+    assert bool((bufs[0] == 0x7F7F7F7F).all())
+    rt._preallocate_mqa_logits_unit_scales(_cfg())  # already large enough: kept
+    assert len(bufs) == 1
+
+
+@pytest.mark.parametrize("case", ["no_indexer", "not_sm100"])
+def test_dsa_indexer_unit_scales_skipped(monkeypatch, case):
+    rt, dg = _fake_unit_scales(monkeypatch, use_mx=case != "not_sm100")
+    rt._preallocate_mqa_logits_unit_scales(_cfg(heads=None if case == "no_indexer" else 64))
+    assert dg._unit_mx_scales == {}

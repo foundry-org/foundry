@@ -381,6 +381,41 @@ def _preallocate_flashinfer_allreduce_workspace(vllm_config: Any) -> None:
     fused_ar_norm._can_use_flashinfer(probe, tp_size)
 
 
+def _preallocate_mqa_logits_unit_scales(vllm_config: Any) -> None:
+    """Create vLLM's unit MX scales for the DSA indexer's MQA logits
+    (``deep_gemm._unit_mx_scales``, SM100) before the first capture, sized for
+    the largest batch.
+
+    vLLM creates the buffer on first use and keeps it for later calls; graphs
+    captured after that read it. Without a warm-up before the captures, SAVE
+    creates it inside the first breakable capture's indexer eager step, which
+    a LOAD never runs: the FULL graphs would read memory LOAD never filled,
+    and the small segment it pins on SAVE moves LOAD's region layout. A no-op
+    off SM100, without DeepGEMM, or for a model without the indexer."""
+    try:
+        from vllm.utils import deep_gemm as dg
+    except Exception:  # noqa: BLE001 - optional component
+        return
+    bufs_by_device = getattr(dg, "_unit_mx_scales", None)
+    use_mx = getattr(dg, "mqa_logits_use_mx_scales", None)
+    unit = getattr(dg, "_UNIT_UE8M0_X4", None)
+    if bufs_by_device is None or use_mx is None or unit is None or not use_mx():
+        return
+    hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+    heads = getattr(hf_config, "index_n_heads", None)
+    if not heads:
+        return
+    tokens = max(
+        int(getattr(vllm_config.scheduler_config, "max_num_batched_tokens", 0) or 0),
+        int(getattr(vllm_config.compilation_config, "max_cudagraph_capture_size", 0) or 0),
+    )
+    numel = tokens * int(heads)
+    device = torch.device("cuda", torch.cuda.current_device())
+    bufs = bufs_by_device.setdefault(device, [])
+    if numel and (not bufs or bufs[-1].numel() < numel):
+        bufs.append(torch.full((numel,), unit, dtype=torch.int32, device=device))
+
+
 def _eager_deep_gemm_init() -> None:
     """Run vLLM's DeepGEMM ``_lazy_init`` before the first capture.
 
@@ -421,13 +456,15 @@ def prepare_graph_capture(
 ) -> None:
     """Create the cuBLAS, attention and FlashInfer all-reduce workspaces at
     deterministic offsets, on the current stream and on Foundry's capture
-    stream, before the first capture or restore; initialize DeepGEMM."""
+    stream, before the first capture or restore; initialize DeepGEMM and the
+    DSA indexer's unit MX scales."""
     if device is not None:
         _eager_inductor_lazy_init(device)
     _eager_deep_gemm_init()
     fops.preallocate_cublas_workspaces()
     if vllm_config is not None:
         _preallocate_flashinfer_allreduce_workspace(vllm_config)
+        _preallocate_mqa_logits_unit_scales(vllm_config)
     _preallocate_attention_workspaces(metadata_builders)
     if foundry_pkg.graph.default_capture_stream is None:
         foundry_pkg.graph.default_capture_stream = torch.cuda.Stream()
