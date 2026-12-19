@@ -1,4 +1,5 @@
 // CPU driver for include/EdgeDigest.h (tests/unit/test_graph_manifest.py).
+// Build: g++ -std=c++17 -I include -I third_party/boost (Crc64.h uses Boost.CRC).
 //   edge_digest_driver [from,to,from_port,to_port,edge_type]...
 // Prints the digest CUDAGraph::save appends to the topology key for these edges.
 #include "EdgeDigest.h"

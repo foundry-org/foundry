@@ -3,9 +3,10 @@
 """save_graph_manifest: which saved graphs share a template.
 
 The topology key ends in a digest of the dependency edges (include/EdgeDigest.h,
-appended by CUDAGraph::save). The header is compiled with g++ into a small driver
-(tests/unit/csrc/edge_digest_driver.cpp) and the keys of the graph files below
-carry the digest it prints. No GPU or CUDA library is involved.
+appended by CUDAGraph::save). The header is compiled with g++ and the Boost
+headers into a small driver (tests/unit/csrc/edge_digest_driver.cpp) and the keys
+of the graph files below carry the digest it prints. No GPU or CUDA library is
+involved.
 """
 
 import json
@@ -37,9 +38,13 @@ def digest(tmp_path_factory):
     repo = Path(__file__).resolve().parents[2]
     exe = tmp_path_factory.mktemp("drv") / "edge_digest_driver"
     src = repo / "tests" / "unit" / "csrc" / "edge_digest_driver.cpp"
+    # Boost.CRC (include/Crc64.h): the vendored headers, else the compiler's own search path.
+    boost = repo / "third_party" / "boost"
+    includes = [f"-I{repo / 'include'}"]
+    if (boost / "boost" / "version.hpp").is_file():
+        includes.append(f"-I{boost}")
     subprocess.run(
-        [cxx, "-std=c++17", "-O1", "-Wall", "-Werror", f"-I{repo / 'include'}", str(src)]
-        + ["-o", str(exe)],
+        [cxx, "-std=c++17", "-O1", "-Wall", "-Werror", *includes, str(src), "-o", str(exe)],
         check=True,
     )
 
@@ -73,11 +78,11 @@ def _read(archive, name):
 
 
 def test_digest_values(digest):
-    """64-bit FNV-1a over the sorted rows: fixed values, so every process and
-    every build writes the same key for the same edges."""
-    assert digest([]) == "cbf29ce484222325"
-    assert digest(FORK) == "bbaccfe22bb719f6"
-    assert digest(CHAIN) == "f347dc944abd9a87"
+    """CRC-64 (include/Crc64.h) over the sorted rows: fixed values, so every
+    process and every build writes the same key for the same edges."""
+    assert digest([]) == "0000000000000000"
+    assert digest(FORK) == "bcddf9bc09423939"
+    assert digest(CHAIN) == "5457f4b05c63e704"
     # Ports and edge type are part of the edge.
     plain = [{"from": e["from"], "to": e["to"]} for e in FORK]
     assert len({digest(FORK), digest(CHAIN), digest(plain), digest(FORK[:1])}) == 4

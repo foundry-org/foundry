@@ -35,10 +35,10 @@
 #include <chrono>
 #include <filesystem>
 #include <boost/unordered/concurrent_flat_map.hpp>
-#include <boost/crc.hpp>
 #include <boost/format.hpp>
 #include <boost/json.hpp>
 #include "hook.h"
+#include "Crc64.h"
 // cuda.h maps cuEventDestroy to cuEventDestroy_v2. The hook also exports the
 // legacy symbol, which binaries built for the v1 API link directly.
 #undef cuEventDestroy
@@ -533,11 +533,7 @@ static bool prealloc_ensure_mapped(CUdeviceptr addr, size_t size, CUdevice devic
 }
 
 static uint64_t compute_hash(const std::vector<uint8_t>& data) {
-  boost::crc_optimal<64, 0x42F0E1EBA9EA3693ULL, 0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL, true,
-                     true>
-      crc;
-  crc.process_bytes(data.data(), data.size());
-  return crc.checksum();
+  return foundry::crc64(data.data(), data.size());
 }
 
 static BinaryFormat detect_binary_format(const void* data_ptr) {

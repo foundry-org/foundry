@@ -365,15 +365,18 @@ def test_event_flags_archived(saved, workload):
 
 
 def _edge_digest(dependencies):
-    """include/EdgeDigest.h: 64-bit FNV-1a over the sorted edge rows."""
+    """include/EdgeDigest.h: CRC-64 (include/Crc64.h; polynomial 0x42F0E1EBA9EA3693
+    reflected, initial value and final xor all ones) over the sorted edge rows."""
     import struct
 
     keys = ("from", "to", "from_port", "to_port", "edge_type")
-    digest = 0xCBF29CE484222325
+    crc = 2**64 - 1
     for row in sorted(tuple(e.get(k, 0) for k in keys) for e in dependencies):
         for byte in struct.pack("<5I", *row):
-            digest = ((digest ^ byte) * 0x100000001B3) & (2**64 - 1)
-    return f"{digest:016x}"
+            crc ^= byte
+            for _ in range(8):
+                crc = (crc >> 1) ^ (0xC96C5795D7870F42 if crc & 1 else 0)
+    return f"{crc ^ (2**64 - 1):016x}"
 
 
 @pytest.mark.parametrize("workload", ["compat", "events"])
