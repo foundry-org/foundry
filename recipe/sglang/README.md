@@ -12,7 +12,7 @@ The adapter is part of upstream SGLang (sgl-project/sglang#42254); no fork is ne
 
 | Component | Version | Notes |
 |---|---|---|
-| SGLang | upstream SGLang (adapter `sglang.srt.utils.foundry_adapter`) | Requires Foundry integration API **2.x** with the minor its adapter asks for (`FOUNDRY_INTEGRATION_API_MIN_MINOR`); without `--cuda-graph-persistence` every Foundry call site is a no-op. |
+| SGLang | upstream SGLang `main`, installed from source (adapter `sglang.srt.utils.foundry_adapter`) | Stored FlashInfer tactics (sgl-project/sglang#54255) and breakable prefill graphs (sgl-project/sglang#54256) are on `main` and in no release yet. Requires Foundry integration API **2.x** with the minor its adapter asks for (`FOUNDRY_INTEGRATION_API_MIN_MINOR`); without `--cuda-graph-persistence` every Foundry call site is a no-op. |
 | Foundry | `foundry-core 0.1.0` (`INTEGRATION_API_VERSION = (2, 6)`) | `pip install "sglang[foundry]"`, or `pip install -e .` from this repo. Wheels from 0.1.0 require torch >= 2.14 with the wheel's CUDA major (SGLang pins torch 2.14.1 / cu130); 0.1.0rc5 and earlier wheels match one torch/CUDA pair (see the top-level README). |
 
 All scripts share one `foundry.toml` (`workspace_root = "foundry_archive"`); its `mode`
@@ -172,9 +172,11 @@ from the vLLM env so kernel pins don't clash:
 
 ```bash
 python3.12 -m venv venv && source venv/bin/activate
-# SGLang pulls the kernel stack as wheels (sglang-kernel, sgl-deep-ep, sgl-deep-gemm);
-# the [foundry] extra adds foundry-core.
-pip install "sglang[foundry]"
+# SGLang from source, on main (see "Which versions"); the [foundry] extra adds foundry-core.
+git clone https://github.com/sgl-project/sglang.git
+pushd sglang && pip install -e "python[foundry]" && popd
+# Once a release carries them, the wheel route works too:
+# pip install "sglang[foundry]"
 # ...or Foundry from this repo instead of the wheel:
 # pip install "cmake>=4.0" ninja wheel pytest
 # pushd foundry && pip install -e . --no-build-isolation && popd
@@ -357,15 +359,17 @@ SGL_EXTRA_ARGS="--cuda-graph-backend-prefill full --attention-backend flashinfer
 
 Where a script sets `--cuda-graph-backend-prefill disabled` itself, `SGL_EXTRA_ARGS` comes after it and wins.
 
-- `breakable` needs Foundry integration API 2.6 and an SGLang whose breakable backend hands its capture to Foundry
-  (sgl-project/sglang#54256); with another SGLang the request falls back to native capture with a
-  `[Foundry] unsupported at server args` line. A breakable graph is archived as its graph segments plus the list of
-  eager breaks between them; LOAD restores the segments and runs no forward.
+- `breakable` needs SGLang `main` (sgl-project/sglang#54256, Foundry integration API 2.6); an SGLang without it falls back
+  to native capture with a `[Foundry] unsupported at server args` line. A breakable graph is archived as its graph
+  segments plus the list of eager breaks between them; LOAD restores the segments and runs no forward.
 - `full` graphs go through the same capture hook as decode graphs. Plain SGLang cannot capture full prefill graphs
   for every model: the Qwen3.5 hybrids and DeepSeek-V4-Flash fail natively; use `breakable` for those.
 - A LOAD of an archive saved with another prefill backend or bucket list is refused: re-SAVE with the flags LOAD uses.
-- Graph dedup (`SGLANG_ENABLE_CUDA_GRAPH_DEDUP`) is not supported together with persisted breakable graphs; keep it
-  at `0`.
+- SGLang turns persistence off, with a warning, and starts natively when one of these is set or resolves to on:
+  graph dedup (`SGLANG_ENABLE_CUDA_GRAPH_DEDUP`; keep it at `0`), `--enable-hierarchical-cache`,
+  `--enable-unified-cache-external-linker`, `--is-embedding`, `--debug-cuda-graph`,
+  `SGLANG_ENABLE_PCIE_IPC_ALLREDUCE` and `--enable-decoder-swa-bounded-replay` (on by default for DeepSeek-V4.1).
+  The flag decides, not whether the model uses the feature.
 - The `ep2` recipe with the MTP draft needs `MAXBS=128`: with 256 the capture exceeds DeepEP's per-rank dispatch
   limit (`SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK`) and fails in plain SGLang too.
 

@@ -18,7 +18,7 @@ Status words: **pinned** (`pins.py` sets the value, `[Foundry] pin:` line; a con
 | flag / feature | status |
 |---|---|
 | two warm-up forwards and `post_warmup_hook` of `full_cuda_graph_backend.py` | skipped when Foundry is active (`capture_one` replaces the method); replaced by SGLang's `BaseRunner._warmup` pre-capture build and Foundry's `_begin_graph_layout` bootstraps (FlashInfer tactics, NCCL connections, SAVE: DeepGEMM runtime init) |
-| `--cuda-graph-backend-decode` / `-prefill`, `--cuda-graph-config`, disaggregation roles | decode `full`; prefill `full`, `breakable` (needs an SGLang that calls `capture_one_breakable`, API 2.6) or `disabled`; the default is pinned to `disabled`; the resolved graph config is checked again after the later cascades; `--disable-cuda-graph` leaves nothing to persist and Foundry steps aside quietly |
+| `--cuda-graph-backend-decode` / `-prefill`, `--cuda-graph-config`, disaggregation roles | decode `full`; prefill `full`, `breakable` (SGLang `main`, which calls `capture_one_breakable`, API 2.6) or `disabled`; the default is pinned to `disabled`; the resolved graph config is checked again after the later cascades; `--disable-cuda-graph` leaves nothing to persist and Foundry steps aside quietly |
 | `--cuda-graph-bs-*`, `--cuda-graph-max-bs-*`, `--disable-cuda-graph-padding`, prefill token buckets | the archive holds one graph per shape in capture order; LOAD errors when the capture loop asks for a different shape or count |
 | graph variants (`ShapeKey.attention_variant`, `ShapeKey.logits_variant`) | rejected per shape (`hooks._graph_variant`) |
 | `--enable-profile-cuda-graph` | pinned off (a contrary value is rejected) |
