@@ -173,28 +173,21 @@ def patch_jit_warmup() -> None:
 
 def patch_profile_run() -> None:
     """Replaced by: seam e0 (``prepare_profile_run`` at the start of the
-    profile run, as vllm#74842's ``prepare_capture_state``) and a "skip the
-    profile run when the KV size is fixed" knob (seam L1), pinned at
-    activation.
+    profile run, as vllm#74842's ``prepare_capture_state``).
 
-    Calls ``api.prepare_profile_run`` first. EXPERIMENTAL (lean): skips the
-    memory-profiling forward; needs a fixed KV size (LOAD reuses SAVE's
-    archived budget anyway)."""
+    Calls ``api.prepare_profile_run`` first. vLLM runs the profile run only
+    when it profiles memory (a recording start, or an archive without a
+    memory plan); with a plan ``replay_kv_budget`` skips it on SAVE and LOAD."""
     from vllm.v1.worker.gpu import model_runner
 
-    from foundry.integration.vllm import hooks
+    from foundry.integration.vllm import api
 
     cls = model_runner.GPUModelRunner
     orig = cls.profile_run
 
-    from foundry.integration.vllm import api
-
     @functools.wraps(orig)
     def patched(self, *args, **kwargs):
         api.prepare_profile_run(self.vllm_config)
-        if hooks.skip_warmup("profile_run"):
-            log.info("[foundry] lean: skipped profile_run")
-            return None
         return orig(self, *args, **kwargs)
 
     cls.profile_run = patched
@@ -248,8 +241,10 @@ def patch_load_model() -> None:
 
 
 def patch_determine_available_memory() -> None:
-    """Replaced by: seam c4, ``replay_kv_budget`` at the top and
-    ``record_kv_budget`` at the return of ``Worker.determine_available_memory``."""
+    """Replaced by: seam c4, ``replay_kv_budget`` at the top (a budget from the
+    memory plan: vLLM's profiling does not run) and ``record_kv_budget`` at
+    the return of ``Worker.determine_available_memory`` (with vLLM's peak
+    activation memory, for the plan)."""
     import vllm.v1.worker.gpu_worker as gpu_worker
 
     from foundry.integration.vllm import api
@@ -264,7 +259,10 @@ def patch_determine_available_memory() -> None:
         budget = api.replay_kv_budget()
         if budget is not None:
             return budget
-        return api.record_kv_budget(orig(self))
+        measured = orig(self)
+        return api.record_kv_budget(
+            measured, peak_activation=getattr(self, "peak_activation_memory", None)
+        )
 
     cls.determine_available_memory = patched
 
@@ -276,8 +274,8 @@ def patch_profile_cudagraph_memory() -> None:
     capture backends while it profiles graph memory (``_capture_mem_samples``
     set).
 
-    A lean LOAD returns SAVE's estimate without the pass; otherwise vLLM's
-    throwaway graph-memory profile runs with Foundry's mode set to none
+    vLLM's throwaway graph-memory profile runs (only when vLLM profiles
+    memory: with a memory plan it never does) with Foundry's mode set to none
     (``hooks.profiling_capture``), so its graphs are captured natively, and
     then drops the profiling block tables vLLM's teardown keeps on the runner
     (``hooks.release_profiling_state``)."""

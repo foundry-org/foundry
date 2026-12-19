@@ -21,7 +21,9 @@ integration). Version history:
   PIECEWISE graphs).
 - 1.2: :func:`prepare_profile_run`, :func:`capture_warmup`,
   :func:`replay_graph_memory_estimate` and :func:`record_graph_memory_estimate`
-  (lean LOAD, ``[lean_load]``).
+  (lean LOAD, ``[lean_load]``); the memory plan: :func:`replay_kv_budget`
+  returns a budget on SAVE and LOAD, :func:`record_kv_budget` takes
+  ``peak_activation``.
 
 Call sites (vLLM side, in process order). Each entry gives the vLLM site, the
 function(s), the seam ID of the vLLM hook spec, and today's interim stand-in:
@@ -88,11 +90,17 @@ agree over vLLM's world CPU group and fall back natively together; the
 function deactivates itself instead of raising. LOAD has no fallback once it
 mapped the KV cache: a failure after that is an error.
 
+Memory plan. vLLM's profiling (the profile run and the graph-memory estimate)
+allocates on first use what depends on the process, so SAVE and LOAD do not
+run it: a recording start (a SAVE with no plan for this engine) profiles,
+writes the KV budget and peak memory to the rank directory and captures its
+graphs natively; later SAVEs and their LOADs take those sizes
+(:func:`replay_kv_budget`) and allocate alike.
+
 Lean LOAD (the TOML's ``[lean_load]``, off by default) is not a fallback: LOAD
-skips vLLM's graph-memory estimate (:func:`replay_graph_memory_estimate`) or
-the warm-ups before restored graphs (:func:`capture_warmup`) only when SAVE's
-record shows the pass left nothing LOAD needs and every rank agrees, and runs
-the pass as SAVE did otherwise.
+skips the warm-ups before restored graphs (:func:`capture_warmup`) only when
+SAVE's record shows they left nothing LOAD needs and every rank agrees, and
+runs them as SAVE did otherwise.
 """
 
 from __future__ import annotations
@@ -286,20 +294,30 @@ def declare_external_weights(name: str, ranges: Any, token: str) -> None:
 
 def replay_kv_budget() -> int | None:
     """Top of ``Worker.determine_available_memory`` (every rank): the KV budget
-    to return without profiling, or None to profile. Only an (experimental)
-    lean LOAD returns one, after placing the KV cache as
-    :func:`record_kv_budget` does; a plain LOAD profiles like its SAVE so that
-    both allocate alike."""
+    to return without vLLM's profiling, or None to profile.
+
+    The budget comes from the memory plan (``memory_plan.json`` in the rank
+    directory, measured by a recording start of the same engine), on SAVE and
+    LOAD alike when the plan is valid on every rank, so neither runs the
+    profile run or the graph-memory estimate and both allocate alike. SAVE
+    records the budget and the ``kv_cache`` layout point; LOAD places SAVE's
+    KV cache as :func:`record_kv_budget` does. None: a SAVE without a usable
+    plan (a recording start: vLLM profiles and :func:`record_kv_budget`
+    writes the plan), a LOAD of an archive saved without one, or a LOAD that
+    falls back natively."""
     from foundry.integration.vllm import hooks
 
     return hooks.replay_kv_budget()
 
 
-def record_kv_budget(measured: int) -> int:
+def record_kv_budget(measured: int, *, peak_activation: int | None = None) -> int:
     """End of ``Worker.determine_available_memory`` (every rank, after vLLM's
     profiling and before the KV cache is allocated) with the profiled budget;
-    returns the budget to use. SAVE records ``measured`` and the cursor and
-    returns ``measured``. LOAD must allocate SAVE's KV cache at SAVE's
+    returns the budget to use. A recording start (see :func:`replay_kv_budget`)
+    writes the memory plan from ``measured`` and ``peak_activation`` (vLLM's
+    ``Worker.peak_activation_memory``) and continues natively. Otherwise SAVE
+    records ``measured`` and the cursor and returns ``measured``, and LOAD must
+    allocate SAVE's KV cache at SAVE's
     addresses (the graphs read it and the memory after it): when the cursor is
     SAVE's, SAVE's budget is within what ``measured`` allows, and the GPU has
     the free memory for the KV cache and graph memory, it maps them, starts
@@ -307,16 +325,17 @@ def record_kv_budget(measured: int) -> int:
     otherwise every rank falls back natively and gets ``measured``."""
     from foundry.integration.vllm import hooks
 
-    return hooks.record_kv_budget(measured)
+    return hooks.record_kv_budget(measured, peak_activation=peak_activation)
 
 
 def prepare_profile_run(vllm_config: Any) -> None:
     """Start of ``GPUModelRunner.profile_run`` (every rank, SAVE and LOAD alike):
     creates what vLLM creates lazily inside its graph-memory estimate
     (FlashInfer's TRT-LLM attention workspace, vLLM's FlashInfer all-reduce
-    workspace), so that the estimate leaves nothing behind and a lean LOAD may
-    skip it. The memory counts in the profile run's peak instead of the
-    estimate, so the KV budget is unchanged."""
+    workspace), so that the estimate leaves nothing behind. The memory counts
+    in the profile run's peak instead of the estimate, so the KV budget is
+    unchanged. :func:`replay_kv_budget` calls it at the same point when vLLM
+    does not profile."""
     from foundry.integration.vllm import hooks
 
     hooks.prepare_profile_run(vllm_config)
@@ -325,12 +344,9 @@ def prepare_profile_run(vllm_config: Any) -> None:
 def replay_graph_memory_estimate() -> int | None:
     """Top of vLLM's graph-memory estimate (``profile_cudagraph_memory``, every
     rank): the estimate to use without running the throwaway capture pass, or
-    None to run it. Only a LOAD returns one (``[lean_load]
-    skip_graph_memory_estimate``): SAVE's measured estimate, when SAVE's
-    estimate left nothing allocated in Foundry's region, LOAD reached it at
-    SAVE's region offset, and every rank agrees. LOAD then continues at the
-    offset where SAVE's estimate ended, so the KV cache sizing and the
-    ``kv_cache`` layout point stay SAVE's."""
+    None to run it. Always None: vLLM runs the estimate only when it profiles
+    memory, and then on SAVE and LOAD alike (with a memory plan it never runs,
+    :func:`replay_kv_budget`)."""
     from foundry.integration.vllm import hooks
 
     return hooks.replay_graph_memory_estimate()
@@ -338,8 +354,8 @@ def replay_graph_memory_estimate() -> int | None:
 
 def record_graph_memory_estimate(estimate: int) -> int:
     """End of vLLM's graph-memory estimate when it ran (every rank), with its
-    result; returns the estimate to use (``estimate``). SAVE records it, where
-    it ended and what it left allocated, for a later lean LOAD."""
+    result; returns the estimate to use (``estimate``). A recording start
+    keeps it in the memory plan."""
     from foundry.integration.vllm import hooks
 
     return hooks.record_graph_memory_estimate(estimate)

@@ -14,11 +14,10 @@ virtual-address region and the archive directory. Every key is optional::
     # hook_library_path = "/abs/path/libcuda_hook.so"   # default: next to foundry.ops
 
     [lean_load]  # LOAD-only shortcuts, off by default (SAVE is unchanged)
-    skip_graph_memory_estimate = true
     skip_restore_warmup = true
 
-    [experimental]  # lean SAVE/LOAD, off by default
-    skip_profile_run = false
+    [experimental]  # off by default
+    skip_jit_warmup = false
 
     # accept_external_weights = true  # weights its loader declares at fixed
     #                                 # addresses (api.declare_external_weights)
@@ -56,14 +55,20 @@ logger = logging.getLogger("vllm.foundry.config")
 SAVE_STARTED = "save_started.json"
 # Written last into a rank's archive directory by a SAVE that finished.
 SAVE_COMPLETE = "save_complete.json"
-# SAVE's KV cache budget, written right after vLLM's profiling.
+# SAVE's KV cache budget, written at the "kv_cache" layout point.
 KV_CACHE_BUDGET = "kv_cache_budget.json"
+# The memory plan: the sizes vLLM's profiling measured in a recording start
+# (a SAVE that found no plan for this engine). SAVE and LOAD size the KV cache
+# from it and run no profiling pass (hooks.replay_kv_budget). SAVE keeps it
+# when it replaces the rank directory.
+MEMORY_PLAN = "memory_plan.json"
 # Files only a Foundry SAVE writes into a rank directory. SAVE replaces an
 # existing rank directory only when it holds one of them (or nothing).
 ARCHIVE_MARKERS = (
     SAVE_STARTED,
     SAVE_COMPLETE,
     KV_CACHE_BUDGET,
+    MEMORY_PLAN,
     "identity.json",
     "final_alloc_offset.json",
     "graph_manifest.json",
@@ -76,6 +81,14 @@ class CUDAGraphExtensionMode(str, enum.Enum):
     LOAD = "load"
 
 
+# Switches of earlier revisions that the memory plan replaced: accepted with a
+# warning and ignored, so an existing TOML keeps working.
+RETIRED_SWITCHES = {
+    "lean_load": frozenset({"skip_graph_memory_estimate"}),
+    "experimental": frozenset({"skip_profile_run", "skip_cudagraph_memory_profile"}),
+}
+
+
 @dataclass
 class ExperimentalConfig:
     """Lean SAVE/LOAD switches. EXPERIMENTAL: off by default and kept for a
@@ -84,19 +97,16 @@ class ExperimentalConfig:
     Each switch changes the allocation sequence, so it must have the same value
     on SAVE and LOAD (the archive identity records them):
 
-    - ``skip_cudagraph_memory_profile``: skip vLLM's throwaway graph-memory
-      profiling capture (needs ``VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0``,
-      which activation sets for the engine processes);
     - ``skip_capture_warmup``: skip the eager warmup forward before each capture;
-    - ``skip_jit_warmup``: skip the runner's ``warmup_kernels`` pass;
-    - ``skip_profile_run``: skip the memory-profiling forward (needs a fixed KV
-      size: ``--num-gpu-blocks-override`` or ``--kv-cache-memory-bytes``).
+    - ``skip_jit_warmup``: skip the runner's ``warmup_kernels`` pass.
+
+    vLLM's memory profiling (the profile run and the graph-memory estimate)
+    needs no switch: with a memory plan SAVE and LOAD skip it alike
+    (``MEMORY_PLAN``).
     """
 
-    skip_cudagraph_memory_profile: bool = False
     skip_capture_warmup: bool = False
     skip_jit_warmup: bool = False
-    skip_profile_run: bool = False
 
     def enabled(self) -> list[str]:
         return [f.name for f in fields(self) if getattr(self, f.name)]
@@ -115,11 +125,6 @@ class LeanLoadConfig:
     does the same whatever these say, so they are not in the archive identity
     and need no new SAVE:
 
-    - ``skip_graph_memory_estimate``: skip vLLM's throwaway graph-memory
-      estimate (``profile_cudagraph_memory``: a native capture of the largest
-      graphs) and use the estimate SAVE measured, so vLLM sizes the KV cache
-      from the same numbers. LOAD then moves the region cursor to where SAVE's
-      estimate ended (``kv_cache`` layout point unchanged).
     - ``skip_restore_warmup``: run only the first eager warm-up of each
       capture mode before the restored graphs (it creates vLLM's persistent
       output buffers) and skip the others. A restored graph runs no forward,
@@ -127,7 +132,6 @@ class LeanLoadConfig:
       SAVE (a graph could read it).
     """
 
-    skip_graph_memory_estimate: bool = False
     skip_restore_warmup: bool = False
 
     def enabled(self) -> list[str]:
@@ -225,6 +229,15 @@ class CUDAGraphExtensionConfig:
             ("experimental", ExperimentalConfig),
         ):
             table = dict(data.get(name, {}))
+            for key in sorted(RETIRED_SWITCHES.get(name, ()) & set(table)):
+                del table[key]
+                logger.warning(
+                    "[foundry] [%s] %s in %s is no longer used: SAVE and LOAD size "
+                    "memory from the memory plan and run no profiling pass",
+                    name,
+                    key,
+                    source,
+                )
             unknown = set(table) - {f.name for f in fields(table_cls)}
             if unknown:
                 raise ValueError(
@@ -327,9 +340,10 @@ def child_environment(
         "FOUNDRY_EARLY_RESERVE_BASE": hex(cfg.base_addr),
         "FOUNDRY_EARLY_RESERVE_SIZE": str(parse_size(cfg.region_size)),
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        # vLLM's own startup plan would set the KV size after the archive's
+        # identity is computed; Foundry's memory plan replaces it.
+        "VLLM_ENABLE_STARTUP_PLAN": "0",
     }
-    if cfg.experimental.skip_cudagraph_memory_profile:
-        updates["VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS"] = "0"
     return updates
 
 
@@ -399,9 +413,10 @@ LAYOUT_POINTS = ("load_model", "weights_loaded", "kv_cache", "capture")
 # the allocations that land in it, so that LOAD never holds more memory than
 # SAVE did at the same point:
 #   "weights":  [load_model, weights_loaded), before the weight load;
-#   "kv_cache": [kv_cache, end of SAVE), after vLLM's profiling, right before
-#               the KV cache is allocated (the KV cache, then the graphs' memory).
-# vLLM's profiling between them allocates and frees as on SAVE.
+#   "kv_cache": [kv_cache, end of SAVE), right before the KV cache is
+#               allocated (the KV cache, then the graphs' memory).
+# Between them LOAD does what SAVE did: nothing with a memory plan, vLLM's
+# profiling (allocated and freed as on SAVE) without one.
 PREMAP_STEPS = {"weights": "weights_loaded", "kv_cache": None}
 
 # How far SAVE's KV budget may exceed what LOAD's own profiling measured before
@@ -525,28 +540,66 @@ def overlap_bytes(ranges: list[tuple[int, int]], windows: list[tuple[int, int]])
     return total
 
 
-def estimate_skip_refusal(record: dict[str, Any] | None, cursor: int) -> str | None:
-    """Why LOAD must run vLLM's graph-memory estimate itself, or None when it
-    may use SAVE's (``record``, from SAVE's layout) and move the cursor to
-    where SAVE's estimate ended. ``cursor``: LOAD's region offset now."""
-    if record is None:
-        return "the archive has no record of SAVE's estimate (saved by an older integration)"
-    if int(record["leftover_bytes"]):
+# ---------------------------------------------------------------------------
+# Memory plan: the sizes SAVE and LOAD use instead of vLLM's profiling
+# ---------------------------------------------------------------------------
+
+MEMORY_PLAN_SCHEMA = 1
+
+
+def _canonical(value: Any) -> str:
+    """JSON form, so an identity read back from a file (lists) equals the
+    computed one (tuples)."""
+    return json.dumps(value, sort_keys=True)
+
+
+def memory_plan(
+    *,
+    identity: dict[str, Any],
+    kv_budget: int,
+    peak_activation: int,
+    graph_estimate: int,
+    workspace_bytes: list[int] | tuple[int, ...] = (),
+) -> dict[str, Any]:
+    """What a recording start keeps of vLLM's profiling: the KV cache budget
+    it measured, the transient peak above the memory allocated before the KV
+    cache (the profile run's activations and workspaces plus the graph-memory
+    estimate), the size of each slot of vLLM's shared workspace after it (the
+    profile run grows them; vLLM locks them after capture), and the engine
+    identity it was measured for."""
+    return {
+        "schema": MEMORY_PLAN_SCHEMA,
+        "identity": identity,
+        "kv_budget": int(kv_budget),
+        "peak_activation": int(peak_activation),
+        "graph_estimate": int(graph_estimate),
+        "workspace_bytes": [int(b) for b in workspace_bytes],
+    }
+
+
+def memory_plan_refusal(
+    plan: dict[str, Any] | None, identity: dict[str, Any], free_bytes: int
+) -> str | None:
+    """Why this start cannot size its memory from ``plan`` (None: it can).
+
+    ``free_bytes``: the device's free memory where vLLM would start profiling;
+    the KV cache and the peak above it must fit there, as they did when the
+    plan was measured."""
+    if plan is None:
+        return "no memory plan for this engine"
+    if plan.get("schema") != MEMORY_PLAN_SCHEMA:
+        return f"the memory plan has schema {plan.get('schema')!r}, not {MEMORY_PLAN_SCHEMA}"
+    if _canonical(plan.get("identity")) != _canonical(identity):
+        return "the memory plan was measured for another engine configuration"
+    need = (
+        int(plan["kv_budget"])
+        + int(plan["peak_activation"])
+        + sum(int(b) for b in plan.get("workspace_bytes", ()))
+    )
+    if need > free_bytes:
         return (
-            f"SAVE's estimate left {int(record['leftover_bytes'])} bytes allocated or "
-            "reserved in Foundry's region"
-        )
-    if "torch_leftover_bytes" not in record:
-        return "the archive has no record of what SAVE's estimate left live (an older integration)"
-    if int(record["torch_leftover_bytes"]):
-        return (
-            f"SAVE's estimate left {int(record['torch_leftover_bytes'])} bytes of live tensors "
-            "in torch's caching allocator"
-        )
-    if int(record["start"]) != cursor:
-        return (
-            f"the allocations before it differ from SAVE's "
-            f"(region offset {cursor:#x}, SAVE {int(record['start']):#x})"
+            f"the KV cache, workspace and peak memory of the plan ({_gib(need)}) exceed "
+            f"the free device memory ({_gib(free_bytes)})"
         )
     return None
 

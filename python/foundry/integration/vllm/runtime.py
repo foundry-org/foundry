@@ -222,16 +222,6 @@ def held_ranges() -> list[tuple[int, int]]:
     return list(fops.get_live_region_ranges()) + list(fops.get_carved_region_ranges())
 
 
-def live_bytes_between(start: int, end: int) -> int:
-    """Bytes the region holds now inside [start, end) (``held_ranges``)."""
-    return fconfig.overlap_bytes(held_ranges(), [(start, end)])
-
-
-def record_lean(name: str, record: dict[str, Any]) -> None:
-    """SAVE: what a pass a lean LOAD may skip left behind."""
-    _lean[name] = record
-
-
 def torch_allocated() -> int:
     """Bytes of live tensors in torch's caching allocator on this device."""
     return int(torch.cuda.memory_allocated())
@@ -254,15 +244,42 @@ def record_warmup_window(start: int, end: int, torch_left: int = 0, replayed: bo
     record["torch_leftover_bytes"] += int(torch_left)
 
 
-def advance_cursor_to(offset: int) -> None:
-    """LOAD: continue allocating at ``offset`` (forward only), as SAVE did
-    after a pass LOAD skipped."""
-    current = alloc_offset()
-    if offset < current:
-        raise RuntimeError(
-            f"[foundry] LOAD is past SAVE's region offset {offset:#x} (at {current:#x})"
-        )
-    fops.set_current_alloc_offset(offset)
+def _workspace_manager() -> Any:
+    from vllm.v1.worker.workspace import (
+        current_workspace_manager,
+        is_workspace_manager_initialized,
+    )
+
+    return current_workspace_manager() if is_workspace_manager_initialized() else None
+
+
+def workspace_sizes() -> list[int]:
+    """Bytes of each slot of vLLM's shared workspace (``WorkspaceManager``),
+    which the profile run grows to the largest batch's need."""
+    manager = _workspace_manager()
+    if manager is None:
+        return []
+    return [manager._workspace_size_bytes(w) for w in manager._current_workspaces]
+
+
+def grow_workspaces(sizes: list[int]) -> None:
+    """Grow vLLM's shared workspace slots to ``sizes`` (``workspace_sizes`` of
+    a profiled start), as the profile run would have: vLLM locks the workspace
+    after capture, and captured graphs read it. Resizes like
+    ``WorkspaceManager._ensure_workspace_size``: drop the slot, empty the
+    allocator cache, allocate."""
+    manager = _workspace_manager()
+    if manager is None:
+        return
+    slots = manager._current_workspaces
+    for i, size in enumerate(sizes[: len(slots)]):
+        if manager._workspace_size_bytes(slots[i]) >= size:
+            continue
+        slots[i] = None
+        manager._retained[i] = None
+        torch.accelerator.empty_cache()
+        with manager._alloc_context():
+            slots[i] = torch.empty((int(size),), dtype=torch.uint8, device=manager._device)
 
 
 def release_cached_memory() -> None:
@@ -526,9 +543,10 @@ def prepare_profiling_state(vllm_config: Any) -> None:
     state vLLM otherwise creates lazily inside its graph-memory estimate
     (FlashInfer's TRT-LLM attention workspace when a layer uses FlashInfer,
     vLLM's FlashInfer all-reduce workspace), so the estimate leaves nothing
-    behind and a lean LOAD may skip it (vllm#74842 builds the attention
-    workspaces at this point in vLLM itself). Memory made here counts in the
-    profile run's peak instead of the estimate, so the KV budget is unchanged.
+    behind; with a memory plan, where the profile run would start
+    (vllm#74842 builds the attention workspaces at this point in vLLM
+    itself). Memory made here counts in the profile run's peak instead of the
+    estimate, so the KV budget is unchanged.
     ``prepare_graph_capture`` later finds them made."""
     if _uses_flashinfer_attention(vllm_config):
         from vllm.v1.attention.backends.flashinfer import _get_trtllm_workspace_buffer

@@ -654,30 +654,36 @@ def test_dsa_indexer_unit_scales_skipped(monkeypatch, case):
 # ---------------------------------------------------------------------------
 
 
-def test_lean_load_creates_the_profile_run_workspaces_before_the_kv_point(tmp_path, monkeypatch):
-    # GPU (W204, Qwen3-30B-A3B-FP8 DP8/EP8): the lean SAVE's skipped profile run still ran
-    # prepare_profile_run (FlashInfer's 394 MiB workspace in the region) before the kv_cache
-    # point; a lean LOAD that skipped it fell 0x18a00000 behind there and started natively.
+def test_planned_load_creates_the_profile_run_workspaces_before_the_kv_point(tmp_path, monkeypatch):
+    # GPU (W204, Qwen3-30B-A3B-FP8 DP8/EP8): a SAVE that skipped the profile run still made
+    # its workspaces (FlashInfer's 394 MiB in the region) before the kv_cache point; a LOAD
+    # that skipped them fell 0x18a00000 behind there and started natively. With a memory plan
+    # SAVE and LOAD both make them at the same point.
     import json
 
     path = tmp_path / "foundry.toml"
-    path.write_text(
-        'mode = "load"\nhook_library_path = "/opt/foundry/libcuda_hook.so"\n'
-        "[experimental]\nskip_profile_run = true\nskip_cudagraph_memory_profile = true\n"
-    )
+    path.write_text('mode = "load"\nhook_library_path = "/opt/foundry/libcuda_hook.so"\n')
     assert api.activate(mode=None, config_path=str(path))
     config.get_config().workspace_dir = str(tmp_path)
-    (tmp_path / config.KV_CACHE_BUDGET).write_text(json.dumps({"available_bytes": 123}))
+    (tmp_path / config.KV_CACHE_BUDGET).write_text(
+        json.dumps({"available_bytes": 123, "planned": True})
+    )
+    plan = config.memory_plan(identity=None, kv_budget=123, peak_activation=0, graph_estimate=0)
+    (tmp_path / config.MEMORY_PLAN).write_text(json.dumps(plan))
     order = []
     rt = SimpleNamespace(
         prepare_profiling_state=lambda c: order.append(("prepare", c)),
+        free_device_memory=lambda: 1 << 40,
+        grow_workspaces=lambda sizes: order.append(("workspaces", tuple(sizes))),
         leave_graph_extension=lambda: None,
     )
     monkeypatch.setattr(hooks, "_runtime", lambda: rt)
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: ok)
     monkeypatch.setattr(
         hooks, "_place_kv_cache", lambda archived, measured: order.append(("kv", archived)) or True
     )
+    monkeypatch.setattr(hooks, "_identity", None)
     cfg = object()
     monkeypatch.setattr(hooks, "_vllm_config", cfg)
     assert api.replay_kv_budget() == 123
-    assert order == [("prepare", cfg), ("kv", 123)]
+    assert order == [("prepare", cfg), ("workspaces", ()), ("kv", 123)]

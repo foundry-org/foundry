@@ -64,6 +64,11 @@ PATCHED_SOURCES: dict[str, str] = {
     "vllm.v1.worker.gpu_worker:Worker.determine_available_memory": (
         "e3736e62ffb8dfc6cc911a16bae057d620a87a9c244415a2fd90bc57c4a023d1"
     ),
+    # runtime.workspace_sizes / grow_workspaces read and resize its slots as
+    # _ensure_workspace_size does (the memory plan's stand-in for the profile run).
+    "vllm.v1.worker.workspace:WorkspaceManager": (
+        "15db682f856ca248f445b4e9314380efc9fa6e82b27d70edda7d5c96614f6d95"
+    ),
     "vllm.model_executor.warmup.kernel_warmup:kernel_warmup": (
         "6644db3f2999f8cfb58f52f9e71a3cc137f25e94cea0ff43ec3f8d14835ddc24"
     ),
@@ -435,8 +440,6 @@ def config_unsupported_reason(
     """``(reason, quiet)`` when this engine configuration cannot be persisted,
     else None. ``quiet``: there is nothing to persist (no CUDA graphs).
     ``digest``: source digests of ``EP_SOURCES`` (tests)."""
-    from foundry.integration.vllm.config import get_config
-
     model = vllm_config.model_config
     parallel = vllm_config.parallel_config
     cache = vllm_config.cache_config
@@ -537,24 +540,4 @@ def config_unsupported_reason(
         return "LoRA is not supported yet", False
     if vllm_config.kv_transfer_config is not None:
         return "KV transfer connectors are not supported yet", False
-    cfg = get_config()
-    if (
-        cfg is not None
-        and cfg.experimental.skip_profile_run
-        and cache.num_gpu_blocks_override is None
-        and cache.kv_cache_memory_bytes is None
-    ):
-        return (
-            "experimental.skip_profile_run needs a fixed KV size: set "
-            "--num-gpu-blocks-override or --kv-cache-memory-bytes"
-        ), False
-    if (
-        cfg is not None
-        and cfg.experimental.skip_cudagraph_memory_profile
-        and environ.get("VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", "1") != "0"
-    ):
-        return (
-            "experimental.skip_cudagraph_memory_profile needs "
-            "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0"
-        ), False
     return None
