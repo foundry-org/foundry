@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the Foundry project
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import sys
@@ -767,36 +766,6 @@ class graph:
             self.stream_ctx.__exit__(exc_type, exc, tb)
 
 
-def _edges_digest(data: dict, filename: str) -> str:
-    """SHA-256 of a saved graph's dependency edges as sorted (from, to,
-    from_port, to_port, edge_type) rows, so the saved order does not matter.
-    A stripped on-demand graph keeps the digest of the edges it was saved with.
-
-    A file with neither edges nor digest was stripped by a Foundry that grouped
-    by topology_key alone. Its edges are not in the JSON any more and its old
-    group may mix graphs with different edges, so it is refused instead of
-    being regrouped (as an edgeless graph, possibly as a template)."""
-    if "dependencies" in data:
-        rows = sorted(
-            (
-                int(e["from"]),
-                int(e["to"]),
-                int(e.get("from_port", 0)),
-                int(e.get("to_port", 0)),
-                int(e.get("edge_type", 0)),
-            )
-            for e in data["dependencies"]
-        )
-        return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
-    if "dependencies_digest" in data:
-        return data["dependencies_digest"]
-    raise RuntimeError(
-        f"[foundry] {filename} has neither dependencies nor dependencies_digest: it was "
-        "stripped by a Foundry version that grouped graphs without their edges. "
-        "SAVE into an empty archive directory."
-    )
-
-
 def save_graph_manifest(
     archive_dir: str,
     enable_templates: bool = True,
@@ -814,15 +783,10 @@ def save_graph_manifest(
     member's template must be in the same call (members are stored without
     their dependencies).
 
-    Reads topology_key from each saved graph JSON, groups graphs by topology
-    and dependency edges, picks the first graph in each group as the template,
-    strips the dependencies array from on-demand (non-template) graphs to
-    reduce file size, and writes the manifest.
-
-    The topology key lists the node types (and cluster dims), not the edges.
-    A member is built with its template's edges, so two graphs with the same
-    node list and different edges must not share a template: the member's
-    kernels would run in the template's order.
+    Reads topology_key from each saved graph JSON, groups graphs by topology,
+    picks the first graph in each group as the template, strips the
+    dependencies array from on-demand (non-template) graphs to reduce file
+    size, and writes the manifest.
 
     Should be called after all graphs are captured and saved.
     """
@@ -850,8 +814,6 @@ def save_graph_manifest(
             return
         if not enable_templates:
             topo_key = f"{topo_key}#{filename}"
-        else:
-            topo_key = f"{topo_key}#e{_edges_digest(data, filename)}"
         part = partition(filename) if partition is not None else ""
         topology_keys.setdefault((part, topo_key), []).append(filename)
 
@@ -886,8 +848,6 @@ def save_graph_manifest(
         with open(json_path) as f:
             data = json.load(f)
         if "dependencies" in data:
-            # A repeated call (one per capture scope) must group this file as before.
-            data["dependencies_digest"] = _edges_digest(data, filename)
             del data["dependencies"]
             with open(json_path, "w") as f:
                 json.dump(data, f)

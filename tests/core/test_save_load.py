@@ -364,6 +364,32 @@ def test_event_flags_archived(saved, workload):
     assert binary == got, f".cugraph event flags {binary} != JSON {got}"
 
 
+def _edge_digest(dependencies):
+    """include/EdgeDigest.h: 64-bit FNV-1a over the sorted edge rows."""
+    import struct
+
+    keys = ("from", "to", "from_port", "to_port", "edge_type")
+    digest = 0xCBF29CE484222325
+    for row in sorted(tuple(e.get(k, 0) for k in keys) for e in dependencies):
+        for byte in struct.pack("<5I", *row):
+            digest = ((digest ^ byte) * 0x100000001B3) & (2**64 - 1)
+    return f"{digest:016x}"
+
+
+@pytest.mark.parametrize("workload", ["compat", "events"])
+def test_topology_key_ends_in_the_edge_digest(saved, workload):
+    """SAVE appends the digest of the graph's dependency edges to topology_key,
+    in the JSON and in the .cugraph."""
+    import json
+
+    archive = saved(workload) / "archive"
+    root = json.loads((archive / GRAPH_JSON).read_text())
+    assert root["dependencies"], "the workload has no edges"
+    key = root["topology_key"]
+    assert key.endswith("|E" + _edge_digest(root["dependencies"])), key
+    assert key.encode() in (archive / GRAPH_JSON.replace(".json", ".cugraph")).read_bytes()
+
+
 if __name__ == "__main__":
     mode, archive, *rest = sys.argv[1:]
     {"--save": _run_save, "--load": _run_load}[mode](archive, *rest)

@@ -21,6 +21,7 @@
 #include "BinaryGraphFormat.h"
 #include "ParamPatch.h"
 #include "GraphDependencies.h"
+#include "EdgeDigest.h"
 #include "ExecShare.h"
 
 // #define FOUNDRY_DEBUG  // Verbose logging (see README "Debugging"); same flag as hook.cpp
@@ -1739,7 +1740,7 @@ void CUDAGraph::save(const std::string& json_path, const OutputTensors& output_t
   }
 
   // Compute topology key = node types + cluster dim values and cluster counts
-  // per kernel node.
+  // per kernel node + a digest of the dependency edges.
   // cuGraphExecUpdate does NOT propagate kernel node attribute changes
   // (set via cuGraphKernelNodeSetAttribute) to the CUgraphExec — only
   // CUDA_KERNEL_NODE_PARAMS fields are updated. This means cluster dim
@@ -1755,6 +1756,9 @@ void CUDAGraph::save(const std::string& json_path, const OutputTensors& output_t
   // stride) then run with the template's value. Members of one template thus
   // launch every cluster kernel with the same number of clusters; a node
   // without clusters may still change its grid between members.
+  // A member is built with its template's dependencies, so the edges are in the
+  // key too, as a digest of the sorted (from, to, from_port, to_port, edge_type)
+  // rows: graphs with the same node list and other edges get a template each.
   // This is computed BEFORE common attr extraction (which removes per-node attrs).
   {
     std::string topology_key;
@@ -1823,6 +1827,13 @@ void CUDAGraph::save(const std::string& json_path, const OutputTensors& output_t
         }
       }
     }
+    std::vector<EdgeRow> edges;
+    edges.reserve(graph_dependencies.size());
+    for (const auto& dep : graph_dependencies) {
+      edges.push_back({static_cast<uint32_t>(dep.from_index), static_cast<uint32_t>(dep.to_index),
+                       dep.from_port, dep.to_port, dep.edge_type});
+    }
+    topology_key += "|E" + edge_digest(std::move(edges));
     root["topology_key"] = topology_key;
   }
 
