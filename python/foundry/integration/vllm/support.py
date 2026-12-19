@@ -400,8 +400,23 @@ def config_unsupported_reason(
         return "speculative decoding is not supported yet", False
     if vllm_config.lora_config is not None:
         return "LoRA is not supported yet", False
-    if vllm_config.kv_transfer_config is not None:
-        return "KV transfer connectors are not supported yet", False
+    transfer = vllm_config.kv_transfer_config
+    # In vLLM's native runner, pull NIXL registers the live KV cache at
+    # startup and transfers outside graph replay. Layerwise connectors may
+    # require Python synchronization that FULL replay would skip.
+    if transfer is not None and (
+        not getattr(compilation, "cuda_graph_persistence", None)
+        or transfer.kv_connector != "NixlConnector"
+        or transfer.kv_connector_module_path is not None
+        or transfer.kv_role not in ("kv_producer", "kv_consumer")
+        or transfer.kv_buffer_device != "cuda"
+        or transfer.kv_connector_extra_config.get("transfer_mode", "pull") != "pull"
+        or transfer.kv_connector_extra_config.get("bidirectional_kv_xfer", False)
+    ):
+        return (
+            "KV transfer requires native persistence and the built-in NixlConnector "
+            "with CUDA buffers and one-way pull for kv_producer or kv_consumer"
+        ), False
     cfg = get_config()
     if (
         cfg is not None
