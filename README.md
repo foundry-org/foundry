@@ -174,7 +174,7 @@ Release process (vendoring Boost, tagging, trusted publishing): [`docs/release.m
 ## Usage
 
 Foundry is used through an inference engine, not by calling its Python API
-directly. For SGLang, install `sglang[foundry]` and start the server with
+directly. For SGLang, install `sglang[foundry]` (from source on `main` for breakable prefill graphs) and start the server with
 `--cuda-graph-persistence save` once, then `--cuda-graph-persistence load`;
 the archive goes under `SGLANG_CACHE_DIR` unless a Foundry TOML names one;
 ready-to-run scripts per model and topology are in the
