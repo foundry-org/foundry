@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -160,6 +161,7 @@ def test_plugin_leaves_the_api_server_environment_alone(tmp_path, monkeypatch):
     # and the engine-core spawn is wrapped; no LD_PRELOAD in its own environment.
     from foundry.integration.vllm import patches, plugin
 
+    monkeypatch.setattr(plugin, "vllm_has_persistence_interface", lambda: False)
     path = _toml(tmp_path, f'mode = "load"\nhook_library_path = "{HOOK}"\n')
     for name in ("LD_PRELOAD", "FOUNDRY_MODE", "VLLM_WORKER_MULTIPROC_METHOD"):
         monkeypatch.delenv(name, raising=False)
@@ -180,6 +182,7 @@ def test_plugin_leaves_the_api_server_environment_alone(tmp_path, monkeypatch):
 def test_plugin_falls_back_when_the_spawn_cannot_be_wrapped(tmp_path, monkeypatch):
     from foundry.integration.vllm import patches, plugin
 
+    monkeypatch.setattr(plugin, "vllm_has_persistence_interface", lambda: False)
     path = _toml(tmp_path, f'mode = "save"\nhook_library_path = "{HOOK}"\n')
     monkeypatch.setenv("FOUNDRY_VLLM_CONFIG", path)
     monkeypatch.delenv("LD_PRELOAD", raising=False)
@@ -489,6 +492,53 @@ def _vllm_config(**changes):
 
 def test_supported_config_is_accepted():
     assert support.config_unsupported_reason(_vllm_config(), environ={}) is None
+
+
+@dataclass
+class Transfer:
+    engine_id: str
+    kv_role: str = "kv_consumer"
+    kv_connector: str = "NixlConnector"
+    kv_buffer_device: str = "cuda"
+    kv_connector_module_path: str | None = None
+    kv_connector_extra_config: dict = field(default_factory=dict)
+
+
+def test_native_nixl_digest_keeps_transfer_settings_except_endpoint_id():
+    cfg = _vllm_config(compilation_config__cuda_graph_persistence="save")
+    ordinary = identity.vllm_config_digest(cfg)
+    cfg.kv_transfer_config = Transfer("capture")
+    assert support.config_unsupported_reason(cfg, environ={}) is None
+    consumer = identity.vllm_config_digest(cfg)
+    assert consumer != ordinary
+    cfg.compilation_config.cuda_graph_persistence = "load"
+    cfg.kv_transfer_config = Transfer("serve")
+    assert identity.vllm_config_digest(cfg) == consumer
+    assert cfg.kv_transfer_config.engine_id == "serve"
+    cfg.kv_transfer_config.kv_role = "kv_producer"
+    assert support.config_unsupported_reason(cfg, environ={}) is None
+    assert identity.vllm_config_digest(cfg) != consumer
+    cfg.kv_transfer_config = Transfer("serve", kv_connector_extra_config={"backends": ["UCX"]})
+    assert identity.vllm_config_digest(cfg) != consumer
+
+
+@pytest.mark.parametrize(
+    "mode, options",
+    [
+        (None, {}),
+        ("save", {"kv_connector": "MultiConnector"}),
+        ("load", {"kv_connector_module_path": "custom"}),
+        ("save", {"kv_buffer_device": "cpu"}),
+        ("load", {"kv_role": "kv_both"}),
+        ("load", {"kv_connector_extra_config": {"transfer_mode": "push"}}),
+        ("save", {"kv_connector_extra_config": {"bidirectional_kv_xfer": True}}),
+    ],
+)
+def test_refuse_unsupported_transfer(mode, options):
+    cfg = _vllm_config(compilation_config__cuda_graph_persistence=mode)
+    cfg.kv_transfer_config = Transfer("engine", **options)
+    reason, quiet = support.config_unsupported_reason(cfg, environ={})
+    assert "NixlConnector" in reason and not quiet
 
 
 @pytest.mark.parametrize(
