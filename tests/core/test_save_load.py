@@ -26,6 +26,9 @@ Workloads:
                save (a graph is saved after its capture's events are gone)
 Load APIs: ``load`` (CUDAGraph.load) and ``builds`` (start_graph_builds +
 finish_graph_loads). compat also runs LOAD with FOUNDRY_MMAP_ARCHIVE=0.
+test_same_nodes_different_edges_get_different_keys has a SAVE of its own
+(``--save_fork_chain``): two graphs of three elementwise kernels, a fork and a
+chain, which differ only in their dependency edges.
 The builds path maps SAVE's layout span first (``map_saved_layout`` in
 _helpers: what the sglang route's preallocate_for_load_mode does).
 add, sgemm and hgemm_nvjet then change an input in place and replay once
@@ -393,6 +396,80 @@ def test_topology_key_ends_in_the_edge_digest(saved, workload):
     assert key.encode() in (archive / GRAPH_JSON.replace(".json", ".cugraph")).read_bytes()
 
 
+FORK_JSON = "graph_0_fork.json"
+CHAIN_JSON = "graph_1_chain.json"
+
+
+def _fork(x, sides):
+    """a = x + 1 on the capture stream, then b = a * 2 and c = a * 3 on a side
+    stream each: both fork from the capture stream and are joined back to it."""
+    s = torch.cuda.current_stream()
+    a = x + 1.0
+    outs = []
+    for side, factor in zip(sides, (2.0, 3.0)):
+        side.wait_stream(s)
+        with torch.cuda.stream(side):
+            outs.append(a * factor)
+    for side in sides:
+        s.wait_stream(side)
+    return outs
+
+
+def _chain(x, sides):
+    """The same three kernels on the capture stream: c is computed from b."""
+    b = (x + 1.0) * 2.0
+    return [b, b * 3.0]
+
+
+def _run_save_fork_chain(archive):
+    import foundry as fdry
+
+    _, stream = prefix_region(BASE_ADDR, REGION_SIZE_STR)
+    x = torch.full((256, 256), 1.0, device="cuda")
+    sides = (torch.cuda.Stream(), torch.cuda.Stream())
+    for body, name, want in ((_fork, FORK_JSON, (4.0, 6.0)), (_chain, CHAIN_JSON, (4.0, 12.0))):
+        with torch.cuda.stream(stream):
+            body(x, sides)  # warm-up
+        torch.cuda.synchronize()
+        graph = fdry.CUDAGraph()
+        with fdry.graph(graph):
+            outs = body(x, sides)
+        graph.replay()
+        torch.cuda.synchronize()
+        for out, value in zip(outs, want):
+            assert torch.equal(out, torch.full_like(x, value)), f"{name}: replay != {value}"
+        graph.save(os.path.join(archive, name), output_tensors=outs)
+    fdry.stop_allocation_region()
+
+
+def test_same_nodes_different_edges_get_different_keys(workdir):
+    """Two graphs with the same node list and different edges, a fork (0->1,
+    0->2) and a chain (0->1, 1->2): SAVE writes the same node part and another
+    edge digest for each, and save_graph_manifest gives each a template."""
+    import json
+
+    import foundry as fdry
+
+    run_phase(__file__, "save_fork_chain", workdir)
+    archive = workdir / "archive"
+    fork, chain = (json.loads((archive / name).read_text()) for name in (FORK_JSON, CHAIN_JSON))
+    edges = [sorted((e["from"], e["to"]) for e in g["dependencies"]) for g in (fork, chain)]
+    assert edges == [[(0, 1), (0, 2)], [(0, 1), (1, 2)]], edges
+
+    keys = [g["topology_key"] for g in (fork, chain)]
+    nodes = "KernelNode:0,KernelNode:0,KernelNode:0"
+    assert [key.split("|E")[0] for key in keys] == [nodes, nodes], keys
+    assert keys[0] != keys[1], f"one topology_key for a fork and a chain: {keys[0]}"
+    digests = [_edge_digest(g["dependencies"]) for g in (fork, chain)]
+    assert keys == [f"{nodes}|E{digest}" for digest in digests], keys
+
+    fdry.save_graph_manifest(str(archive))
+    manifest = json.loads((archive / "graph_manifest.json").read_text())
+    groups = [group["members"] for group in manifest["topology_groups"]]
+    assert groups == [[FORK_JSON], [CHAIN_JSON]], groups
+
+
 if __name__ == "__main__":
     mode, archive, *rest = sys.argv[1:]
-    {"--save": _run_save, "--load": _run_load}[mode](archive, *rest)
+    modes = {"--save": _run_save, "--load": _run_load, "--save_fork_chain": _run_save_fork_chain}
+    modes[mode](archive, *rest)
