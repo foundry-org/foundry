@@ -119,6 +119,7 @@ vLLM's lifecycle splits across the engine-core process and worker processes. Fou
 - [`save-load-workflow.md`](save-load-workflow.md) — serve scripts, TOML schema, expected logs, validation checks
 - [`memory-consistency.md`](memory-consistency.md) — what `memory_profiling` does that mandates two-pass SAVE, what's skipped on LOAD, and the silent-mismatch failure modes
 - [`moe-and-deepep.md`](moe-and-deepep.md) — DeepEP `use_fabric=True` on LOAD, NVSHMEM init ordering
+- [`validated-configs.md`](validated-configs.md) — tested vLLM configurations and summarized startup, restore, and TPOT measurements
 
 ## Scope
 
