@@ -74,7 +74,6 @@ Foundry ships engine integrations under `python/foundry/integration/`. Per-engin
 | Engine | Integration code | Documentation | Setup Instructions |
 |---|---|---|---|
 | SGLang | [`integration/sglang/`](python/foundry/integration/sglang/) | [`docs/sglang/overview.md`](docs/sglang/overview.md) | [`recipe/sglang/README.md`](recipe/sglang/README.md) |
-| vLLM | [`integration/vllm/`](python/foundry/integration/vllm/) | [`docs/vllm/overview.md`](docs/vllm/overview.md) | [`recipe/vllm/README.md`](recipe/vllm/README.md) |
 | TensorRT-LLM | [`integration/trtllm/`](python/foundry/integration/trtllm/) | [`docs/trtllm/overview.md`](docs/trtllm/overview.md) | [`recipe/trtllm/README.md`](recipe/trtllm/README.md) |
 
 ### Status
@@ -82,7 +81,7 @@ Foundry ships engine integrations under `python/foundry/integration/`. Per-engin
 | Engine | Single GPU | DP | TP | EP |
 |---|:---:|:---:|:---:|:---:|
 | SGLang | ✅ | ✅ | ✅ | ✅ |
-| vLLM | ✅ | ✅ | 🚧 | ✅ |
+| vLLM | 🚧 | 🚧 | 🚧 | 🚧 |
 | TensorRT-LLM | 🚧 | 🚧 | 🚧 | 🚧 |
 
 ✅ validated end-to-end (SAVE → LOAD → query) &nbsp;·&nbsp; 🚧 not yet
@@ -92,6 +91,12 @@ SGLang EP covers DeepEP low-latency (NVSHMEM) and DeepEP v2 (NCCL symmetric
 windows). Every SGLang configuration is validated with the full decode-graph set
 (batch sizes 1..256) for restore time, per-token latency and greedy-output
 equality against unmodified SGLang; see [`docs/sglang/validated-configs.md`](docs/sglang/validated-configs.md).
+
+The vLLM integration for vLLM's V1 model runner, which needed the
+foundry-org/vllm fork, was removed: upstream vLLM deleted the V1 runner
+([vllm-project/vllm#63373](https://github.com/vllm-project/vllm/pull/63373)).
+foundry-core 0.1.x keeps it for vLLM 0.21 with that fork. An integration for the
+V2 model runner on stock vLLM is in preparation.
 
 The SGLang adapter is part of upstream SGLang ([sgl-project/sglang#42254](https://github.com/sgl-project/sglang/pull/42254)): SGLang declares Foundry as an optional dependency (`sglang[foundry]`) and calls it through its in-tree adapter when `--cuda-graph-persistence` is set. No fork is needed. See the [SGLang recipe](recipe/sglang/README.md) for the supported versions.
 
@@ -178,8 +183,7 @@ directly. For SGLang, install `sglang[foundry]` (from source on `main` for break
 `--cuda-graph-persistence save` once, then `--cuda-graph-persistence load`;
 the archive goes under `SGLANG_CACHE_DIR` unless a Foundry TOML names one;
 ready-to-run scripts per model and topology are in the
-[SGLang recipe](recipe/sglang/README.md). For vLLM, see the
-[vLLM recipe](recipe/vllm/README.md).
+[SGLang recipe](recipe/sglang/README.md).
 
 ## Testing
 
