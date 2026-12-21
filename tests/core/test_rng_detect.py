@@ -327,6 +327,16 @@ def case_eager_rng(fdry, x, stream, archive):
 
 
 EAGER_BEFORE = {"eager_rng"}
+
+
+def case_retired_pools(fdry, x, stream, archive):
+    """With FOUNDRY_RNG_POOL_PAIRS=1, every capture after the first routes its RNG state
+    into a new pool (the full one retired and kept alive); LOAD replays them all."""
+    saved = [(n, *_capture(fdry, _rng_body(x))) for n in ("g0", "g1", "g")]
+    print(f"STATS {importlib.import_module('foundry.graph').capture_stats()}", flush=True)
+    return saved, ["g0", "g1", "g"]
+
+
 CASES = {n[len("case_") :]: f for n, f in list(globals().items()) if n.startswith("case_")}
 
 
@@ -426,6 +436,14 @@ EXPECTED = {
     "h4_thread_memcpy": ("refused", THREAD) if THREAD else ("saved", None),
     "s1_thread_freed": ("refused", THREAD) if THREAD else ("saved", None),
 }
+
+
+def test_rng_retired_pools(tmp_path):
+    env = {"FOUNDRY_RNG_POOL_PAIRS": "1"}
+    out = run_phase(__file__, "save", tmp_path, "retired_pools", env=env)
+    assert "OUTCOME saved" in out, out[-2000:]
+    assert "'pools': 3" in out and "'captures': 3" in out, out[-2000:]
+    assert "OUTCOME load bitwise" in run_phase(__file__, "load", tmp_path, "retired_pools", env=env)
 
 
 @pytest.mark.parametrize("case", list(EXPECTED))
