@@ -376,7 +376,34 @@ class _SaveCapture(bcg.BreakableCUDAGraphCapture):
         return result
 
 
+def _write_meta(ws, key, items, breaks, output, region, input_addresses) -> None:
+    spec = _Spec({}, region)
+    out_spec = spec.walk(output)
+    meta = dict(
+        schema=1,
+        descriptor=_desc_key(key),
+        items=items,
+        breaks=breaks,
+        output=dict(spec=out_spec, tensors=spec.tensors),
+        input_addresses=input_addresses,
+    )
+    with open(_meta_path(ws, key), "w") as f:
+        json.dump(meta, f)
+    segments = sum(1 for i in items if i[0] == "g")
+    _STATS["saved"] += 1
+    _STATS["segments"] += segments
+    _STATS["breaks"] += len(breaks)
+    log.info(
+        "[foundry] breakable SAVE %s: %d segments, %d breaks",
+        _desc_key(key),
+        segments,
+        len(breaks),
+    )
+
+
 def _save(key, capture_fn, pool, model, input_addresses):
+    """vLLM 0.34 (plugin): ``capture_fn(capture)`` runs vLLM's capture body
+    under a :class:`_SaveCapture`."""
     ws = require_workspace_dir()
     module_names = {id(m): n for n, m in model.named_modules()}
     capture = _SaveCapture(pool, key, ws, module_names, rt.get_state())
@@ -385,28 +412,72 @@ def _save(key, capture_fn, pool, model, input_addresses):
         output = capture_fn(capture)
     finally:
         rt.set_capture_active(False)
-    spec = _Spec({}, capture._region)
-    out_spec = spec.walk(output)
-    meta = dict(
-        schema=1,
-        descriptor=_desc_key(key),
-        items=capture.items,
-        breaks=capture.breaks,
-        output=dict(spec=out_spec, tensors=spec.tensors),
-        input_addresses=input_addresses,
+    _write_meta(ws, key, capture.items, capture.breaks, output, capture._region, input_addresses)
+    return capture, output
+
+
+def _describe_step(step, module_names, region) -> dict[str, Any]:
+    spec = _Spec(module_names, region)
+    rec = dict(
+        callee=_callee_ref(step.fn),
+        args=spec.walk(tuple(step.args)),
+        kwargs=spec.walk(dict(step.kwargs)),
     )
-    with open(_meta_path(ws, key), "w") as f:
-        json.dump(meta, f)
-    segments = sum(1 for i in capture.items if i[0] == "g")
-    _STATS["saved"] += 1
-    _STATS["segments"] += segments
-    _STATS["breaks"] += len(capture.breaks)
-    log.info(
-        "[foundry] breakable SAVE %s: %d segments, %d breaks",
-        _desc_key(key),
-        segments,
-        len(capture.breaks),
-    )
+    rec["tensors"] = spec.tensors
+    return rec
+
+
+def _save_interface(key, capture_fn, model, input_addresses):
+    """A vLLM with its own interface: ``capture_fn(graph_factory=...,
+    eager_collectives=True)`` runs vLLM's capture with Foundry graphs as the
+    segments and NCCL all-reduces as eager steps, and returns ``(capture,
+    output)``. The capture's segments (graph replays and ``EagerStep`` values,
+    in replay order) are then archived like the plugin route's."""
+    ws = require_workspace_dir()
+    state = rt.get_state()
+    graphs: list[Any] = []
+
+    def graph_factory():
+        graphs.append(FoundryCUDAGraph())
+        return graphs[-1]
+
+    rt.set_capture_active(True)
+    try:
+        capture, output = capture_fn(graph_factory=graph_factory, eager_collectives=True)
+    finally:
+        rt.set_capture_active(False)
+    module_names = {id(m): n for n, m in model.named_modules()}
+    region = persistent_windows()
+    items: list[list[Any]] = []
+    breaks: list[dict[str, Any]] = []
+    seg = 0
+    remaining = iter(graphs)
+    for step in capture.segments:
+        if isinstance(step, bcg.EagerStep):
+            items.append(["e", len(breaks)])
+            breaks.append(_describe_step(step, module_names, region))
+            continue
+        g = next(remaining)
+        if getattr(step, "__self__", None) is not g:
+            raise RuntimeError(
+                f"breakable SAVE {_desc_key(key)}: a segment is neither an EagerStep "
+                "nor the replay of the next Foundry graph"
+            )
+        name = graph_ops.build_graph_filename(
+            state.capture_index, CUDAGraphMode.PIECEWISE, key, seg
+        )
+        try:
+            g.save(os.path.join(ws, name), None)
+        except RuntimeError as e:
+            if "no nodes" not in str(e):
+                raise
+            items.append(["empty"])  # nothing captured between two breaks
+            _STATS["empty"] += 1
+        else:
+            items.append(["g", seg])
+            state.capture_index += 1
+            seg += 1
+    _write_meta(ws, key, items, breaks, output, region, input_addresses)
     return capture, output
 
 
@@ -418,7 +489,9 @@ def _restore(key, pool, model, input_addresses):
         meta = json.load(f)
     if meta.get("input_addresses") and meta["input_addresses"] != input_addresses:
         raise RuntimeError(f"breakable LOAD {_desc_key(key)}: input addresses differ from SAVE")
-    capture = bcg.BreakableCUDAGraphCapture(pool=pool)
+    interface = _has_interface()
+    segments: list[Any] = []
+    num_graphs = 0
     for item in meta["items"]:
         if item[0] == "empty":
             continue
@@ -426,16 +499,25 @@ def _restore(key, pool, model, input_addresses):
             ident = (CUDAGraphMode.PIECEWISE, key, item[1])
             graph, out = graph_ops.finish_graph_load(ident)
             state.loaded_graphs[ident] = (graph, out)
-            capture.segments.append(graph.replay)
-            capture._num_graphs += 1
+            segments.append(graph.replay)
+            num_graphs += 1
         else:
             b = meta["breaks"][item[1]]
             tensors = _rebuild_tensors(b["tensors"])
             callee = _resolve_callee(b["callee"])
             a = _build(b["args"], tensors, model)
             kw = _build(b["kwargs"], tensors, model)
-            capture.segments.append(functools.partial(callee, *a, **kw))
-            capture._num_eager_breaks += 1
+            if interface:
+                segments.append(bcg.EagerStep(callee, tuple(a), dict(kw)))
+            else:
+                segments.append(functools.partial(callee, *a, **kw))
+    if interface:
+        capture = bcg.BreakableCUDAGraphCapture.from_segments(segments)
+    else:
+        capture = bcg.BreakableCUDAGraphCapture(pool=pool)
+        capture.segments = segments
+        capture._num_graphs = num_graphs
+        capture._num_eager_breaks = len(segments) - num_graphs
     outs = _rebuild_tensors(meta["output"]["tensors"])
     output = _build(meta["output"]["spec"], outs, model)
     state.loaded_graphs[("breakable-output", key)] = (None, output)
@@ -449,12 +531,20 @@ def _restore(key, pool, model, input_addresses):
     return capture, output
 
 
+def _has_interface() -> bool:
+    """vLLM's breakable capture takes a graph factory and records eager steps
+    as ``EagerStep`` values (vLLM's CUDA graph persistence interface)."""
+    return hasattr(bcg, "EagerStep")
+
+
 def capture_one_breakable(key, capture_fn, *, pool, model, input_addresses):
-    """``api.capture_one_breakable``: SAVE runs ``capture_fn`` under a capture
-    whose segments are Foundry graphs and archives the segments and the eager
-    steps; LOAD restores them without calling it. Returns ``(capture, output)``."""
+    """``api.capture_one_breakable``: SAVE runs ``capture_fn`` with Foundry
+    graphs as the segments and archives the segments and the eager steps; LOAD
+    restores them without calling it. Returns ``(capture, output)``."""
     mode = get_graph_extension_mode()
     if mode == CUDAGraphExtensionMode.SAVE:
+        if _has_interface():
+            return _save_interface(key, capture_fn, model, input_addresses)
         return _save(key, capture_fn, pool, model, input_addresses)
     if mode == CUDAGraphExtensionMode.LOAD:
         return _restore(key, pool, model, input_addresses)

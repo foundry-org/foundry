@@ -85,9 +85,11 @@ pin. FlashInfer is not tuned under persistence: SAVE and LOAD serve the tactics 
 and stored in vLLM's FlashInfer autotune cache, so the captured, restored and eager kernels are the ones that start
 picked (a tuning pass would allocate differently on SAVE and LOAD). Nothing of FlashInfer's is kept in the archive. The
 engine processes start with `spawn`: the hook is loaded through `LD_PRELOAD`, which only a newly executed process
-reads. vLLM's adapter needs API 1.3. That first interface covers FULL decode graphs:
-`capture_one_breakable`, the eager NCCL marker and the lean LOAD skips still need their vLLM call sites, so breakable
-graphs and lean LOAD work only through the plugin on vLLM 0.34 for now.
+reads. vLLM's adapter needs API 1.3 for FULL decode graphs and calls `capture_one_breakable` from 1.4 on. For breakable
+graphs vLLM's capture takes a segment `graph_factory` (Foundry passes its graph class), records eager steps as
+`EagerStep(fn, args, kwargs)` values (archived as on the plugin route, without reading a closure) and, asked with
+`eager_collectives`, runs pynccl all-reduces as eager steps. The lean LOAD skips still need their vLLM call sites, so
+lean LOAD works only through the plugin on vLLM 0.34 for now.
 
 With vLLM's weight-cache daemon (`vllm preload`, engines on `--load-format ipc_cache`), start the daemon with
 `--weight-cache-backend vmm_ipc`. The engine then maps each daemon allocation at an address it reserves, and Foundry's

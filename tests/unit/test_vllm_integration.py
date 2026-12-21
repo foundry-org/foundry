@@ -319,7 +319,7 @@ API_FUNCTIONS = (
 
 def test_api_version_and_surface():
     major, minor = api.INTEGRATION_API_VERSION
-    assert (major, minor) == (1, 3)
+    assert (major, minor) == (1, 4)
     missing = [name for name in API_FUNCTIONS if not callable(getattr(api, name, None))]
     assert not missing
     assert "nccl_all_reduce" in api.EAGER_OPS

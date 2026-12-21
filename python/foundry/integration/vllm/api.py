@@ -40,6 +40,11 @@ integration). Version history:
   natively). The None return is a contract change for 1.0-1.2 callers that
   treat None as an error while active (the interim ``capture_hook.ApiBackend``
   raises on it); vLLM's adapter, the only caller of 1.3, handles it.
+- 1.4: :func:`capture_one_breakable` serves vLLM's interface (a breakable
+  capture with a segment ``graph_factory``, eager steps as ``EagerStep``
+  values, NCCL all-reduce as an eager step when asked); vLLM's adapter calls
+  it only from 1.4 on. Outside a :func:`capture_scope` it returns None, as
+  :func:`capture_one` does.
 
 Call sites (vLLM side, in process order). Each entry gives the vLLM site, the
 function(s), the seam ID of the vLLM hook spec, and today's interim stand-in:
@@ -129,7 +134,7 @@ from typing import Any
 
 logger = logging.getLogger("vllm.foundry.api")
 
-INTEGRATION_API_VERSION = (1, 3)
+INTEGRATION_API_VERSION = (1, 4)
 MODES = ("save", "load")
 # Path of the Foundry TOML of the engine; unset means the integration is off.
 CONFIG_ENV = "FOUNDRY_VLLM_CONFIG"
@@ -472,19 +477,24 @@ def uncaptured_allocations() -> Iterator[None]:
 
 def capture_one_breakable(
     key: Any,
-    capture_fn: Callable[[Any], Any],
+    capture_fn: Callable[..., Any],
     *,
     pool: Any,
     model: Any,
     input_addresses: Any,
 ):
     """In place of the capture of one breakable (PIECEWISE) entry keyed by the
-    ``BatchDescriptor`` ``key``. ``capture_fn(capture)`` is vLLM's capture body
-    run under ``capture`` (a ``BreakableCUDAGraphCapture``) and returns the
-    output. SAVE calls it with a capture whose segments are Foundry graphs and
-    archives the segments and the eager steps between them; LOAD does not call
-    it, restores the segments and rebuilds the eager steps (modules looked up
-    in ``model``). Returns ``(capture, output)``, or None to capture natively."""
+    ``BatchDescriptor`` ``key``. SAVE runs vLLM's capture body with Foundry
+    graphs as the segments and archives the segments and the eager steps
+    between them; LOAD does not run it, restores the segments and rebuilds the
+    eager steps (modules looked up in ``model``). Returns ``(capture,
+    output)``, or None to capture natively (Foundry inactive, or outside a
+    :func:`capture_scope`).
+
+    ``capture_fn`` is, from vLLM's interface (1.4),
+    ``capture_fn(graph_factory=..., eager_collectives=...) -> (capture,
+    output)``; from the interim plugin (vLLM 0.34), ``capture_fn(capture) ->
+    output`` with ``capture`` a ``BreakableCUDAGraphCapture``."""
     from foundry.integration.vllm import hooks
 
     return hooks.capture_one_breakable(
