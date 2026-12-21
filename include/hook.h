@@ -58,6 +58,10 @@ class SuspendAllocationRegion {
 bool preallocate_region(size_t size);
 std::vector<std::pair<size_t, size_t>> get_live_region_ranges();
 bool preallocate_ranges(const std::vector<std::pair<size_t, size_t>>& ranges, size_t end_offset);
+// Like preallocate_ranges, but keeps the span already mapped (and the memory
+// carved from it) and grows it to end_offset; the new ranges start at the
+// cursor. A LOAD maps in steps, each right before the allocations that need it.
+bool extend_preallocation(const std::vector<std::pair<size_t, size_t>>& ranges, size_t end_offset);
 void free_preallocated_region();
 size_t get_current_alloc_offset();
 void set_current_alloc_offset(size_t offset);

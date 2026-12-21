@@ -28,6 +28,7 @@ PUBLIC_FUNCTIONS = {
     "event_query",
     "event_record",
     "event_synchronize",
+    "extend_preallocation",
     "free_preallocated_region",
     "get_current_alloc_offset",
     "get_graph_ptr",

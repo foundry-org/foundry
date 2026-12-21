@@ -241,14 +241,21 @@ IntList get_live_region_ranges() {
   }
   return flat;
 }
-bool preallocate_ranges(IntList ranges_flat, int64_t end_offset) {
+std::vector<std::pair<size_t, size_t>> range_pairs(const IntList& ranges_flat) {
   FOUNDRY_CHECK(ranges_flat.size() % 2 == 0, "ranges must be (offset, size) pairs");
   std::vector<std::pair<size_t, size_t>> ranges;
   ranges.reserve(ranges_flat.size() / 2);
   for (size_t i = 0; i < ranges_flat.size(); i += 2)
     ranges.emplace_back(as_size(ranges_flat[i], "range offset"),
                         as_size(ranges_flat[i + 1], "range size"));
-  return ::foundry::preallocate_ranges(ranges, as_size(end_offset, "end_offset"));
+  return ranges;
+}
+bool preallocate_ranges(IntList ranges_flat, int64_t end_offset) {
+  return ::foundry::preallocate_ranges(range_pairs(ranges_flat), as_size(end_offset, "end_offset"));
+}
+bool extend_preallocation(IntList ranges_flat, int64_t end_offset) {
+  return ::foundry::extend_preallocation(range_pairs(ranges_flat),
+                                         as_size(end_offset, "end_offset"));
 }
 void free_preallocated_region() {
   ::foundry::free_preallocated_region();
@@ -545,6 +552,7 @@ STABLE_TORCH_LIBRARY(foundry, m) {
   m.def("preallocate_region(int size) -> bool");
   m.def("get_live_region_ranges() -> int[]");
   m.def("preallocate_ranges(int[] ranges, int end_offset) -> bool");
+  m.def("extend_preallocation(int[] ranges, int end_offset) -> bool");
   m.def("free_preallocated_region() -> ()");
   m.def("get_current_alloc_offset() -> int");
   m.def("set_current_alloc_offset(int offset) -> ()");
@@ -608,6 +616,7 @@ STABLE_TORCH_LIBRARY_IMPL(foundry, CompositeExplicitAutograd, m) {
   m.impl("preallocate_region", TORCH_BOX(&preallocate_region));
   m.impl("get_live_region_ranges", TORCH_BOX(&get_live_region_ranges));
   m.impl("preallocate_ranges", TORCH_BOX(&preallocate_ranges));
+  m.impl("extend_preallocation", TORCH_BOX(&extend_preallocation));
   m.impl("free_preallocated_region", TORCH_BOX(&free_preallocated_region));
   m.impl("get_current_alloc_offset", TORCH_BOX(&get_current_alloc_offset));
   m.impl("set_current_alloc_offset", TORCH_BOX(&set_current_alloc_offset));
