@@ -310,12 +310,16 @@ def replay_kv_budget() -> int | None:
     return hooks.replay_kv_budget()
 
 
-def record_kv_budget(measured: int, *, peak_activation: int | None = None) -> int:
+def record_kv_budget(
+    measured: int, *, peak_activation: int | None = None, kv_cache_bytes: int | None = None
+) -> int:
     """End of ``Worker.determine_available_memory`` (every rank, after vLLM's
     profiling and before the KV cache is allocated) with the profiled budget;
     returns the budget to use. A recording start (see :func:`replay_kv_budget`)
-    writes the memory plan from ``measured`` and ``peak_activation`` (vLLM's
-    ``Worker.peak_activation_memory``) and continues natively. Otherwise SAVE
+    writes the memory plan from ``measured``, ``peak_activation`` (vLLM's
+    ``Worker.peak_activation_memory``) and ``kv_cache_bytes`` (what vLLM will
+    allocate for the KV cache, when less than ``measured``:
+    ``--num-gpu-blocks-override``) and continues natively. Otherwise SAVE
     records ``measured`` and the cursor and returns ``measured``, and LOAD must
     allocate SAVE's KV cache at SAVE's
     addresses (the graphs read it and the memory after it): when the cursor is
@@ -325,7 +329,9 @@ def record_kv_budget(measured: int, *, peak_activation: int | None = None) -> in
     otherwise every rank falls back natively and gets ``measured``."""
     from foundry.integration.vllm import hooks
 
-    return hooks.record_kv_budget(measured, peak_activation=peak_activation)
+    return hooks.record_kv_budget(
+        measured, peak_activation=peak_activation, kv_cache_bytes=kv_cache_bytes
+    )
 
 
 def prepare_profile_run(vllm_config: Any) -> None:

@@ -560,13 +560,17 @@ def memory_plan(
     peak_activation: int,
     graph_estimate: int,
     workspace_bytes: list[int] | tuple[int, ...] = (),
+    kv_cache_bytes: int | None = None,
 ) -> dict[str, Any]:
     """What a recording start keeps of vLLM's profiling: the KV cache budget
     it measured, the transient peak above the memory allocated before the KV
     cache (the profile run's activations and workspaces plus the graph-memory
     estimate), the size of each slot of vLLM's shared workspace after it (the
     profile run grows them; vLLM locks them after capture), and the engine
-    identity it was measured for."""
+    identity it was measured for. ``kv_cache_bytes``: what vLLM allocates for
+    the KV cache when it is less than the budget (``--num-gpu-blocks-override``
+    caps the block count; vLLM 0.34's budget on the GMS read-only path also
+    leaves out the mapped weights)."""
     return {
         "schema": MEMORY_PLAN_SCHEMA,
         "identity": identity,
@@ -574,6 +578,7 @@ def memory_plan(
         "peak_activation": int(peak_activation),
         "graph_estimate": int(graph_estimate),
         "workspace_bytes": [int(b) for b in workspace_bytes],
+        "kv_cache_bytes": int(kv_budget if kv_cache_bytes is None else kv_cache_bytes),
     }
 
 
@@ -592,7 +597,7 @@ def memory_plan_refusal(
     if _canonical(plan.get("identity")) != _canonical(identity):
         return "the memory plan was measured for another engine configuration"
     need = (
-        int(plan["kv_budget"])
+        int(plan.get("kv_cache_bytes", plan["kv_budget"]))
         + int(plan["peak_activation"])
         + sum(int(b) for b in plan.get("workspace_bytes", ()))
     )

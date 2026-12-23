@@ -499,14 +499,17 @@ def replay_kv_budget() -> int | None:
     return budget
 
 
-def record_kv_budget(measured: int, *, peak_activation: int | None = None) -> int:
+def record_kv_budget(
+    measured: int, *, peak_activation: int | None = None, kv_cache_bytes: int | None = None
+) -> int:
     """End of ``Worker.determine_available_memory`` after vLLM's profiling.
 
     SAVE records the budget (and, in a recording start, the memory plan, then
     starts natively). LOAD uses SAVE's budget at SAVE's addresses.
     ``peak_activation``: vLLM's transient peak above the memory allocated so
     far (``Worker.peak_activation_memory``; None when vLLM measured none),
-    recorded in the plan."""
+    recorded in the plan; ``kv_cache_bytes``: what vLLM will allocate for the
+    KV cache when less than the budget (``--num-gpu-blocks-override``)."""
     global _memory_sizing
     mode = get_graph_extension_mode()
     if mode == CUDAGraphExtensionMode.NONE:
@@ -523,6 +526,7 @@ def record_kv_budget(measured: int, *, peak_activation: int | None = None) -> in
                     peak_activation=peak_activation or 0,
                     graph_estimate=_graph_estimate,
                     workspace_bytes=_runtime().workspace_sizes(),
+                    kv_cache_bytes=kv_cache_bytes,
                 )
             )
             log.warning(

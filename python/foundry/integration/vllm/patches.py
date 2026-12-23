@@ -19,6 +19,7 @@ import functools
 import logging
 import os
 import time
+from typing import Any
 
 log = logging.getLogger("vllm.foundry.patches")
 
@@ -240,6 +241,22 @@ def patch_load_model() -> None:
     cls.load_model = patched
 
 
+def _kv_cache_bytes(worker: Any, budget: int) -> int | None:
+    """What vLLM will allocate for the KV cache with ``budget``: the budget, or
+    fewer bytes with ``--num-gpu-blocks-override`` (vLLM then allocates that
+    many blocks; a block costs at most the sum of every layer's page). None
+    when it cannot tell (the budget then counts)."""
+    override = getattr(worker.cache_config, "num_gpu_blocks_override", None)
+    if override is None:
+        return None
+    try:
+        specs = worker.model_runner.get_kv_cache_spec()
+        per_block = sum(int(spec.page_size_bytes) for spec in specs.values())
+    except Exception:  # noqa: BLE001 - a sizing hint only
+        return None
+    return min(int(budget), int(override) * per_block) if per_block else None
+
+
 def patch_determine_available_memory() -> None:
     """Replaced by: seam c4, ``replay_kv_budget`` at the top (a budget from the
     memory plan: vLLM's profiling does not run) and ``record_kv_budget`` at
@@ -261,7 +278,9 @@ def patch_determine_available_memory() -> None:
             return budget
         measured = orig(self)
         return api.record_kv_budget(
-            measured, peak_activation=getattr(self, "peak_activation_memory", None)
+            measured,
+            peak_activation=getattr(self, "peak_activation_memory", None),
+            kv_cache_bytes=_kv_cache_bytes(self, measured),
         )
 
     cls.determine_available_memory = patched

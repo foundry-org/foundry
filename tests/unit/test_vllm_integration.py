@@ -1171,6 +1171,48 @@ def test_grow_workspaces_resizes_vllm_slots_like_vllm(monkeypatch):
     runtime.grow_workspaces([64])  # no manager: nothing to do
 
 
+def test_plan_checks_the_kv_cache_vllm_allocates_not_its_budget():
+    """GPU (W209, GLM-5.2 DP8/EP8, GMS read-only weights, --num-gpu-blocks-override 2048):
+    vLLM's budget (103.62 GiB, which leaves out the mapped weights) exceeded the free
+    memory (85.46 GiB), but the KV cache it allocated was 5.8 GiB. Checked against the
+    budget, every SAVE re-recorded and none archived."""
+    gib = lambda x: int(x * GIB)  # noqa: E731
+    plan = config.memory_plan(
+        identity=IDENT,
+        kv_budget=gib(103.62),
+        peak_activation=gib(3),
+        graph_estimate=gib(1),
+        workspace_bytes=[gib(0.4)],
+        kv_cache_bytes=gib(5.8),
+    )
+    assert config.memory_plan_refusal(plan, IDENT, gib(85.46)) is None
+    assert "exceed" in config.memory_plan_refusal(plan, IDENT, gib(9))
+    # A plan without the field (no override): the budget counts.
+    old = {k: v for k, v in plan.items() if k != "kv_cache_bytes"}
+    assert "exceed" in config.memory_plan_refusal(old, IDENT, gib(85.46))
+
+
+def test_kv_cache_bytes_with_a_block_override():
+    from foundry.integration.vllm import patches
+
+    def worker(override, pages=(1000, 3000), fail=False):
+        def spec():
+            if fail:
+                raise RuntimeError("no spec")
+            return {f"l{i}": SimpleNamespace(page_size_bytes=p) for i, p in enumerate(pages)}
+
+        return SimpleNamespace(
+            cache_config=SimpleNamespace(num_gpu_blocks_override=override),
+            model_runner=SimpleNamespace(get_kv_cache_spec=spec),
+        )
+
+    assert patches._kv_cache_bytes(worker(None), 10**9) is None  # the budget counts
+    assert patches._kv_cache_bytes(worker(2048), 10**9) == 2048 * 4000
+    assert patches._kv_cache_bytes(worker(10**6), 10**9) == 10**9  # never above the budget
+    assert patches._kv_cache_bytes(worker(2048, fail=True), 10**9) is None
+    assert patches._kv_cache_bytes(worker(2048, pages=()), 10**9) is None
+
+
 @pytest.mark.parametrize(
     "plan, free, fragment",
     [

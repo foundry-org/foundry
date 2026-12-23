@@ -243,7 +243,8 @@ them: they take the sizes from a memory plan (`memory_plan.json` in each rank di
 
 The plan replaces vLLM's own startup plan, which Foundry turns off (`VLLM_ENABLE_STARTUP_PLAN=0`) while it is
 active: vLLM's would set the KV size after the archive identity is computed. With an explicit
-`--kv-cache-memory-bytes` vLLM measures no peak, and the plan then checks the KV cache alone.
+`--kv-cache-memory-bytes` vLLM measures no peak, and the plan then checks the KV cache alone. With `--num-gpu-blocks-override` the plan checks the KV cache vLLM allocates (that many blocks), not the budget it
+measured, which can be larger than the free memory (vLLM 0.34's budget leaves out weights mapped read-only from GMS).
 
 Without the profiling passes, state they used to create on first use is created later, at the first warm-up or
 capture, on SAVE and LOAD alike (the first warm-up of each capture mode runs on both).
