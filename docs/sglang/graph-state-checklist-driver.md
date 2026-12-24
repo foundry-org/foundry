@@ -31,7 +31,8 @@ buffer).
 
 | item | Rec | App | Det |
 |---|---|---|---|
-| `MAX_DYNAMIC_SHARED_SIZE_BYTES` | `func_attrs.max_dynamic_shared_size_bytes`, raised to at least the node's `sharedMemBytes` | every path: `apply_saved_function_attributes` and `ensure_dynamic_smem_optin` before each node add / params update; high-water mark per handle; set on the CUkernel and its per-context CUfunction | a failed set is logged, then the node add fails |
+| `MAX_DYNAMIC_SHARED_SIZE_BYTES` | `func_attrs.max_dynamic_shared_size_bytes`, raised to at least the node's `sharedMemBytes` | every path: `apply_saved_function_attributes` and `ensure_dynamic_smem_optin` before each node add / params update; high-water mark per handle; set on the CUkernel and its per-context CUfunction | on invalid value, check for oversized shared memory before reporting failure |
+| `SHARED_MEMORY_MODE` (oversized opt-in) | no, derived | when static plus requested dynamic bytes exceed the ordinary opt-in limit but fit the device's oversized limit, set `ALLOW_OVERSIZED_SHARED_MEMORY` on the same handles | a failed set is logged (`tests/core/test_smem_restore.py`) |
 | `PREFERRED_SHARED_MEMORY_CARVEOUT` (function) | yes | on the handle the node uses (a CUkernel's per-context function does not get it); `FOUNDRY_CU_CHECK`, fatal | fatal |
 | `CLUSTER_SCHEDULING_POLICY_PREFERENCE` (function) | yes | no, on purpose: a hint that fails with an invalid cluster size when it differs from the compiled one; the node attribute is applied | n/a |
 | `REQUIRED_CLUSTER_WIDTH/HEIGHT/DEPTH` | yes | not set on the function; merged with the node's cluster-dimension attribute on every path | `add_kernel_node_cluster_optin` retries from the compiled dims on 912 (`tests/core/test_cluster_optin.py`) |

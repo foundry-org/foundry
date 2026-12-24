@@ -16,7 +16,9 @@ namespace foundry {
 // SAVE records, per kernel node, the function's MAX_DYNAMIC_SHARED_SIZE_BYTES
 // and PREFERRED_SHARED_MEMORY_CARVEOUT attributes as they stand at capture
 // (CUDAGraph::save). LOAD reapplies them with apply_saved_function_attributes
-// before the node is added. Two driver details shape the LOAD side:
+// before the node is added. For a launch above the ordinary opt-in limit,
+// LOAD derives the SHARED_MEMORY_MODE opt-in from the recorded size.
+// Two driver details shape the LOAD side:
 //   * cuGraphAddKernelNode / cuGraphKernelNodeSetParams validate the node's
 //     sharedMemBytes against the attribute of the per-context CUfunction at
 //     every size, and that function does not inherit a CUkernel attribute, so

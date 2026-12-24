@@ -16,6 +16,7 @@
 #include <boost/json.hpp>
 #include <iomanip>
 #include <sstream>
+#include <type_traits>
 #include <vector>
 #include "hook.h"
 #include "BinaryGraphFormat.h"
@@ -2733,22 +2734,66 @@ GraphLoadResult CUDAGraph::finish_one_graph_load(std::shared_ptr<PendingGraphLoa
 namespace {
 
 std::mutex g_smem_cap_mutex;
-// CUkernel / CUfunction handle -> MAX_DYNAMIC_SHARED_SIZE_BYTES this process set on it.
+// CUkernel / CUfunction handle -> largest dynamic shared memory request covered so far.
 std::unordered_map<const void*, int> g_smem_cap_high_water;
+
+#if CUDA_VERSION >= 13040
+constexpr auto kMaxOversizedSmemPerBlock =
+    CU_DEVICE_ATTRIBUTE_MAX_OVERSIZED_SHARED_MEMORY_PER_BLOCK;
+constexpr auto kSharedMemoryMode = CU_FUNC_ATTRIBUTE_SHARED_MEMORY_MODE;
+constexpr int kAllowOversizedSmem = CU_SHARED_MEMORY_MODE_ALLOW_OVERSIZED_SHARED_MEMORY;
+#else
+// Driver ABI values from CUDA 13.4 cuda.h. The cu130 wheel uses the same
+// entry points on newer drivers. Older drivers reject the device query.
+constexpr auto kMaxOversizedSmemPerBlock = static_cast<CUdevice_attribute>(150);
+constexpr auto kSharedMemoryMode = static_cast<CUfunction_attribute>(17);
+constexpr int kAllowOversizedSmem = 3;
+#endif
+
+// MAX_DYNAMIC_SHARED_SIZE_BYTES stops at the ordinary opt-in limit. Only retry a
+// rejected request if the kernel fits in the device's oversized configuration.
+template <typename Handle>
+bool needs_oversized_smem(Handle handle, CUdevice dev, int need) {
+  int optin = 0, oversized = 0, static_bytes = 0;
+  if (cuDeviceGetAttribute(&optin, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, dev) !=
+      CUDA_SUCCESS)
+    return false;
+  if (cuDeviceGetAttribute(&oversized, kMaxOversizedSmemPerBlock, dev) != CUDA_SUCCESS ||
+      oversized <= optin)
+    return false;
+  CUresult r;
+  if constexpr (std::is_same_v<Handle, CUkernel>) {
+    r = cuKernelGetAttribute(&static_bytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, handle, dev);
+  } else {
+    r = cuFuncGetAttribute(&static_bytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, handle);
+  }
+  return r == CUDA_SUCCESS && need > optin - static_bytes && need <= oversized - static_bytes;
+}
 
 // Raise one handle's cap to `need` unless it is already there. Caller holds
 // g_smem_cap_mutex. A failed set is reported and leaves the mark unchanged so
 // the next node with the same need retries.
-template <typename SetFn>
-void raise_smem_cap_locked(const void* key, int need, SetFn&& set, const char* where) {
-  int& cap = g_smem_cap_high_water[key];
+template <typename Handle>
+void raise_smem_cap_locked(Handle handle, CUdevice dev, int need, const char* where) {
+  int& cap = g_smem_cap_high_water[handle];
   if (cap >= need) {
     return;
   }
-  CUresult r = set();
+  auto set = [&](CUfunction_attribute attr, int value) {
+    if constexpr (std::is_same_v<Handle, CUkernel>) {
+      return cuKernelSetAttribute(attr, value, handle, dev);
+    } else {
+      return cuFuncSetAttribute(handle, attr, value);
+    }
+  };
+  CUresult r = set(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, need);
+  const bool oversized = r == CUDA_ERROR_INVALID_VALUE && needs_oversized_smem(handle, dev, need);
+  if (oversized) {
+    r = set(kSharedMemoryMode, kAllowOversizedSmem);
+  }
   if (r != CUDA_SUCCESS) {
-    fprintf(stderr, "[foundry %s] setting MAX_DYNAMIC_SHARED_SIZE_BYTES=%d failed: %d\n", where,
-            need, (int)r);
+    const char* attr = oversized ? "SHARED_MEMORY_MODE" : "MAX_DYNAMIC_SHARED_SIZE_BYTES";
+    fprintf(stderr, "[foundry %s] setting %s for %d bytes failed: %d\n", where, attr, need, (int)r);
     return;
   }
   cap = need;
@@ -2761,13 +2806,7 @@ void raise_dynamic_smem_cap(CUkernel kern, CUfunction func, CUdevice dev, int ne
   }
   std::lock_guard<std::mutex> lock(g_smem_cap_mutex);
   if (kern != nullptr) {
-    raise_smem_cap_locked(
-        kern, need,
-        [&] {
-          return cuKernelSetAttribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, need, kern,
-                                      dev);
-        },
-        where);
+    raise_smem_cap_locked(kern, dev, need, where);
     CUfunction ctx_func = nullptr;
     CUresult r = cuKernelGetFunction(&ctx_func, kern);
     if (r != CUDA_SUCCESS || ctx_func == nullptr) {
@@ -2776,22 +2815,11 @@ void raise_dynamic_smem_cap(CUkernel kern, CUfunction func, CUdevice dev, int ne
               "the per-context function\n",
               where, (int)r, need);
     } else {
-      raise_smem_cap_locked(
-          ctx_func, need,
-          [&] {
-            return cuFuncSetAttribute(ctx_func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                                      need);
-          },
-          where);
+      raise_smem_cap_locked(ctx_func, dev, need, where);
     }
   }
   if (func != nullptr) {
-    raise_smem_cap_locked(
-        func, need,
-        [&] {
-          return cuFuncSetAttribute(func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, need);
-        },
-        where);
+    raise_smem_cap_locked(func, dev, need, where);
   }
 }
 
