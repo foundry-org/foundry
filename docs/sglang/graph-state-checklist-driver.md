@@ -22,7 +22,7 @@ archived binary (`load_cuda_modules_and_libraries`, `hook.cpp`). Graph nodes res
 (`query_function_handle`). State the process or a library sets on its own handles never reaches that copy, even
 when LOAD runs exactly the same init code: `cudaFuncSetAttribute`, `cudaMemcpyToSymbol` and `__device__` /
 `__constant__` initialisation, `cuFuncSetCacheConfig`, NVSHMEM's device state. Foundry therefore re-applies
-four items itself: the dynamic shared-memory cap, the carveout, the non-portable cluster opt-in (derived, not
+the shared-memory cap or mode, the carveout, the non-portable cluster opt-in (derived, not
 recorded) and NVSHMEM device state (`init_nvshmem_for_loaded_modules`, called by the SGLang integration at the
 start of each decode, prefill and breakable restore, after SGLang's pre-capture build created the DeepEP
 buffer).
@@ -31,7 +31,8 @@ buffer).
 
 | item | Rec | App | Det |
 |---|---|---|---|
-| `MAX_DYNAMIC_SHARED_SIZE_BYTES` | `func_attrs.max_dynamic_shared_size_bytes`, raised to at least the node's `sharedMemBytes` | every path: `apply_saved_function_attributes` and `ensure_dynamic_smem_optin` before each node add / params update; high-water mark per handle; set on the CUkernel and its per-context CUfunction | a failed set is logged, then the node add fails |
+| `MAX_DYNAMIC_SHARED_SIZE_BYTES` | `func_attrs.max_dynamic_shared_size_bytes`, floored at `sharedMemBytes` for ordinary launches | high-water mark on the CUkernel and its per-context CUfunction, before each node add or params update | a failed set is logged |
+| `SHARED_MEMORY_MODE` (function) | `func_attrs.shared_memory_mode` when nonzero | set on both handles before the node add or params update | fatal on error |
 | `PREFERRED_SHARED_MEMORY_CARVEOUT` (function) | yes | on the handle the node uses (a CUkernel's per-context function does not get it); `FOUNDRY_CU_CHECK`, fatal | fatal |
 | `CLUSTER_SCHEDULING_POLICY_PREFERENCE` (function) | yes | no, on purpose: a hint that fails with an invalid cluster size when it differs from the compiled one; the node attribute is applied | n/a |
 | `REQUIRED_CLUSTER_WIDTH/HEIGHT/DEPTH` | yes | not set on the function; merged with the node's cluster-dimension attribute on every path | `add_kernel_node_cluster_optin` retries from the compiled dims on 912 (`tests/core/test_cluster_optin.py`) |
@@ -49,6 +50,7 @@ are counted in one `[foundry] <json>:` line per graph.
 | attribute | Rec | applied SER / JT / BT / MEM |
 |---|---|---|
 | `CLUSTER_DIMENSION` (an explicit 1x1x1 included) | yes | yes on all four; MEM first resets to 1x1x1. In the topology key with the cluster count per axis (`FOUNDRY_TOPOLOGY_KEY_CLUSTER_VALUES=0` keys only whether a cluster is used) |
+| `SHARED_MEMORY_MODE` (launch) | `kernel_node_attrs.sharedMemoryMode` in JSON and a separate byte in binary | capture one `cuLaunchKernelEx` into the graph because the driver rejects setting the mode after node creation. Members share the template's mode through the topology key |
 | `PREFERRED_CLUSTER_DIMENSION`, `CLUSTER_SCHEDULING_POLICY_PREFERENCE`, `COOPERATIVE`, `PRIORITY`, `MEM_SYNC_DOMAIN`, `MEM_SYNC_DOMAIN_MAP`, `PREFERRED_SHARED_MEMORY_CARVEOUT` (node) | yes (JSON and binary) | yes on all four; MEM only for values the member has (sentinel -1 keeps the template's). `PRIORITY` takes effect only with an instantiate flag no path uses **[doc]** |
 | `ACCESS_POLICY_WINDOW` | JSON, per node with the raw base pointer; the binary form cannot carry it (clears the complete-attributes flag, so the graph goes through JT) | per node: SER, JT; not common, not MEM |
 | `DEVICE_UPDATABLE_KERNEL_NODE` | flag in JSON and binary extension | per node: SER, JT, BT; not common, not MEM; the `CUgraphDeviceNode` handle of the capturing process is not restored |
