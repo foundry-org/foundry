@@ -25,6 +25,7 @@ from foundry.integration.vllm.api import INTEGRATION_API_VERSION, Unsupported
 from foundry.integration.vllm.config import (
     KV_CACHE_BUDGET,
     LAYOUT_POINTS,
+    MEMORY_PLAN,
     CUDAGraphExtensionMode,
     get_config,
     get_graph_extension_mode,
@@ -35,12 +36,30 @@ log = logging.getLogger("vllm.foundry.hooks")
 
 # This engine's identity, computed before distributed init; SAVE writes it.
 _identity: dict[str, Any] | None = None
+# Lean LOAD ([lean_load]): whether this LOAD skips the warm-ups before restored
+# graphs; which passes it skipped (for the init summary).
+_skip_restore_warmups = False
+_lean_skipped: list[str] = []
+# Memory plan (config.MEMORY_PLAN). SAVE reads it before it replaces the rank
+# directory and writes it back; ``_memory_sizing``: "plan" (sized from it),
+# "recording" (this start measures it), "profiled" (vLLM's profiling sized the
+# KV cache: a caller without the replay_kv_budget call site), or None.
+_memory_plan: dict[str, Any] | None = None
+_memory_sizing: str | None = None
+# vLLM's graph-memory estimate of this start (recorded into the memory plan).
+_graph_estimate = 0
+# Capture modes whose first warm-up ran in this capture_model (lean LOAD runs
+# the first warm-up of each mode, as SAVE did, and skips the others).
+_warmed_modes: set[Any] = set()
 # Archive key -> capture descriptor of the FULL graphs captured so far.
 _full_graph_keys: dict[Any, Any] = {}
 # The step of this process's fallback, if any (``deactivate``).
 _fallback_step: str | None = None
 # The engine's all-to-all allocates through NVSHMEM (``support.NVSHMEM_ALL2ALL``).
 _uses_nvshmem = False
+# The worker's VllmConfig, from before_distributed_init (``replay_kv_budget``
+# creates the profile run's workspaces with it).
+_vllm_config: Any = None
 # An all-to-all buffer not where the archived graphs expect it, found while the
 # model was built (``refuse_ep_buffer``); refused at ``weights_loaded``.
 _ep_buffer_refusal: str | None = None
@@ -98,9 +117,10 @@ def before_distributed_init(vllm_config: Any) -> None:
     can differ per rank (the hook, the archive), so that the communicators vLLM
     creates next are built alike; ``after_distributed_init`` then makes every
     rank fall back if any did."""
-    global _identity, _uses_nvshmem
+    global _identity, _uses_nvshmem, _vllm_config
     if not active():
         return
+    _vllm_config = vllm_config
     cfg = get_config()
     refused = support.config_unsupported_reason(vllm_config)
     if refused is not None:
@@ -169,7 +189,22 @@ def before_distributed_init(vllm_config: Any) -> None:
 
     from foundry.integration.vllm import runtime as rt
 
+    global _memory_plan
+    _memory_plan = None
+    if cfg.mode == CUDAGraphExtensionMode.SAVE:
+        # setup_graph_extension replaces the rank directory: keep its plan.
+        _memory_plan = _read_memory_plan(
+            Path(cfg.workspace_root) / f"rank_{fconfig.compute_rank(parallel)}"
+        )
     rt.setup_graph_extension(parallel)
+    if (
+        _memory_plan is not None
+        and fconfig.memory_plan_refusal(_memory_plan, _identity, free_bytes=1 << 62) is None
+    ):
+        # Keep a plan of this engine; another engine's is stale.
+        _write_memory_plan(_memory_plan)
+    else:
+        _memory_plan = None
 
 
 def _vllm_cache_root() -> str:
@@ -381,35 +416,130 @@ def _place_kv_cache(archived: int, measured: int | None) -> bool:
     return True
 
 
-def replay_kv_budget() -> int | None:
-    if get_graph_extension_mode() != CUDAGraphExtensionMode.LOAD:
+def _read_memory_plan(rank_dir: Path) -> dict[str, Any] | None:
+    try:
+        return json.loads((rank_dir / MEMORY_PLAN).read_text())
+    except (OSError, ValueError):
         return None
-    exp = get_config().experimental
-    if not (exp.skip_profile_run and exp.skip_cudagraph_memory_profile):
+
+
+def _write_memory_plan(plan: dict[str, Any]) -> None:
+    (Path(require_workspace_dir()) / MEMORY_PLAN).write_text(json.dumps(plan))
+
+
+def _planned_archive(workspace_dir: str) -> bool:
+    data = json.loads((Path(workspace_dir) / KV_CACHE_BUDGET).read_text())
+    return bool(data.get("planned", False))
+
+
+def replay_kv_budget() -> int | None:
+    """Top of ``Worker.determine_available_memory`` (every rank, SAVE and
+    LOAD): the KV cache budget, sized from the memory plan without vLLM's
+    profiling, or None to let vLLM profile.
+
+    With a plan valid on every rank, SAVE and LOAD take the same path: no
+    profile run and no graph-memory estimate, the profile run's workspaces
+    (``prepare_profile_run``) at the same point, and the plan's budget. A SAVE
+    without one is a recording start: vLLM profiles, ``record_kv_budget``
+    writes the plan and the start captures its graphs natively. A LOAD sizes
+    memory as its SAVE did: from the plan, or by profiling (an archive saved
+    without a plan)."""
+    global _memory_plan, _memory_sizing
+    mode = get_graph_extension_mode()
+    if mode == CUDAGraphExtensionMode.NONE:
+        return None
+    rt = _runtime()
+    workspace_dir = require_workspace_dir()
+    if mode == CUDAGraphExtensionMode.LOAD:
+        if not _planned_archive(workspace_dir):
+            _memory_sizing = "profiled"
+            return None
+        _memory_plan = _read_memory_plan(Path(workspace_dir))
+    reason = fconfig.memory_plan_refusal(_memory_plan, _identity, rt.free_device_memory())
+    if not _all_ranks_agree(reason is None):
+        if mode == CUDAGraphExtensionMode.LOAD:
+            # SAVE's KV cache needs the plan's sizes: every rank starts natively.
+            deactivate("kv_cache", reason or "another rank cannot use the memory plan")
+            return None
+        _memory_sizing = "recording"
+        log.warning(
+            "[foundry] SAVE: %s; this start profiles to record the memory plan and captures "
+            "its CUDA graphs natively. The next SAVE saves them.",
+            reason or "another rank has no usable memory plan",
+        )
         return None
     import torch
 
-    # EXPERIMENTAL lean LOAD: profiling measures nothing it keeps. Keep only
-    # what it does to the allocator (gc + empty_cache around an empty
-    # profile), so the allocation sequence matches the lean SAVE's.
+    # What vLLM's profiling would leave: the profile run's workspaces, made at
+    # its start (prepare_profile_run), vLLM's shared workspace at its size
+    # after profiling, and an emptied allocator cache.
     gc.collect()
     torch.accelerator.empty_cache()
-    archived = _archived_kv_budget(require_workspace_dir())
-    if not _place_kv_cache(archived, None):
+    if _vllm_config is not None:
+        prepare_profile_run(_vllm_config)
+    # The shared workspace the profile run would have grown (vLLM locks it
+    # after capture, and the captured graphs read it).
+    rt.grow_workspaces(_memory_plan.get("workspace_bytes", []))
+    gc.collect()
+    torch.accelerator.empty_cache()
+    budget = int(_memory_plan["kv_budget"])
+    if mode == CUDAGraphExtensionMode.SAVE:
+        rt.record_layout_point("kv_cache")
+        (Path(workspace_dir) / KV_CACHE_BUDGET).write_text(
+            json.dumps({"available_bytes": budget, "planned": True})
+        )
+    elif not _place_kv_cache(_archived_kv_budget(workspace_dir), None):
         return None  # native: vLLM profiles
-    log.info("[foundry] lean LOAD: no profiling")
-    return archived
+    _memory_sizing = "plan"
+    log.info(
+        "[foundry] %s: KV cache budget %d bytes from the memory plan, no profiling",
+        mode.value.upper(),
+        budget,
+    )
+    return budget
 
 
-def record_kv_budget(measured: int) -> int:
+def record_kv_budget(
+    measured: int, *, peak_activation: int | None = None, kv_cache_bytes: int | None = None
+) -> int:
+    """End of ``Worker.determine_available_memory`` after vLLM's profiling.
+
+    SAVE records the budget (and, in a recording start, the memory plan, then
+    starts natively). LOAD uses SAVE's budget at SAVE's addresses.
+    ``peak_activation``: vLLM's transient peak above the memory allocated so
+    far (``Worker.peak_activation_memory``; None when vLLM measured none),
+    recorded in the plan; ``kv_cache_bytes``: what vLLM will allocate for the
+    KV cache when less than the budget (``--num-gpu-blocks-override``)."""
+    global _memory_sizing
     mode = get_graph_extension_mode()
     if mode == CUDAGraphExtensionMode.NONE:
         return measured
     workspace_dir = require_workspace_dir()
     if mode == CUDAGraphExtensionMode.SAVE:
+        if _memory_sizing == "recording":
+            # vLLM measures no peak with an explicit --kv-cache-memory-bytes
+            # (the operator sized memory): the plan then checks the KV cache.
+            _write_memory_plan(
+                fconfig.memory_plan(
+                    identity=_identity,
+                    kv_budget=measured,
+                    peak_activation=peak_activation or 0,
+                    graph_estimate=_graph_estimate,
+                    workspace_bytes=_runtime().workspace_sizes(),
+                    kv_cache_bytes=kv_cache_bytes,
+                )
+            )
+            log.warning(
+                "[foundry] SAVE recorded the memory plan (KV cache budget %d bytes); "
+                "capturing CUDA graphs natively in this start",
+                measured,
+            )
+            deactivate("memory plan", "recording start", quiet=True)
+            return measured
+        _memory_sizing = "profiled"
         _runtime().record_layout_point("kv_cache")
         (Path(workspace_dir) / KV_CACHE_BUDGET).write_text(
-            json.dumps({"available_bytes": measured})
+            json.dumps({"available_bytes": measured, "planned": False})
         )
         return measured
     archived = _archived_kv_budget(workspace_dir)
@@ -426,7 +556,6 @@ def record_kv_budget(measured: int) -> int:
 _SKIPS = {
     "kernel_autotune": None,
     "jit": "skip_jit_warmup",
-    "profile_run": "skip_profile_run",
     "capture": "skip_capture_warmup",
 }
 
@@ -436,8 +565,116 @@ def skip_warmup(kind: str) -> bool:
         raise ValueError(f"[foundry] unknown warmup kind {kind!r}")
     if not active():
         return False
+    if kind == "capture" and _skip_restore_warmups:
+        return get_graph_extension_mode() == CUDAGraphExtensionMode.LOAD
     switch = _SKIPS[kind]
     return switch is None or getattr(get_config().experimental, switch)
+
+
+def prepare_profile_run(vllm_config: Any) -> None:
+    """Start of vLLM's profile run (every rank, SAVE and LOAD): create what
+    vLLM's throwaway graph-memory estimate would create lazily
+    (``runtime.prepare_profiling_state``)."""
+    if not active():
+        return
+    _runtime().prepare_profiling_state(vllm_config)
+
+
+def capture_warmup(warmup: Callable[[], Any], mode: Any = None) -> None:
+    """The eager warm-up forward before one capture of capture mode ``mode``:
+    SAVE runs it and records what it left; LOAD runs it, or, when lean LOAD
+    skips the warm-ups, runs only the first of each mode (it creates vLLM's
+    persistent output buffers and other state made on first use, which later
+    graphs read) and skips the others. The experimental switch skips them all,
+    on SAVE and LOAD. Either way the capture stream's cuBLAS workspace is made
+    first, outside the warm-up."""
+    first = mode not in _warmed_modes
+    _warmed_modes.add(mode)
+    if active():
+        _runtime().prepare_capture_stream()
+        if first:
+            # SAVE and LOAD alike: the first warm-up of a mode starts from an
+            # emptied allocator cache, so it allocates the same whether or not
+            # the warm-ups before it ran (a lean LOAD skips them; on SAVE their
+            # freed blocks would otherwise serve it).
+            _runtime().release_cached_memory()
+    if _skip_restore_warmups and get_graph_extension_mode() == CUDAGraphExtensionMode.LOAD:
+        if first:
+            warmup()
+        return
+    if skip_warmup("capture"):
+        return
+    if get_graph_extension_mode() != CUDAGraphExtensionMode.SAVE:
+        warmup()
+        return
+    rt = _runtime()
+    start, torch_start = rt.alloc_offset(), rt.torch_allocated()
+    warmup()
+    rt.record_warmup_window(
+        start,
+        rt.alloc_offset(),
+        torch_left=max(0, rt.torch_allocated() - torch_start),
+        replayed=first,
+    )
+
+
+def replay_graph_memory_estimate() -> int | None:
+    """Top of vLLM's graph-memory estimate. vLLM runs it only while profiling
+    (a recording start, or an engine without the memory plan's call site), on
+    SAVE and LOAD alike: None, run it."""
+    return None
+
+
+def record_graph_memory_estimate(estimate: int) -> int:
+    """After vLLM's graph-memory estimate: kept for the memory plan. Returns
+    ``estimate``."""
+    global _graph_estimate
+    if active():
+        _graph_estimate = int(estimate)
+    return estimate
+
+
+def release_profiling_state(runner: Any) -> None:
+    """After vLLM's graph-memory estimate ran (whenever vLLM profiles, SAVE
+    and LOAD alike): drop the profiling block tables vLLM's teardown keeps on
+    the runner (it replaces them when it sets up the real KV cache), so the
+    estimate leaves no live tensor behind."""
+    if not active():
+        return
+    if hasattr(runner, "block_tables"):
+        del runner.block_tables
+    _runtime().release_cached_memory()
+
+
+# ---------------------------------------------------------------------------
+# Lean LOAD ([lean_load], off by default): LOAD skips the warm-ups before the
+# restored graphs when SAVE's record shows they left nothing live in the
+# region, and every rank agrees. Otherwise LOAD runs them as SAVE did.
+# ---------------------------------------------------------------------------
+
+
+def _lean_record(name: str) -> dict[str, Any] | None:
+    return _runtime().archived_layout().get("lean_load", {}).get(name)
+
+
+def _decide_restore_warmups() -> None:
+    """LOAD, before the first restore: skip the warm-up before each restored
+    graph when SAVE's warm-ups left nothing live (every rank agrees)."""
+    global _skip_restore_warmups
+    _skip_restore_warmups = False
+    cfg = get_config()
+    if not cfg.lean_load.skip_restore_warmup or cfg.experimental.skip_capture_warmup:
+        return
+    reason = fconfig.warmup_skip_refusal(_lean_record("capture_warmups"))
+    if _all_ranks_agree(reason is None):
+        _skip_restore_warmups = True
+        _lean_skipped.append("restore_warmups")
+        log.info("[foundry] lean LOAD: no eager warm-up before the restored graphs")
+    else:
+        log.info(
+            "[foundry] lean LOAD: warming up before each restored graph (%s)",
+            reason or "another rank does",
+        )
 
 
 @contextlib.contextmanager
@@ -448,12 +685,6 @@ def profiling_capture() -> Iterator[None]:
     if cfg is None or cfg.mode == CUDAGraphExtensionMode.NONE:
         yield
         return
-    if cfg.experimental.skip_cudagraph_memory_profile:
-        # config_unsupported_reason requires VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0
-        # with this switch, so vLLM never profiles.
-        raise RuntimeError(
-            "[foundry] lean SAVE/LOAD needs VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0"
-        )
     mode = cfg.mode
     cfg.mode = CUDAGraphExtensionMode.NONE
     try:
@@ -489,6 +720,7 @@ def capture_scope(
         return
     if kind != "decoder":
         raise ValueError(f"[foundry] capture scope {kind!r} is not persisted (API 1.0: decoder)")
+    _warmed_modes.clear()
     # SAVE only: a LOAD's archive comes from a SAVE that passed this check,
     # and its graph builds already run.
     if (
@@ -512,6 +744,7 @@ def capture_scope(
             # The KV cache is already at SAVE's addresses; the graphs would
             # read the wrong memory. Not recoverable in this process.
             raise RuntimeError(f"[foundry] LOAD cannot restore the CUDA graphs: {reason}")
+        _decide_restore_warmups()
     import torch
 
     from foundry.integration.vllm import graph_ops
@@ -658,6 +891,10 @@ def log_init_summary() -> None:
         done = f"{state.capture_index} graphs saved"
     else:
         done = f"{len(state.loaded_graphs)} graphs restored"
+    if _memory_sizing is not None:
+        done += f", memory {_memory_sizing}"
+    if mode == CUDAGraphExtensionMode.LOAD and get_config().lean_load.enabled():
+        done += f", lean LOAD skipped {_lean_skipped or 'nothing'}"
     log.info(
         "[foundry] init summary: %s, %s, breakable %s (%s)",
         mode.value,

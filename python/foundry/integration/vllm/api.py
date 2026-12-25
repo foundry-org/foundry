@@ -19,6 +19,11 @@ integration). Version history:
 - 1.0: the functions below (FULL graphs of the decoder).
 - 1.1: :func:`capture_one_breakable` and :data:`EAGER_OPS` (breakable
   PIECEWISE graphs).
+- 1.2: :func:`prepare_profile_run`, :func:`capture_warmup`,
+  :func:`replay_graph_memory_estimate` and :func:`record_graph_memory_estimate`
+  (lean LOAD, ``[lean_load]``); the memory plan: :func:`replay_kv_budget`
+  returns a budget on SAVE and LOAD, :func:`record_kv_budget` takes
+  ``peak_activation``.
 
 Call sites (vLLM side, in process order). Each entry gives the vLLM site, the
 function(s), the seam ID of the vLLM hook spec, and today's interim stand-in:
@@ -38,11 +43,15 @@ function(s), the seam ID of the vLLM hook spec, and today's interim stand-in:
   :func:`uncaptured_allocations` (c5; ``patches.patch_eplb_communicator``)
 - ``Worker.determine_available_memory``: :func:`replay_kv_budget`,
   :func:`record_kv_budget` (c4; ``patches.patch_determine_available_memory``)
+- start of ``GPUModelRunner.profile_run``: :func:`prepare_profile_run` (e0, as
+  vllm#74842's ``prepare_capture_state``; ``patches.patch_profile_run``)
+- ``GPUModelRunner.profile_cudagraph_memory``: :func:`replay_graph_memory_estimate`,
+  :func:`record_graph_memory_estimate` (b4; ``patches.patch_profile_cudagraph_memory``)
 - ``GPUModelRunner.capture_model``: :func:`capture_scope`,
   :func:`lock_workspace_after_capture`, :func:`log_init_summary` (c3, e4, a5;
   ``patches.patch_capture_model``)
-- ``CudaGraphManager.capture``, FULL graphs: :func:`capture_one`,
-  :func:`skip_capture_warmup` (b1-b3; ``capture_hook``, an interim
+- ``CudaGraphManager.capture``: :func:`capture_warmup` (every graph) and
+  :func:`capture_one` (FULL graphs) (b1-b3; ``capture_hook``, an interim
   ``set_graph_capture_backend``)
 - ``BreakableCUDAGraphWrapper._capture``: :func:`capture_one_breakable`
   (d1-d3; ``patches.patch_breakable_capture``)
@@ -80,6 +89,18 @@ Foundry's region or in declared external weights at SAVE's addresses
 agree over vLLM's world CPU group and fall back natively together; the
 function deactivates itself instead of raising. LOAD has no fallback once it
 mapped the KV cache: a failure after that is an error.
+
+Memory plan. vLLM's profiling (the profile run and the graph-memory estimate)
+allocates on first use what depends on the process, so SAVE and LOAD do not
+run it: a recording start (a SAVE with no plan for this engine) profiles,
+writes the KV budget and peak memory to the rank directory and captures its
+graphs natively; later SAVEs and their LOADs take those sizes
+(:func:`replay_kv_budget`) and allocate alike.
+
+Lean LOAD (the TOML's ``[lean_load]``, off by default) is not a fallback: LOAD
+skips the warm-ups before restored graphs (:func:`capture_warmup`) only when
+SAVE's record shows they left nothing LOAD needs and every rank agrees, and
+runs them as SAVE did otherwise.
 """
 
 from __future__ import annotations
@@ -92,7 +113,7 @@ from typing import Any
 
 logger = logging.getLogger("vllm.foundry.api")
 
-INTEGRATION_API_VERSION = (1, 1)
+INTEGRATION_API_VERSION = (1, 2)
 MODES = ("save", "load")
 # Path of the Foundry TOML of the engine; unset means the integration is off.
 CONFIG_ENV = "FOUNDRY_VLLM_CONFIG"
@@ -137,6 +158,8 @@ def activate(*, mode: str | None, config_path: str) -> bool:
     cfg = load_graph_extension_config(config_path, mode=mode)
     if cfg.mode == CUDAGraphExtensionMode.NONE:
         return False
+    if cfg.mode == CUDAGraphExtensionMode.LOAD and cfg.lean_load.enabled():
+        logger.info("[foundry] lean LOAD where the archive allows: %s", cfg.lean_load.enabled())
     if cfg.identity.recorded():
         logger.warning(
             "[foundry] left out of the archive identity (TOML [identity]): %s",
@@ -271,20 +294,34 @@ def declare_external_weights(name: str, ranges: Any, token: str) -> None:
 
 def replay_kv_budget() -> int | None:
     """Top of ``Worker.determine_available_memory`` (every rank): the KV budget
-    to return without profiling, or None to profile. Only an (experimental)
-    lean LOAD returns one, after placing the KV cache as
-    :func:`record_kv_budget` does; a plain LOAD profiles like its SAVE so that
-    both allocate alike."""
+    to return without vLLM's profiling, or None to profile.
+
+    The budget comes from the memory plan (``memory_plan.json`` in the rank
+    directory, measured by a recording start of the same engine), on SAVE and
+    LOAD alike when the plan is valid on every rank, so neither runs the
+    profile run or the graph-memory estimate and both allocate alike. SAVE
+    records the budget and the ``kv_cache`` layout point; LOAD places SAVE's
+    KV cache as :func:`record_kv_budget` does. None: a SAVE without a usable
+    plan (a recording start: vLLM profiles and :func:`record_kv_budget`
+    writes the plan), a LOAD of an archive saved without one, or a LOAD that
+    falls back natively."""
     from foundry.integration.vllm import hooks
 
     return hooks.replay_kv_budget()
 
 
-def record_kv_budget(measured: int) -> int:
+def record_kv_budget(
+    measured: int, *, peak_activation: int | None = None, kv_cache_bytes: int | None = None
+) -> int:
     """End of ``Worker.determine_available_memory`` (every rank, after vLLM's
     profiling and before the KV cache is allocated) with the profiled budget;
-    returns the budget to use. SAVE records ``measured`` and the cursor and
-    returns ``measured``. LOAD must allocate SAVE's KV cache at SAVE's
+    returns the budget to use. A recording start (see :func:`replay_kv_budget`)
+    writes the memory plan from ``measured``, ``peak_activation`` (vLLM's
+    ``Worker.peak_activation_memory``) and ``kv_cache_bytes`` (what vLLM will
+    allocate for the KV cache, when less than ``measured``:
+    ``--num-gpu-blocks-override``) and continues natively. Otherwise SAVE
+    records ``measured`` and the cursor and returns ``measured``, and LOAD must
+    allocate SAVE's KV cache at SAVE's
     addresses (the graphs read it and the memory after it): when the cursor is
     SAVE's, SAVE's budget is within what ``measured`` allows, and the GPU has
     the free memory for the KV cache and graph memory, it maps them, starts
@@ -292,7 +329,42 @@ def record_kv_budget(measured: int) -> int:
     otherwise every rank falls back natively and gets ``measured``."""
     from foundry.integration.vllm import hooks
 
-    return hooks.record_kv_budget(measured)
+    return hooks.record_kv_budget(
+        measured, peak_activation=peak_activation, kv_cache_bytes=kv_cache_bytes
+    )
+
+
+def prepare_profile_run(vllm_config: Any) -> None:
+    """Start of ``GPUModelRunner.profile_run`` (every rank, SAVE and LOAD alike):
+    creates what vLLM creates lazily inside its graph-memory estimate
+    (FlashInfer's TRT-LLM attention workspace, vLLM's FlashInfer all-reduce
+    workspace), so that the estimate leaves nothing behind. The memory counts
+    in the profile run's peak instead of the estimate, so the KV budget is
+    unchanged. :func:`replay_kv_budget` calls it at the same point when vLLM
+    does not profile."""
+    from foundry.integration.vllm import hooks
+
+    hooks.prepare_profile_run(vllm_config)
+
+
+def replay_graph_memory_estimate() -> int | None:
+    """Top of vLLM's graph-memory estimate (``profile_cudagraph_memory``, every
+    rank): the estimate to use without running the throwaway capture pass, or
+    None to run it. Always None: vLLM runs the estimate only when it profiles
+    memory, and then on SAVE and LOAD alike (with a memory plan it never runs,
+    :func:`replay_kv_budget`)."""
+    from foundry.integration.vllm import hooks
+
+    return hooks.replay_graph_memory_estimate()
+
+
+def record_graph_memory_estimate(estimate: int) -> int:
+    """End of vLLM's graph-memory estimate when it ran (every rank), with its
+    result; returns the estimate to use (``estimate``). A recording start
+    keeps it in the memory plan."""
+    from foundry.integration.vllm import hooks
+
+    return hooks.record_graph_memory_estimate(estimate)
 
 
 def capture_scope(
@@ -333,11 +405,27 @@ def lock_workspace_after_capture() -> bool:
 
 
 def skip_capture_warmup() -> bool:
-    """Whether the eager warmup forward before each capture is skipped
-    (EXPERIMENTAL ``skip_capture_warmup``; SAVE and LOAD must agree)."""
+    """Whether the eager warmup forwards before the captures are skipped: on a
+    lean LOAD (``[lean_load] skip_restore_warmup``, decided at
+    :func:`capture_scope`; :func:`capture_warmup` still runs the first of each
+    capture mode), or with the EXPERIMENTAL ``skip_capture_warmup`` (SAVE and
+    LOAD both, all of them)."""
     from foundry.integration.vllm import hooks
 
     return hooks.skip_warmup("capture")
+
+
+def capture_warmup(warmup: Callable[[], Any], mode: Any = None) -> None:
+    """In place of the eager warm-up forward before each capture (FULL and
+    PIECEWISE; ``mode`` is the capture's ``CUDAGraphMode``): ``warmup()`` runs
+    it. SAVE runs it and records what it left; LOAD runs it, or, when
+    :func:`skip_capture_warmup`, runs only the first of each mode (it creates
+    vLLM's persistent output buffers) and skips the others: a restored graph
+    runs no forward, so it needs no warm-up. The first call on a capture stream
+    first creates that stream's cuBLAS workspace, outside the warm-up."""
+    from foundry.integration.vllm import hooks
+
+    hooks.capture_warmup(warmup, mode)
 
 
 def capture_one(desc: Any, forward: Callable[[], Any], *, pool: Any, stream: Any = None):

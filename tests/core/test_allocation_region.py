@@ -222,6 +222,37 @@ def _run_replay(archive):
     print("[TEST] replay OK")
 
 
+def _run_carved(archive):
+    """An address reservation carved from the region (torch symmetric memory and
+    FlashInfer all-reduce workspaces reserve this way) is listed by
+    get_carved_region_ranges until it is freed, and never as an allocation."""
+    import ctypes
+
+    import foundry as fdry
+
+    start = _offsets_prefix()
+    # The process's global namespace: the preloaded hook's cuMemAddressReserve.
+    driver = ctypes.CDLL(None)
+    ptr = ctypes.c_uint64(0)
+    size = 6 * MB
+    rc = driver.cuMemAddressReserve(
+        ctypes.byref(ptr),
+        ctypes.c_size_t(size),
+        ctypes.c_size_t(0),
+        ctypes.c_uint64(0),
+        ctypes.c_ulonglong(0),
+    )
+    assert rc == 0, rc
+    offset = ptr.value - BASE_ADDR
+    assert offset >= start, (hex(ptr.value), start)
+    assert (offset, size) in fdry.get_carved_region_ranges(), fdry.get_carved_region_ranges()
+    assert not _covered(fdry.get_live_region_ranges(), offset, size)
+    assert driver.cuMemAddressFree(ctypes.c_uint64(ptr.value), ctypes.c_size_t(size)) == 0
+    assert (offset, size) not in fdry.get_carved_region_ranges()
+    fdry.stop_allocation_region()
+    print("[TEST] carved OK")
+
+
 def _run_steps(archive):
     """LOAD maps in steps (the vLLM integration: weights, then KV cache and
     graph memory after profiling): extend_preallocation keeps the span already
@@ -292,6 +323,10 @@ def test_stop_and_resume(workdir):
     run_phase(__file__, "stop-resume", workdir)
 
 
+def test_carved_reservations_are_listed_until_freed(workdir):
+    run_phase(__file__, "carved", workdir)
+
+
 def test_premap_steps_and_on_demand_release(workdir):
     run_phase(__file__, "steps", workdir)
 
@@ -310,5 +345,6 @@ if __name__ == "__main__":
         "--stop-resume": _run_stop_resume,
         "--record": _run_record,
         "--steps": _run_steps,
+        "--carved": _run_carved,
         "--replay": _run_replay,
     }[mode](archive, *rest)

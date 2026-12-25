@@ -10,6 +10,7 @@ processes vLLM spawns.
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
 import logging
 import os
@@ -199,6 +200,10 @@ def skip_to_scratch_boundary() -> None:
 # (``final_alloc_offset.json``), read once.
 _points: dict[str, int] = {}
 _layout: dict[str, Any] | None = None
+# SAVE: what the passes a lean LOAD may skip left behind (``[lean_load]``),
+# written under "lean_load" with the layout.
+_lean: dict[str, Any] = {}
+_warmup_windows: list[tuple[int, int]] = []
 
 
 def alloc_offset() -> int:
@@ -210,17 +215,109 @@ def record_layout_point(point: str) -> None:
     _points[point] = alloc_offset()
 
 
+def held_ranges() -> list[tuple[int, int]]:
+    """What the region holds now: live allocations and the address reservations
+    other libraries carved from it (their owners map those, so a LOAD that
+    skipped the pass that created one would find it at another address)."""
+    return list(fops.get_live_region_ranges()) + list(fops.get_carved_region_ranges())
+
+
+def torch_allocated() -> int:
+    """Bytes of live tensors in torch's caching allocator on this device."""
+    return int(torch.cuda.memory_allocated())
+
+
+def record_warmup_window(start: int, end: int, torch_left: int = 0, replayed: bool = False) -> None:
+    """SAVE: the region span one eager warm-up before a capture allocated, and
+    the bytes of live tensors it left in torch's caching allocator. A
+    ``replayed`` warm-up (the first of its capture mode) also runs on a lean
+    LOAD, so what it leaves is not counted."""
+    record = _lean.setdefault(
+        "capture_warmups", {"count": 0, "replayed": 0, "torch_leftover_bytes": 0}
+    )
+    record["count"] += 1
+    if replayed:
+        record["replayed"] += 1
+        return
+    if end > start:
+        _warmup_windows.append((start, end))
+    record["torch_leftover_bytes"] += int(torch_left)
+
+
+def _workspace_manager() -> Any:
+    from vllm.v1.worker.workspace import (
+        current_workspace_manager,
+        is_workspace_manager_initialized,
+    )
+
+    return current_workspace_manager() if is_workspace_manager_initialized() else None
+
+
+def workspace_sizes() -> list[int]:
+    """Bytes of each slot of vLLM's shared workspace (``WorkspaceManager``),
+    which the profile run grows to the largest batch's need."""
+    manager = _workspace_manager()
+    if manager is None:
+        return []
+    return [manager._workspace_size_bytes(w) for w in manager._current_workspaces]
+
+
+def grow_workspaces(sizes: list[int]) -> None:
+    """Grow vLLM's shared workspace slots to ``sizes`` (``workspace_sizes`` of
+    a profiled start), as the profile run would have: vLLM locks the workspace
+    after capture, and captured graphs read it. Resizes like
+    ``WorkspaceManager._ensure_workspace_size``: drop the slot, empty the
+    allocator cache, allocate."""
+    manager = _workspace_manager()
+    if manager is None:
+        return
+    slots = manager._current_workspaces
+    for i, size in enumerate(sizes[: len(slots)]):
+        if manager._workspace_size_bytes(slots[i]) >= size:
+            continue
+        slots[i] = None
+        manager._retained[i] = None
+        torch.accelerator.empty_cache()
+        with manager._alloc_context():
+            slots[i] = torch.empty((int(size),), dtype=torch.uint8, device=manager._device)
+
+
+def release_cached_memory() -> None:
+    """``gc.collect()`` and ``empty_cache()``: what vLLM's throwaway passes do
+    to the allocator before and after they run."""
+    gc.collect()
+    torch.accelerator.empty_cache()
+
+
 def capture_final_alloc_offset(workspace_dir: str) -> int:
     """SAVE, after the captures: record the watermark, the allocations still
     live and the cursor at each layout point. LOAD maps only the live ones.
     Reservations other libraries carved from the region (torch symmetric
     memory, FlashInfer workspaces) are not allocations, so they stay unmapped
-    and their owners map them again on LOAD at the same addresses."""
+    and their owners map them again on LOAD at the same addresses.
+
+    Also records, for ``[lean_load]``, how much of what the capture warm-ups
+    allocated is still live (a LOAD that skips them must not need any of it)."""
     offset = alloc_offset()
     ranges = fops.get_live_region_ranges()
+    if "capture_warmups" in _lean:
+        _lean["capture_warmups"]["bytes"] = sum(e - s for s, e in _warmup_windows)
+        _lean["capture_warmups"]["leftover_bytes"] = fconfig.overlap_bytes(
+            held_ranges(), _warmup_windows
+        )
     with open(os.path.join(workspace_dir, FINAL_ALLOC_OFFSET), "w") as f:
-        json.dump({"final_alloc_offset": offset, "live_ranges": ranges, "points": _points}, f)
+        json.dump(
+            {
+                "final_alloc_offset": offset,
+                "live_ranges": ranges,
+                "points": _points,
+                "lean_load": _lean,
+            },
+            f,
+        )
     log.info("[foundry] final_alloc_offset %.2f GiB, %d live ranges", offset / 2**30, len(ranges))
+    if _lean:
+        log.info("[foundry] SAVE: lean LOAD record %s", json.dumps(_lean))
     return offset
 
 
@@ -414,6 +511,63 @@ def _preallocate_mqa_logits_unit_scales(vllm_config: Any) -> None:
     bufs = bufs_by_device.setdefault(device, [])
     if numel and (not bufs or bufs[-1].numel() < numel):
         bufs.append(torch.full((numel,), unit, dtype=torch.int32, device=device))
+
+
+def _uses_flashinfer_attention(vllm_config: Any) -> bool:
+    for layer in vllm_config.compilation_config.static_forward_context.values():
+        backend = getattr(layer, "attn_backend", None)
+        if backend is not None and backend.get_name() == "FLASHINFER":
+            return True
+    return False
+
+
+def _preallocate_flashinfer_standalone_allreduce_workspace(vllm_config: Any) -> None:
+    """vLLM's FlashInfer all-reduce workspace for standalone all-reduces, as
+    its first eligible all-reduce would create it (``_ensure_workspace``, the
+    same sizes): vLLM creates it lazily, inside its graph-memory estimate."""
+    if vllm_config.parallel_config.tensor_parallel_size <= 1:
+        return
+    from vllm.distributed.parallel_state import get_tp_group
+
+    communicator = get_tp_group().device_communicator
+    fi_ar = getattr(communicator, "fi_ar_comm", None)
+    if fi_ar is None or fi_ar.disabled:
+        return
+    fi_ar._ensure_workspace(
+        vllm_config.model_config.get_hidden_size(), vllm_config.model_config.dtype
+    )
+
+
+def prepare_profiling_state(vllm_config: Any) -> None:
+    """At the start of vLLM's profile run, SAVE and LOAD alike: create the
+    state vLLM otherwise creates lazily inside its graph-memory estimate
+    (FlashInfer's TRT-LLM attention workspace when a layer uses FlashInfer,
+    vLLM's FlashInfer all-reduce workspace), so the estimate leaves nothing
+    behind; with a memory plan, where the profile run would start
+    (vllm#74842 builds the attention workspaces at this point in vLLM
+    itself). Memory made here counts in the profile run's peak instead of the
+    estimate, so the KV budget is unchanged.
+    ``prepare_graph_capture`` later finds them made."""
+    if _uses_flashinfer_attention(vllm_config):
+        from vllm.v1.attention.backends.flashinfer import _get_trtllm_workspace_buffer
+
+        _get_trtllm_workspace_buffer()
+    _preallocate_flashinfer_standalone_allreduce_workspace(vllm_config)
+
+
+_capture_streams: set[int] = set()
+
+
+def prepare_capture_stream() -> None:
+    """Before the first warm-up or capture on vLLM's graph-capture stream (the
+    current stream), SAVE and LOAD alike: the cuBLAS workspace of that stream,
+    which the first warm-up GEMM would otherwise create (and keep) inside the
+    warm-ups."""
+    stream = torch.cuda.current_stream().cuda_stream
+    if stream in _capture_streams:
+        return
+    _capture_streams.add(stream)
+    fops.preallocate_cublas_workspaces()
 
 
 def _eager_deep_gemm_init() -> None:

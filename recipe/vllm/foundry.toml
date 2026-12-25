@@ -8,11 +8,18 @@ region_size = "512GB"
 # workspace_root = "/abs/path/foundry_archive"
 scratch_space_size = "2GB"
 
-# EXPERIMENTAL lean SAVE/LOAD (docs/vllm/overview.md): off by default, and each switch must
-# match between SAVE and LOAD. skip_profile_run needs --kv-cache-memory-bytes or
-# --num-gpu-blocks-override.
+# Memory plan (docs/vllm/overview.md): the first SAVE of an engine profiles, records the memory
+# sizes in the archive and starts natively; run SAVE again to save the graphs. SAVE and LOAD then
+# size memory from the plan and run no profiling pass.
+
+# Lean LOAD (docs/vllm/overview.md), off by default: LOAD skips the eager warm-up before each
+# restored graph when SAVE's record shows the warm-ups left nothing LOAD needs; otherwise it runs
+# them. LOAD-only: an archive of this version needs no new SAVE to switch it.
+# [lean_load]
+# skip_restore_warmup = true
+
+# EXPERIMENTAL (docs/vllm/overview.md): off by default, and each switch must match between SAVE
+# and LOAD.
 # [experimental]
-# skip_cudagraph_memory_profile = true
 # skip_capture_warmup = true
 # skip_jit_warmup = true
-# skip_profile_run = true

@@ -8,6 +8,7 @@ itself skip without it.
     pytest tests/unit/test_vllm_integration.py -v
 """
 
+import contextlib
 import json
 import os
 import subprocess
@@ -34,6 +35,12 @@ def _fresh_config(monkeypatch):
     monkeypatch.setattr(config, "_config", None)
     monkeypatch.setattr(hooks, "_identity", None)
     monkeypatch.setattr(hooks, "_fallback_step", None)
+    monkeypatch.setattr(hooks, "_memory_plan", None)
+    monkeypatch.setattr(hooks, "_memory_sizing", None)
+    monkeypatch.setattr(hooks, "_graph_estimate", 0)
+    monkeypatch.setattr(hooks, "_skip_restore_warmups", False)
+    monkeypatch.setattr(hooks, "_lean_skipped", [])
+    monkeypatch.setattr(hooks, "_warmed_modes", set())
     external_weights.clear()
     yield
     external_weights.clear()
@@ -54,19 +61,53 @@ def test_config_defaults_and_overrides():
     cfg = config.CUDAGraphExtensionConfig.from_mapping({"hook_library_path": HOOK})
     assert cfg.mode == config.CUDAGraphExtensionMode.NONE
     assert cfg.experimental.enabled() == []
+    # Lean LOAD and the experimental lean SAVE/LOAD are both off by default.
+    assert cfg.lean_load.enabled() == []
     cfg = config.CUDAGraphExtensionConfig.from_mapping(
-        {"mode": "save", "base_addr": "0x400000000000", "experimental": {"skip_profile_run": True}},
+        {"mode": "save", "base_addr": "0x400000000000", "experimental": {"skip_jit_warmup": True}},
         mode="load",
     )
     assert cfg.mode == config.CUDAGraphExtensionMode.LOAD
     assert cfg.base_addr == 0x400000000000
-    assert cfg.experimental.enabled() == ["skip_profile_run"]
+    assert cfg.experimental.enabled() == ["skip_jit_warmup"]
+
+
+def test_lean_load_switches(tmp_path):
+    cfg = config.CUDAGraphExtensionConfig.from_toml(
+        _toml(tmp_path, "[lean_load]\nskip_restore_warmup = true\n")
+    )
+    assert cfg.lean_load.enabled() == ["skip_restore_warmup"]
+    assert cfg.experimental.enabled() == []
+
+
+def test_switches_the_memory_plan_replaced_are_ignored_with_a_warning(tmp_path, caplog):
+    """A TOML of an earlier revision keeps working: the profiling switches are
+    retired (SAVE and LOAD skip vLLM's profiling with a memory plan)."""
+    text = (
+        "[lean_load]\nskip_graph_memory_estimate = true\nskip_restore_warmup = true\n"
+        "[experimental]\nskip_profile_run = true\nskip_cudagraph_memory_profile = true\n"
+        "skip_jit_warmup = true\n"
+    )
+    with caplog.at_level("WARNING", logger="vllm.foundry.config"):
+        cfg = config.CUDAGraphExtensionConfig.from_toml(_toml(tmp_path, text))
+    assert cfg.lean_load.enabled() == ["skip_restore_warmup"]
+    assert cfg.experimental.enabled() == ["skip_jit_warmup"]
+    retired = sorted(r.args[1] for r in caplog.records if "no longer used" in r.getMessage())
+    assert retired == [
+        "skip_cudagraph_memory_profile",
+        "skip_graph_memory_estimate",
+        "skip_profile_run",
+    ]
 
 
 @pytest.mark.parametrize(
     "data",
-    [{"skip_profile_run": True}, {"experimental": {"skip_everything": True}}],
-    ids=["lean-switch-outside-experimental", "unknown-experimental"],
+    [
+        {"skip_jit_warmup": True},
+        {"experimental": {"skip_everything": True}},
+        {"lean_load": {"skip_jit_warmup": True}},
+    ],
+    ids=["lean-switch-outside-experimental", "unknown-experimental", "unknown-lean-load"],
 )
 def test_unknown_keys_are_an_error(data):
     with pytest.raises(ValueError, match="unknown keys"):
@@ -95,6 +136,8 @@ def test_child_environment(tmp_path):
     assert env["FOUNDRY_EARLY_RESERVE_SIZE"] == str(1 << 30)
     assert env["VLLM_WORKER_MULTIPROC_METHOD"] == "spawn"
     assert "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS" not in env
+    # Foundry's memory plan replaces vLLM's startup plan.
+    assert env["VLLM_ENABLE_STARTUP_PLAN"] == "0"
 
 
 def test_configure_subprocess_restores_the_parent(tmp_path, monkeypatch):
@@ -236,9 +279,13 @@ API_FUNCTIONS = (
     "uncaptured_allocations",
     "replay_kv_budget",
     "record_kv_budget",
+    "prepare_profile_run",
     "capture_scope",
     "lock_workspace_after_capture",
     "skip_capture_warmup",
+    "capture_warmup",
+    "replay_graph_memory_estimate",
+    "record_graph_memory_estimate",
     "capture_one",
     "capture_one_breakable",
     "log_init_summary",
@@ -247,7 +294,7 @@ API_FUNCTIONS = (
 
 def test_api_version_and_surface():
     major, minor = api.INTEGRATION_API_VERSION
-    assert (major, minor) == (1, 1)
+    assert (major, minor) == (1, 2)
     missing = [name for name in API_FUNCTIONS if not callable(getattr(api, name, None))]
     assert not missing
     assert "nccl_all_reduce" in api.EAGER_OPS
@@ -265,6 +312,11 @@ def test_inactive_calls_are_no_ops():
     assert api.record_kv_budget(123) == 123
     assert api.lock_workspace_after_capture() is True
     assert api.skip_capture_warmup() is False
+    assert api.replay_graph_memory_estimate() is None
+    assert api.record_graph_memory_estimate(123) == 123
+    ran = []
+    api.capture_warmup(lambda: ran.append(1))
+    assert ran == [1]
     with api.capture_scope(vllm_config=None, device=None):
         pass
 
@@ -522,15 +574,6 @@ def test_engine_ranks_span_every_dp_rank_of_an_expert_parallel_world(dp, dp_inde
     assert config.engine_ranks(parallel) == expected
 
 
-def test_lean_profile_skip_needs_a_fixed_kv_size(tmp_path):
-    path = _toml(tmp_path, "[experimental]\nskip_profile_run = true\n")
-    api.activate(mode="save", config_path=path)
-    reason, _ = support.config_unsupported_reason(_vllm_config(), environ={})
-    assert "fixed KV size" in reason
-    fixed = _vllm_config(cache_config__kv_cache_memory_bytes=1 << 30)
-    assert support.config_unsupported_reason(fixed, environ={}) is None
-
-
 # ---------------------------------------------------------------------------
 # Archive identity: a mismatch means a native start
 # ---------------------------------------------------------------------------
@@ -569,7 +612,7 @@ def test_complete_archive_of_the_same_engine_is_used(tmp_path):
     [
         ({"software": {"vllm": "0.35.0", "foundry-core": "0.1.0"}}, "software"),
         ({"config_digest": "d" * 64}, "vllm_config_sha256"),
-        ({"experimental": ["skip_profile_run"]}, "experimental"),
+        ({"experimental": ["skip_jit_warmup"]}, "experimental"),
         ({"api_version": (2, 0)}, "integration_api"),
         (
             {
@@ -911,6 +954,10 @@ class _FakeRuntime:
         # Storages of MODEL as (address, bytes); inside the default region.
         self.weights = [(0x600000000000 + 2 * GIB, GIB)]
         self.weights_seen: list[object] = []
+        self.windows: list[tuple[int, int]] = []
+        self.released = 0
+        self.prepared: list[tuple[str, int]] = []
+        self.torch_live = 0
 
     def alloc_offset(self):
         return self.cursor
@@ -941,6 +988,33 @@ class _FakeRuntime:
 
     def free_device_memory(self):
         return self.free
+
+    def record_warmup_window(self, start, end, torch_left=0, replayed=False):
+        self.replayed = getattr(self, "replayed", 0) + int(replayed)
+        if replayed:
+            return
+        self.windows.append((start, end))
+        self.torch_left = getattr(self, "torch_left", 0) + torch_left
+
+    def torch_allocated(self):
+        return self.torch_live
+
+    def prepare_capture_stream(self):
+        # The capture stream's cuBLAS workspace: before any warm-up's window.
+        self.prepared.append(("capture stream", self.cursor))
+        self.cursor += 32 << 20
+
+    def prepare_profiling_state(self, vllm_config):
+        self.prepared.append(("profile run", self.cursor))
+
+    def release_cached_memory(self):
+        self.released += 1
+
+    def workspace_sizes(self):
+        return [32 << 20]
+
+    def grow_workspaces(self, sizes):
+        self.prepared.append(("workspaces", tuple(sizes)))
 
 
 @pytest.fixture
@@ -980,14 +1054,226 @@ def test_save_records_the_layout_points_and_the_kv_budget(tmp_path, fake_rt):
             api.before_load_model()
         else:
             api.after_load_model(MODEL)
+    # A caller without the replay_kv_budget call site (vLLM's own interface):
+    # vLLM profiles and SAVE records the budget it measured.
     fake_rt.cursor = 110 * GIB
-    assert api.replay_kv_budget() is None
     assert api.record_kv_budget(40 * GIB) == 40 * GIB
     assert fake_rt.points == {k: v for k, v in LAYOUT["points"].items() if k != "capture"}
     assert json.loads((tmp_path / hooks.KV_CACHE_BUDGET).read_text()) == {
-        "available_bytes": 40 * GIB
+        "available_bytes": 40 * GIB,
+        "planned": False,
     }
-    assert fake_rt.mapped == [] and fake_rt.builds == []
+    assert fake_rt.mapped == [] and fake_rt.builds == [] and hooks._memory_sizing == "profiled"
+
+
+# ---------------------------------------------------------------------------
+# Memory plan: SAVE and LOAD size memory alike, without vLLM's profiling
+# ---------------------------------------------------------------------------
+
+IDENT = {"engine": "e1", "api_version": (1, 2)}
+PLAN = config.memory_plan(
+    identity=IDENT,
+    kv_budget=40 * GIB,
+    peak_activation=6 * GIB,
+    graph_estimate=2 * GIB,
+    workspace_bytes=[32 << 20],
+)
+
+
+@pytest.fixture
+def planned(monkeypatch):
+    """The engine identity, and a VllmConfig for the profile run's workspaces."""
+    monkeypatch.setattr(hooks, "_identity", IDENT)
+    vllm_cfg = SimpleNamespace(name="vllm config")
+    monkeypatch.setattr(hooks, "_vllm_config", vllm_cfg)
+    return vllm_cfg
+
+
+def test_save_without_a_plan_records_one_and_starts_natively(tmp_path, fake_rt, planned):
+    _activate_mode(tmp_path, "save")
+    fake_rt.cursor = 110 * GIB
+    # No plan: vLLM profiles (the profile run, then the graph-memory estimate).
+    assert api.replay_kv_budget() is None
+    assert api.replay_graph_memory_estimate() is None
+    assert api.record_graph_memory_estimate(2 * GIB) == 2 * GIB
+    assert api.record_kv_budget(40 * GIB, peak_activation=6 * GIB) == 40 * GIB
+    assert json.loads((tmp_path / hooks.MEMORY_PLAN).read_text()) == json.loads(json.dumps(PLAN))
+    # The recording start captures natively: no budget, no kv_cache point.
+    assert not api.is_active() and hooks._fallback_step == "memory plan"
+    assert not (tmp_path / hooks.KV_CACHE_BUDGET).exists() and fake_rt.points == {}
+
+
+def test_save_and_load_with_a_plan_take_the_same_path(tmp_path, fake_rt, planned):
+    """No profile run and no estimate on either side: the profile run's
+    workspaces and vLLM's shared workspace at the profiled size, at the same
+    cursor, the plan's budget, the KV cache at SAVE's layout point."""
+    _activate_mode(tmp_path, "save")
+    # As before_distributed_init read it back from the rank directory.
+    hooks._memory_plan = json.loads(json.dumps(PLAN))
+    fake_rt.cursor = 110 * GIB
+    assert api.replay_kv_budget() == 40 * GIB
+    assert fake_rt.prepared == [("profile run", 110 * GIB), ("workspaces", (32 << 20,))]
+    assert fake_rt.points == {"kv_cache": 110 * GIB}
+    assert json.loads((tmp_path / hooks.KV_CACHE_BUDGET).read_text()) == {
+        "available_bytes": 40 * GIB,
+        "planned": True,
+    }
+    assert api.is_active() and hooks._memory_sizing == "plan"
+
+    (tmp_path / hooks.MEMORY_PLAN).write_text(json.dumps(PLAN))
+    hooks._memory_plan = None
+    fake_rt.prepared.clear()
+    _activate_mode(tmp_path, "load")
+    fake_rt.layout = LAYOUT
+    assert api.replay_kv_budget() == 40 * GIB
+    assert fake_rt.prepared == [("profile run", 110 * GIB), ("workspaces", (32 << 20,))]
+    assert fake_rt.mapped == [("kv_cache", 152 * GIB, 42 * GIB)] and fake_rt.builds == [1]
+    assert api.is_active() and hooks._memory_sizing == "plan"
+
+
+def test_load_of_an_archive_saved_without_a_plan_profiles_as_its_save(tmp_path, fake_rt, planned):
+    _load_at(tmp_path, fake_rt)
+    (tmp_path / hooks.MEMORY_PLAN).write_text(json.dumps(PLAN))  # ignored: SAVE profiled
+    fake_rt.cursor = 110 * GIB
+    assert api.replay_kv_budget() is None and hooks._memory_sizing == "profiled"
+    assert fake_rt.prepared == [] and fake_rt.mapped == []
+
+
+def test_grow_workspaces_resizes_vllm_slots_like_vllm(monkeypatch):
+    """runtime.grow_workspaces: each slot smaller than the plan's is dropped and
+    reallocated at the plan's size; larger or equal slots are kept."""
+    import torch
+    from foundry.integration.vllm import runtime
+
+    class Manager:  # vLLM 0.34's WorkspaceManager fields grow_workspaces uses
+        _device = torch.device("cpu")
+        _alloc_context = staticmethod(contextlib.nullcontext)
+
+        def __init__(self):
+            self._current_workspaces = [torch.empty(8, dtype=torch.uint8), None]
+            self._retained = [("k", 0), None]
+
+        @staticmethod
+        def _workspace_size_bytes(w):
+            return 0 if w is None else w.numel() * w.element_size()
+
+    manager = Manager()
+    monkeypatch.setattr(runtime, "_workspace_manager", lambda: manager)
+    monkeypatch.setattr(runtime.torch.accelerator, "empty_cache", lambda: None)
+    assert runtime.workspace_sizes() == [8, 0]
+    keep = manager._current_workspaces[0]
+    runtime.grow_workspaces([4, 32])
+    assert manager._current_workspaces[0] is keep and runtime.workspace_sizes() == [8, 32]
+    runtime.grow_workspaces([16])
+    assert runtime.workspace_sizes() == [16, 32] and manager._retained[0] is None
+    monkeypatch.setattr(runtime, "_workspace_manager", lambda: None)
+    assert runtime.workspace_sizes() == []
+    runtime.grow_workspaces([64])  # no manager: nothing to do
+
+
+def test_plan_checks_the_kv_cache_vllm_allocates_not_its_budget():
+    """GPU (W209, GLM-5.2 DP8/EP8, GMS read-only weights, --num-gpu-blocks-override 2048):
+    vLLM's budget (103.62 GiB, which leaves out the mapped weights) exceeded the free
+    memory (85.46 GiB), but the KV cache it allocated was 5.8 GiB. Checked against the
+    budget, every SAVE re-recorded and none archived."""
+    gib = lambda x: int(x * GIB)  # noqa: E731
+    plan = config.memory_plan(
+        identity=IDENT,
+        kv_budget=gib(103.62),
+        peak_activation=gib(3),
+        graph_estimate=gib(1),
+        workspace_bytes=[gib(0.4)],
+        kv_cache_bytes=gib(5.8),
+    )
+    assert config.memory_plan_refusal(plan, IDENT, gib(85.46)) is None
+    assert "exceed" in config.memory_plan_refusal(plan, IDENT, gib(9))
+    # A plan without the field (no override): the budget counts.
+    old = {k: v for k, v in plan.items() if k != "kv_cache_bytes"}
+    assert "exceed" in config.memory_plan_refusal(old, IDENT, gib(85.46))
+
+
+def test_kv_cache_bytes_with_a_block_override():
+    from foundry.integration.vllm import patches
+
+    def worker(override, pages=(1000, 3000), fail=False):
+        def spec():
+            if fail:
+                raise RuntimeError("no spec")
+            return {f"l{i}": SimpleNamespace(page_size_bytes=p) for i, p in enumerate(pages)}
+
+        return SimpleNamespace(
+            cache_config=SimpleNamespace(num_gpu_blocks_override=override),
+            model_runner=SimpleNamespace(get_kv_cache_spec=spec),
+        )
+
+    assert patches._kv_cache_bytes(worker(None), 10**9) is None  # the budget counts
+    assert patches._kv_cache_bytes(worker(2048), 10**9) == 2048 * 4000
+    assert patches._kv_cache_bytes(worker(10**6), 10**9) == 10**9  # never above the budget
+    assert patches._kv_cache_bytes(worker(2048, fail=True), 10**9) is None
+    assert patches._kv_cache_bytes(worker(2048, pages=()), 10**9) is None
+
+
+@pytest.mark.parametrize(
+    "plan, free, fragment",
+    [
+        (None, 100 * GIB, "no memory plan"),
+        (dict(PLAN, schema=0), 100 * GIB, "schema"),
+        (dict(PLAN, identity={"engine": "e2"}), 100 * GIB, "another engine"),
+        (PLAN, 46 * GIB, "exceed the free device memory"),  # + the 32 MiB workspace
+        (json.loads(json.dumps(PLAN)), 46 * GIB + (32 << 20), None),  # read back: lists
+    ],
+    ids=["none", "schema", "identity", "free-memory", "usable"],
+)
+def test_memory_plan_refusal(plan, free, fragment):
+    reason = config.memory_plan_refusal(plan, IDENT, free)
+    assert reason is None if fragment is None else fragment in reason
+
+
+def test_a_rank_without_a_usable_plan_takes_every_rank_along(
+    tmp_path, fake_rt, planned, monkeypatch
+):
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: False)
+    _activate_mode(tmp_path, "save")
+    hooks._memory_plan = PLAN
+    # SAVE: every rank records (and none sizes from its own plan).
+    assert api.replay_kv_budget() is None and hooks._memory_sizing == "recording"
+    assert fake_rt.prepared == [] and fake_rt.points == {}
+    # LOAD: SAVE's KV cache needs the plan's sizes on every rank: native start.
+    (tmp_path / hooks.KV_CACHE_BUDGET).write_text(
+        json.dumps({"available_bytes": 40 * GIB, "planned": True})
+    )
+    (tmp_path / hooks.MEMORY_PLAN).write_text(json.dumps(PLAN))
+    _activate_mode(tmp_path, "load")
+    assert api.replay_kv_budget() is None
+    assert not api.is_active() and hooks._fallback_step == "kv_cache"
+    assert fake_rt.mapped == []
+
+
+@pytest.mark.parametrize("same_engine", [True, False])
+def test_save_keeps_the_plan_of_its_engine_when_it_replaces_the_rank_directory(
+    tmp_path, monkeypatch, same_engine
+):
+    _activate_load(tmp_path, monkeypatch, _identity())  # an earlier SAVE's rank directories
+    rank_dir = tmp_path / "archive" / "rank_0"
+    config.get_config().mode = config.CUDAGraphExtensionMode.SAVE
+    from foundry.integration.vllm import runtime
+
+    def setup(parallel):  # what setup_graph_extension does to the directory
+        import shutil
+
+        shutil.rmtree(rank_dir)
+        rank_dir.mkdir()
+        config.get_config().workspace_dir = str(rank_dir)
+
+    monkeypatch.setattr(runtime, "setup_graph_extension", setup)
+    ident = _identity() if same_engine else _identity(world_size=8)
+    plan = config.memory_plan(
+        identity=ident, kv_budget=40 * GIB, peak_activation=0, graph_estimate=0
+    )
+    (rank_dir / config.MEMORY_PLAN).write_text(json.dumps(plan))
+    api.before_distributed_init(_vllm_config())
+    assert (rank_dir / config.MEMORY_PLAN).exists() == same_engine
+    assert (hooks._memory_plan is not None) == same_engine
 
 
 def test_save_falls_back_when_the_model_state_captures_its_own_graphs(
@@ -1284,6 +1570,155 @@ def test_load_refuses_to_restore_after_a_divergence_past_the_kv_cache(tmp_path, 
         api.capture_scope(vllm_config=None, device=None),
     ):
         pass
+
+
+# ---------------------------------------------------------------------------
+# Lean LOAD ([lean_load]): skip the warm-ups SAVE ran, when SAVE's record allows
+# ---------------------------------------------------------------------------
+
+# The warm-ups before SAVE's captures allocated 3 GiB, none of it live at the
+# end of SAVE.
+LEAN = {
+    "capture_warmups": {
+        "count": 75,
+        "bytes": 3 * GIB,
+        "leftover_bytes": 0,
+        "torch_leftover_bytes": 0,
+    },
+}
+
+
+LEAN_ON = "[lean_load]\nskip_restore_warmup = true\n"
+
+
+def _lean_load_at(tmp_path, rt, lean=LEAN, toml=None):
+    """A LOAD with the lean switch on unless ``toml`` sets it."""
+    toml = LEAN_ON if toml is None else toml
+    (tmp_path / hooks.KV_CACHE_BUDGET).write_text(json.dumps({"available_bytes": 40 * GIB}))
+    api.activate(mode="load", config_path=_toml(tmp_path, toml))
+    config.get_config().workspace_dir = str(tmp_path)
+    rt.layout = dict(LAYOUT, lean_load=lean)
+
+
+def test_overlap_bytes():
+    ranges = [(0, 10), (20, 10), (40, 5)]
+    assert config.overlap_bytes(ranges, [(5, 25)]) == 5 + 5
+    assert config.overlap_bytes(ranges, [(10, 20), (45, 50)]) == 0
+    assert config.overlap_bytes(ranges, [(0, 50)]) == 25
+
+
+def test_live_tensors_the_warmups_left_anywhere_refuse_their_skip():
+    record = dict(LEAN["capture_warmups"], torch_leftover_bytes=4096)
+    assert "4096 bytes of live tensors" in config.warmup_skip_refusal(record)
+    old = {k: v for k, v in LEAN["capture_warmups"].items() if k != "torch_leftover_bytes"}
+    assert "no record" in config.warmup_skip_refusal(old)
+
+
+def test_save_records_what_warmups_left_live(tmp_path, fake_rt):
+    _activate_mode(tmp_path, "save")
+
+    def warmup():
+        fake_rt.torch_live += 512  # a tensor the warm-up keeps
+
+    api.capture_warmup(warmup, "FULL")  # first of its mode: replayed on LOAD, not counted
+    api.capture_warmup(warmup, "FULL")
+    assert fake_rt.torch_left == 512
+
+
+def test_save_runs_and_records_every_capture_warmup(tmp_path, fake_rt):
+    _activate_mode(tmp_path, "save")
+    fake_rt.cursor = 150 * GIB
+
+    def warmup():
+        fake_rt.cursor += GIB
+
+    for _ in range(3):
+        api.capture_warmup(warmup, "FULL")
+    # The capture stream's workspace is made before each warm-up's window opens.
+    # The first warm-up of a mode also runs on a lean LOAD, so it is not recorded.
+    ws = 32 << 20
+    assert fake_rt.replayed == 1
+    assert fake_rt.windows == [
+        (151 * GIB + 2 * ws, 152 * GIB + 2 * ws),
+        (152 * GIB + 3 * ws, 153 * GIB + 3 * ws),
+    ]
+    assert [p[0] for p in fake_rt.prepared] == ["capture stream"] * 3
+    assert fake_rt.released == 1  # before the first warm-up of the mode, as on LOAD
+    assert api.skip_capture_warmup() is False
+
+
+def test_profile_run_prepares_the_estimates_state_on_save_and_load(tmp_path, fake_rt):
+    api.prepare_profile_run(None)  # inactive: nothing
+    assert fake_rt.prepared == []
+    for mode in ("save", "load"):
+        _activate_mode(tmp_path, mode)
+        api.prepare_profile_run(SimpleNamespace())
+    assert [p[0] for p in fake_rt.prepared] == ["profile run"] * 2
+
+
+def test_experimental_switch_skips_warmups_on_save_and_load(tmp_path, fake_rt):
+    toml = "[experimental]\nskip_capture_warmup = true\n"
+    for mode in ("save", "load"):
+        api.activate(mode=mode, config_path=_toml(tmp_path, toml))
+        ran = []
+        api.capture_warmup(lambda ran=ran: ran.append(1))
+        assert ran == [] and fake_rt.windows == []
+
+
+def test_lean_load_skips_the_warmups_before_restored_graphs(tmp_path, fake_rt):
+    _lean_load_at(tmp_path, fake_rt)
+    hooks._decide_restore_warmups()
+    ran = []
+    for mode in ("PIECEWISE", "PIECEWISE", "FULL", "FULL", "FULL"):
+        api.capture_warmup(lambda mode=mode: ran.append(mode), mode)
+    # The first warm-up of each mode runs, as on SAVE, from an emptied allocator cache;
+    # the others are skipped.
+    assert ran == ["PIECEWISE", "FULL"] and api.skip_capture_warmup() is True
+    assert fake_rt.released == 2
+    assert hooks._lean_skipped == ["restore_warmups"]
+    # Skipped or not, each warm-up first asks for the capture stream's workspace, as on SAVE
+    # (the runtime makes it once per stream).
+    assert [p[0] for p in fake_rt.prepared] == ["capture stream"] * 5
+
+
+@pytest.mark.parametrize(
+    "toml, warmups, agree",
+    [
+        ("[lean_load]\nskip_restore_warmup = false\n", LEAN["capture_warmups"], True),
+        ("", LEAN["capture_warmups"], True),  # the default: off
+        (None, None, True),
+        (None, {"count": 75, "bytes": 3 * GIB}, True),  # unfinished record
+        (None, dict(LEAN["capture_warmups"], leftover_bytes=GIB), True),
+        (None, LEAN["capture_warmups"], False),
+    ],
+    ids=[
+        "switched-off",
+        "default-off",
+        "old-archive",
+        "no-leftover-count",
+        "leftover",
+        "other-rank",
+    ],
+)
+def test_lean_load_warms_up_otherwise(tmp_path, fake_rt, monkeypatch, toml, warmups, agree):
+    lean = {} if warmups is None else {"capture_warmups": warmups}
+    _lean_load_at(tmp_path, fake_rt, lean=lean, toml=toml)
+    if not agree:
+        monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: False)
+    hooks._decide_restore_warmups()
+    ran = []
+    api.capture_warmup(lambda: ran.append(1))
+    assert ran == [1] and api.skip_capture_warmup() is False
+    # LOAD never records warm-up windows.
+    assert fake_rt.windows == []
+
+
+def test_warmup_skip_refusal_reasons():
+    assert config.warmup_skip_refusal(LEAN["capture_warmups"]) is None
+    assert "no record" in config.warmup_skip_refusal(None)
+    assert "still held" in config.warmup_skip_refusal(
+        dict(LEAN["capture_warmups"], leftover_bytes=7)
+    )
 
 
 # ---------------------------------------------------------------------------
