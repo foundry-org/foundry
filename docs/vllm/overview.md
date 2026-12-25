@@ -8,9 +8,9 @@ The V1-runner integration, which needed the foundry-org/vllm fork, was removed b
 the V1 runner, vllm#63373); foundry-core 0.1.x keeps it.
 
 The design follows the SGLang integration: Foundry owns the logic behind a versioned API
-(`foundry.integration.vllm.api`, `INTEGRATION_API_VERSION = (1, 2)`), and vLLM is meant to carry only small, generic
+(`foundry.integration.vllm.api`, `INTEGRATION_API_VERSION = (1, 3)`), and vLLM is meant to carry only small, generic
 call sites that pass values. Until vLLM has a call site, Foundry installs a guarded stand-in for it (a monkeypatch,
-`patches.py`), one per hook.
+`patches.py`), one per hook. A vLLM with its own interface (`--cuda-graph-persistence`, below) needs no patches.
 
 **Status: experimental.** Validated on stock vLLM 0.34.0 on GB200, plain `vllm serve`, 12 greedy prompts compared
 with a native start of the same flags; SAVE and LOAD outputs were token-identical (12/12, logprob difference 0) and
@@ -64,6 +64,36 @@ archive; otherwise it falls back natively instead of deleting it.
 
 Archives are trusted input: they hold kernel images (and, with breakable graphs, the names of the Python functions
 LOAD calls between segments). Load only archives you wrote.
+
+### With vLLM's own interface
+
+A vLLM that has `vllm.v1.worker.gpu.cudagraph_persistence` (the `CudaGraphPersistenceBackend` call sites proposed in
+vllm-project/vllm#74759) drives Foundry itself, and the plugin stands aside (`FOUNDRY_VLLM_CONFIG` is ignored with a
+warning). The mode comes from the flag, the TOML from `--cuda-graph-persistence-config` (optional: without it, the
+defaults of `config.py`, including the keyed archive under `VLLM_CACHE_ROOT`):
+
+```bash
+vllm serve Qwen/Qwen3-30B-A3B-FP8 -tp 4 --cuda-graph-persistence save \
+    --cuda-graph-persistence-config $PWD/recipe/vllm/foundry.toml
+# stop it once it serves; then, with the same flags:
+vllm serve Qwen/Qwen3-30B-A3B-FP8 -tp 4 --cuda-graph-persistence load \
+    --cuda-graph-persistence-config $PWD/recipe/vllm/foundry.toml
+```
+
+vLLM pins what a persisted graph cannot replay (torch.compile, the extensible KV cache, custom all-reduce) and logs each
+pin. FlashInfer is not tuned under persistence: SAVE and LOAD serve the tactics an earlier start without the flag tuned
+and stored in vLLM's FlashInfer autotune cache, so the captured, restored and eager kernels are the ones that start
+picked (a tuning pass would allocate differently on SAVE and LOAD). Nothing of FlashInfer's is kept in the archive. The
+engine processes start with `spawn`: the hook is loaded through `LD_PRELOAD`, which only a newly executed process
+reads. vLLM's adapter needs API 1.3. That first interface covers FULL decode graphs:
+`capture_one_breakable`, the eager NCCL marker and the lean LOAD skips still need their vLLM call sites, so breakable
+graphs and lean LOAD work only through the plugin on vLLM 0.34 for now.
+
+With vLLM's weight-cache daemon (`vllm preload`, engines on `--load-format ipc_cache`), start the daemon with
+`--weight-cache-backend vmm_ipc`. The engine then maps each daemon allocation at an address it reserves, and Foundry's
+hook hands out that address from its region, so the weights keep their address from SAVE to LOAD (Qwen3-30B-A3B-FP8
+TP4 on GB200: two LOADs restored, outputs identical to native). With the default `torch_ipc` backend the driver picks
+the address per process, and SAVE and LOAD start natively (step `weights_loaded`).
 
 Weights that another component maps outside Foundry's region at addresses it keeps fixed (for example a weight
 service whose readers map every allocation at a window base plus the offset of its slot in a committed layout) are
@@ -178,6 +208,18 @@ The exclusions are logged and recorded in the identity, so an archive restores o
   experimental switches, the world size and Foundry's allocation region (`base_addr`, `region_size`,
   `scratch_space_size`: the graphs hold absolute addresses inside it).
 
+## Disaggregated prefill and decode
+
+With vLLM's native persistence interface, use the built-in `NixlConnector` with CUDA buffers and
+one-way pull transfers. Set `--kv-transfer-config` to
+`'{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'` on prefill and
+`'{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'` on decode.
+
+Use a separate archive directory for each role. SAVE and LOAD must agree on the transfer
+configuration except for `engine_id`. Let vLLM generate a fresh ID on each start. NIXL registers
+the live KV cache and exchanges connection information at runtime. The archive contains no
+transfer handles or request KV data.
+
 ## Fallback
 
 `api.Unsupported` is raised before distributed init, per rank; the worker logs it and vLLM captures natively. Right
@@ -191,7 +233,7 @@ too the ranks agree and all start natively together.
 |---|---|
 | `vllm source` | vLLM is not a 0.34.x release, or a pinned function's source differs from 0.34.0's |
 | `process` | the worker started without Foundry's hook (for example `VLLM_ENABLE_V1_MULTIPROCESSING=0`) |
-| `config` | torch.compile on (pass `--compilation-config '{"mode": 0}'`), extensible KV cache, sleep mode, multi-node, pipeline parallelism, prefill or decode context parallelism, an all-to-all backend other than `allgather_reducescatter` without its mechanism (above: its patch, an unchanged pinned source, its window), EPLB without its communicator patch, elastic EP, DBO / microbatching, weight offloading to CPU, KV cache offloading, multimodal encoder CUDA graphs, speculative decoding, LoRA, KV transfer, a non-`mp`/`uni` executor, `PYTORCH_CUDA_ALLOC_CONF` (or `PYTORCH_ALLOC_CONF`) with `expandable_segments:True` or a backend other than `native`; `enforce_eager` is a quiet no-op |
+| `config` | torch.compile on (pass `--compilation-config '{"mode": 0}'`), extensible KV cache, sleep mode, multi-node, pipeline parallelism, prefill or decode context parallelism, an all-to-all backend other than `allgather_reducescatter` without its mechanism (above: its patch, an unchanged pinned source, its window), EPLB without its communicator patch, elastic EP, DBO / microbatching, weight offloading to CPU, KV cache offloading, multimodal encoder CUDA graphs, speculative decoding, LoRA, KV transfer outside [native NIXL pull](#disaggregated-prefill-and-decode), a non-`mp`/`uni` executor, `PYTORCH_CUDA_ALLOC_CONF` (or `PYTORCH_ALLOC_CONF`) with `expandable_segments:True` or a backend other than `native`; `enforce_eager` is a quiet no-op |
 | `archive` | LOAD: a rank has no finished SAVE, its `identity.json` differs from this engine's, or the archive cannot be read. SAVE: the rank directory is neither empty nor a Foundry archive, or cannot be read or written |
 | `region` | Foundry's allocation region cannot be reserved at `base_addr` (another mapping overlaps it) |
 | `distributed init` | another rank of the engine fell back at one of the steps above |

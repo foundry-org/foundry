@@ -21,6 +21,7 @@ recorded: they can hold paths and secrets.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import importlib.metadata
 import json
@@ -165,6 +166,15 @@ def vllm_config_digest(vllm_config: Any, excluded: tuple[tuple[str, str], ...] =
         f"{owner}.{name}": getattr(getattr(vllm_config, owner, None), name, None)
         for owner, name in EXTRA_CONFIG_FACTORS
     }
+    # KVTransferConfig.compile_factors() is empty. P/D roles and cache
+    # layouts must match, but each process registers its own NIXL endpoint.
+    transfer = vllm_config.kv_transfer_config
+    if transfer is not None:
+        extra["kv_transfer_config"] = {
+            f.name: getattr(transfer, f.name)
+            for f in dataclasses.fields(transfer)
+            if f.name != "engine_id"
+        }
     return _sha256({"compile_factors": factors, "extra": extra})
 
 

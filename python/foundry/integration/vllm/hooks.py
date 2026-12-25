@@ -70,6 +70,9 @@ _weights_checked = False
 # not agree over a collective after them (``after_distributed_init``).
 SHARED_REFUSAL_STEPS = ("config",)
 
+# Inside capture_scope: the only place capture_one persists a graph.
+_in_capture_scope = False
+
 
 def active() -> bool:
     return get_graph_extension_mode() != CUDAGraphExtensionMode.NONE
@@ -754,13 +757,17 @@ def capture_scope(
     )
     if mode == CUDAGraphExtensionMode.LOAD:
         graph_ops.start_graph_builds()
+    global _in_capture_scope
     started = time.perf_counter()
+    _in_capture_scope = True
     try:
         yield
     except BaseException:
         # Leave no region active behind an error (the process is failing).
         rt.stop_region()
         raise
+    finally:
+        _in_capture_scope = False
     workspace_dir = require_workspace_dir()
     if mode == CUDAGraphExtensionMode.SAVE and not profile_only:
         graph_ops.save_graph_manifest(workspace_dir)
@@ -809,7 +816,9 @@ def lock_workspace_after_capture() -> bool:
 
 
 def capture_one(desc: Any, forward: Callable[[], Any], *, pool: Any):
-    if not active():
+    if not active() or not _in_capture_scope:
+        # Graph sets outside capture_scope (a vLLM-side caller may offer every
+        # FULL graph it captures) are not persisted: vLLM captures them.
         return None
     from foundry.integration.vllm import graph_ops
 

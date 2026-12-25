@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,6 +42,7 @@ def _fresh_config(monkeypatch):
     monkeypatch.setattr(hooks, "_skip_restore_warmups", False)
     monkeypatch.setattr(hooks, "_lean_skipped", [])
     monkeypatch.setattr(hooks, "_warmed_modes", set())
+    monkeypatch.setattr(hooks, "_in_capture_scope", False)
     external_weights.clear()
     yield
     external_weights.clear()
@@ -126,6 +128,15 @@ def test_activate_modes(tmp_path):
         api.activate(mode="load", config_path=str(tmp_path / "missing.toml"))
 
 
+def test_activate_without_a_toml_uses_the_defaults():
+    # vLLM's --cuda-graph-persistence without --cuda-graph-persistence-config.
+    assert api.activate(mode="save", config_path=None) is True
+    cfg = config.get_config()
+    assert cfg.mode == config.CUDAGraphExtensionMode.SAVE
+    assert cfg.workspace_root is None  # keyed under VLLM_CACHE_ROOT at distributed init
+    assert api.activate(mode=None, config_path=None) is False
+
+
 def test_child_environment(tmp_path):
     path = _toml(tmp_path, f'mode = "load"\nhook_library_path = "{HOOK}"\nregion_size = "1GB"\n')
     api.activate(mode=None, config_path=path)
@@ -178,6 +189,7 @@ def test_plugin_leaves_the_api_server_environment_alone(tmp_path, monkeypatch):
     # and the engine-core spawn is wrapped; no LD_PRELOAD in its own environment.
     from foundry.integration.vllm import patches, plugin
 
+    monkeypatch.setattr(plugin, "vllm_has_persistence_interface", lambda: False)
     path = _toml(tmp_path, f'mode = "load"\nhook_library_path = "{HOOK}"\n')
     for name in ("LD_PRELOAD", "FOUNDRY_MODE", "VLLM_WORKER_MULTIPROC_METHOD"):
         monkeypatch.delenv(name, raising=False)
@@ -198,6 +210,7 @@ def test_plugin_leaves_the_api_server_environment_alone(tmp_path, monkeypatch):
 def test_plugin_falls_back_when_the_spawn_cannot_be_wrapped(tmp_path, monkeypatch):
     from foundry.integration.vllm import patches, plugin
 
+    monkeypatch.setattr(plugin, "vllm_has_persistence_interface", lambda: False)
     path = _toml(tmp_path, f'mode = "save"\nhook_library_path = "{HOOK}"\n')
     monkeypatch.setenv("FOUNDRY_VLLM_CONFIG", path)
     monkeypatch.delenv("LD_PRELOAD", raising=False)
@@ -241,6 +254,18 @@ def test_engine_core_spawn_gets_the_hook_environment_only_inside(tmp_path, monke
     with numa.configure_subprocess(None, 0, None, process_kind="worker"):
         assert "LD_PRELOAD" not in os.environ
     assert calls == ["EngineCore", "worker"]
+
+
+def test_plugin_stands_aside_when_vllm_has_its_own_interface(tmp_path, monkeypatch):
+    from foundry.integration.vllm import plugin
+
+    monkeypatch.setattr(plugin, "vllm_has_persistence_interface", lambda: True)
+    monkeypatch.setenv("FOUNDRY_VLLM_CONFIG", _toml(tmp_path, 'mode = "save"\n'))
+    before = dict(os.environ)
+    plugin.register()
+    # The flag drives Foundry: the plugin activates nothing and patches nothing.
+    assert not api.is_active()
+    assert dict(os.environ) == before
 
 
 def test_hook_preloaded_reads_the_start_environment(tmp_path):
@@ -294,7 +319,7 @@ API_FUNCTIONS = (
 
 def test_api_version_and_surface():
     major, minor = api.INTEGRATION_API_VERSION
-    assert (major, minor) == (1, 2)
+    assert (major, minor) == (1, 3)
     missing = [name for name in API_FUNCTIONS if not callable(getattr(api, name, None))]
     assert not missing
     assert "nccl_all_reduce" in api.EAGER_OPS
@@ -319,6 +344,15 @@ def test_inactive_calls_are_no_ops():
     assert ran == [1]
     with api.capture_scope(vllm_config=None, device=None):
         pass
+
+
+def test_capture_one_persists_only_inside_a_capture_scope(tmp_path):
+    # vLLM offers every FULL graph it captures; graph sets outside
+    # capture_scope (encoder, drafter, the memory profile) capture natively.
+    api.activate(mode="save", config_path=_toml(tmp_path, f'hook_library_path = "{HOOK}"\n'))
+    ran = []
+    assert api.capture_one(None, lambda: ran.append(1), pool=None) is None
+    assert ran == []
 
 
 # ---------------------------------------------------------------------------
@@ -488,6 +522,53 @@ def _vllm_config(**changes):
 
 def test_supported_config_is_accepted():
     assert support.config_unsupported_reason(_vllm_config(), environ={}) is None
+
+
+@dataclass
+class Transfer:
+    engine_id: str
+    kv_role: str = "kv_consumer"
+    kv_connector: str = "NixlConnector"
+    kv_buffer_device: str = "cuda"
+    kv_connector_module_path: str | None = None
+    kv_connector_extra_config: dict = field(default_factory=dict)
+
+
+def test_native_nixl_digest_keeps_transfer_settings_except_endpoint_id():
+    cfg = _vllm_config(compilation_config__cuda_graph_persistence="save")
+    ordinary = identity.vllm_config_digest(cfg)
+    cfg.kv_transfer_config = Transfer("capture")
+    assert support.config_unsupported_reason(cfg, environ={}) is None
+    consumer = identity.vllm_config_digest(cfg)
+    assert consumer != ordinary
+    cfg.compilation_config.cuda_graph_persistence = "load"
+    cfg.kv_transfer_config = Transfer("serve")
+    assert identity.vllm_config_digest(cfg) == consumer
+    assert cfg.kv_transfer_config.engine_id == "serve"
+    cfg.kv_transfer_config.kv_role = "kv_producer"
+    assert support.config_unsupported_reason(cfg, environ={}) is None
+    assert identity.vllm_config_digest(cfg) != consumer
+    cfg.kv_transfer_config = Transfer("serve", kv_connector_extra_config={"backends": ["UCX"]})
+    assert identity.vllm_config_digest(cfg) != consumer
+
+
+@pytest.mark.parametrize(
+    "mode, options",
+    [
+        (None, {}),
+        ("save", {"kv_connector": "MultiConnector"}),
+        ("load", {"kv_connector_module_path": "custom"}),
+        ("save", {"kv_buffer_device": "cpu"}),
+        ("load", {"kv_role": "kv_both"}),
+        ("load", {"kv_connector_extra_config": {"transfer_mode": "push"}}),
+        ("save", {"kv_connector_extra_config": {"bidirectional_kv_xfer": True}}),
+    ],
+)
+def test_refuse_unsupported_transfer(mode, options):
+    cfg = _vllm_config(compilation_config__cuda_graph_persistence=mode)
+    cfg.kv_transfer_config = Transfer("engine", **options)
+    reason, quiet = support.config_unsupported_reason(cfg, environ={})
+    assert "NixlConnector" in reason and not quiet
 
 
 @pytest.mark.parametrize(
