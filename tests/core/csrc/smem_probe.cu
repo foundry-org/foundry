@@ -43,3 +43,22 @@ extern "C" int launch_smem_probe(int* out, int bytes, void* stream) {
   smem_probe<<<1, 1, bytes, static_cast<cudaStream_t>(stream)>>>(out);
   return static_cast<int>(cudaGetLastError());
 }
+
+extern "C" int launch_with_smem_mode(int* out, int bytes, void* stream, int mode) {
+#if CUDA_VERSION >= 13040
+  cudaFunction_t f;
+  cudaError_t r = cudaGetFuncBySymbol(&f, reinterpret_cast<const void*>(smem_probe));
+  if (r != cudaSuccess)
+    return static_cast<int>(r);
+  CUlaunchAttribute attr{};
+  attr.id = CU_LAUNCH_ATTRIBUTE_SHARED_MEMORY_MODE;
+  attr.value.sharedMemoryMode = static_cast<CUsharedMemoryMode>(mode);
+  CUlaunchConfig config{
+      1, 1, 1, 1, 1, 1, static_cast<unsigned>(bytes), static_cast<CUstream>(stream), &attr, 1};
+  void* args[] = {&out};
+  return static_cast<int>(
+      cuLaunchKernelEx(&config, reinterpret_cast<CUfunction>(f), args, nullptr));
+#else
+  return static_cast<int>(cudaErrorNotSupported);
+#endif
+}

@@ -51,7 +51,8 @@ Rec = recorded at SAVE, App = applied at LOAD, Det = detected when missing or wr
 
 | item | Rec | App | Det |
 |---|---|---|---|
-| `MAX_DYNAMIC_SHARED_SIZE_BYTES` | yes | every load path, on the CUkernel and its per-context function. Oversized launches opt in via `SHARED_MEMORY_MODE` based on the requested size | a failed set is logged; the node add then fails |
+| `MAX_DYNAMIC_SHARED_SIZE_BYTES` | yes | yes, every load path, on the CUkernel and its per-context function | a failed set is logged; the node add then fails |
+| `SHARED_MEMORY_MODE` (function) | yes, when non-default | every load path, on both handles | fatal on error |
 | `PREFERRED_SHARED_MEMORY_CARVEOUT` (function) | yes | on the handle the node uses, not on a CUkernel's per-context function | fatal on error |
 | `NON_PORTABLE_CLUSTER_SIZE_ALLOWED` | no (derived from cluster dims) | yes, every load path including members | log, and the add retries from the driver's compiled dims on 912; a graph-wide common cluster is set without the opt-in |
 | `CLUSTER_SCHEDULING_POLICY_PREFERENCE` (function) | yes | no, on purpose (hint; the node attribute is applied) | n/a |
@@ -64,6 +65,7 @@ Rec = recorded at SAVE, App = applied at LOAD, Det = detected when missing or wr
 | item | status |
 |---|---|
 | cluster dims (an explicit 1x1x1 included), preferred cluster dims, scheduling policy, cooperative, priority, memory-sync domain and map, carveout | recorded and applied on every load path |
+| shared memory mode (launch) | recorded per node and restored at node creation |
 | PDL | captured as programmatic edge data and replayed by the dependency rebuild; the node attribute is launch-only and is not queried |
 | access-policy window, device-updatable node | recorded (JSON); applied per node, not for graph-wide common attributes or template members |
 | graph-wide common attributes | extracted only when all kernel nodes agree; the JSON and binary template builders apply them, minus access-policy window and device-updatable |

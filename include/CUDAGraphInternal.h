@@ -4,6 +4,7 @@
 // Not part of the public API.
 
 #include "CUDAGraph.h"
+#include "BinaryGraphFormat.h"
 #include "ClusterOptIn.h"
 #include <cuda.h>
 #include <future>
@@ -11,13 +12,35 @@
 
 namespace foundry {
 
+// A launch mode overrides the function mode for that node only. Earlier
+// archives have neither and use MAX_DYNAMIC_SHARED_SIZE_BYTES as before.
+inline SharedMemoryModes saved_smem_modes(const boost::json::object& params) {
+  SharedMemoryModes modes;
+  if (auto* fa = params.if_contains("func_attrs")) {
+    if (auto* mode = fa->as_object().if_contains("shared_memory_mode"))
+      modes.function = mode->to_number<int>();
+  }
+  if (auto* kna = params.if_contains("kernel_node_attrs")) {
+    if (auto* mode = kna->as_object().if_contains("sharedMemoryMode"))
+      modes.launch = mode->to_number<int>();
+  }
+  return modes;
+}
+
+inline SharedMemoryModes saved_smem_modes(const binary_format::BinKernelNode& k) {
+  if (k.ext_flags & binary_format::KNX_SHARED_MEMORY_MODES)
+    return {k.shared_memory_mode, k.kna_sharedMemoryMode};
+  return {};
+}
+
 // Kernel function attributes across SAVE and LOAD.
 //
 // SAVE records, per kernel node, the function's MAX_DYNAMIC_SHARED_SIZE_BYTES
 // and PREFERRED_SHARED_MEMORY_CARVEOUT attributes as they stand at capture
 // (CUDAGraph::save). LOAD reapplies them with apply_saved_function_attributes
-// before the node is added. For a launch above the ordinary opt-in limit,
-// LOAD derives the SHARED_MEMORY_MODE opt-in from the recorded size.
+// before the node is added. An explicit shared memory mode supersedes the
+// byte cap. ensure_dynamic_smem_optin restores the function mode and
+// add_restored_kernel_node supplies a launch override on the node itself.
 // Two driver details shape the LOAD side:
 //   * cuGraphAddKernelNode / cuGraphKernelNodeSetParams validate the node's
 //     sharedMemBytes against the attribute of the per-context CUfunction at
@@ -33,14 +56,15 @@ void apply_saved_function_attributes(const std::variant<CUfunction, CUkernel>& h
                                      int max_dynamic_shared_size_bytes,
                                      int preferred_shared_memory_carveout, const char* where);
 void ensure_dynamic_smem_optin(const CUDA_KERNEL_NODE_PARAMS& params, CUdevice dev,
-                               const char* where);
+                               SharedMemoryModes modes, const char* where);
 
 // ensure_dynamic_smem_optin + add_kernel_node_cluster_optin (ClusterOptIn.h): cuGraphAddKernelNode
 // for a restored kernel node with both function-level opt-ins the LOAD process lacks.
 // (cx, cy, cz): the node's cluster dims merged with the function's compiled ones; 0 = none.
 CUresult add_restored_kernel_node(CUgraphNode* node, CUgraph graph,
-                                  const CUDA_KERNEL_NODE_PARAMS& params, CUdevice dev, unsigned cx,
-                                  unsigned cy, unsigned cz, const char* where);
+                                  const CUDA_KERNEL_NODE_PARAMS& params, CUdevice dev,
+                                  SharedMemoryModes modes, unsigned cx, unsigned cy, unsigned cz,
+                                  const char* where);
 
 // LOAD: number of kernel nodes saved with attrQueryAvailable=false (SAVE could not query
 // their launch attributes), from the graph JSON or the binary node table, and the

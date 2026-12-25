@@ -39,6 +39,11 @@ struct GraphLoadResult {
   OutputTensorType output_type;
 };
 
+struct SharedMemoryModes {
+  int function = 0;
+  int launch = 0;
+};
+
 struct ParsedGraphData {
   std::shared_ptr<CUDAGraph> graph;
   boost::json::value root_val;  // owns the parsed JSON
@@ -178,6 +183,7 @@ struct CUDAGraph {
 
     // KernelNode
     CUDA_KERNEL_NODE_PARAMS kernel_params{};
+    SharedMemoryModes smem_modes;
     std::vector<std::vector<uint8_t>> kernel_param_data;
     std::vector<void*> kernel_param_ptrs;
     std::vector<void*> extra_config;
