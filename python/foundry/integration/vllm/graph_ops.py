@@ -39,8 +39,23 @@ from foundry.integration.vllm.config import (
 
 log = logging.getLogger("vllm.foundry.graph_ops")
 
+
 # (runtime_mode, batch_descriptor, piecewise or breakable segment index)
-GraphIdentifier = tuple[CUDAGraphMode, BatchDescriptor, "int | None"]
+@dataclass(frozen=True)
+class FullGraphKey:
+    """The archive key of a FULL graph: vLLM 0.34's ``BatchDescriptor`` fields
+    plus ``max_query_len``, which the V2 runner also keys FULL graphs by
+    (``BatchExecutionDescriptor``). Breakable entries keep vLLM's
+    ``BatchDescriptor`` (their key has no ``max_query_len``)."""
+
+    num_tokens: int
+    num_reqs: int | None
+    uniform: bool
+    num_active_loras: int
+    max_query_len: int | None = None
+
+
+GraphIdentifier = tuple[CUDAGraphMode, "FullGraphKey | BatchDescriptor", "int | None"]
 
 
 # ---------------------------------------------------------------------------
@@ -48,27 +63,24 @@ GraphIdentifier = tuple[CUDAGraphMode, BatchDescriptor, "int | None"]
 # ---------------------------------------------------------------------------
 
 
-def graph_identifier_of(desc: Any) -> BatchDescriptor:
+def graph_identifier_of(desc: Any) -> FullGraphKey:
     """The archive key of a V2 runner capture descriptor
-    (``cudagraph_utils.BatchExecutionDescriptor``).
-
-    vLLM 0.34 also keys graphs by ``max_query_len`` (varlen decode) and
-    ``num_ubatches`` (DBO); the archive names graphs by this
-    ``BatchDescriptor`` only, so the capture backend refuses two descriptors
-    that map to one key instead of archiving one over the other.
-    """
-    return BatchDescriptor(
+    (``cudagraph_utils.BatchExecutionDescriptor``): every field vLLM 0.34 keys
+    FULL graphs by except ``num_ubatches`` (DBO, refused before capture), so
+    two captured graphs never share an archive name."""
+    return FullGraphKey(
         num_tokens=desc.num_tokens,
         num_reqs=desc.num_reqs,
         uniform=desc.uniform_token_count is not None,
         num_active_loras=desc.num_active_loras,
+        max_query_len=desc.max_query_len,
     )
 
 
 def build_graph_filename(
     index: int,
     runtime_mode: CUDAGraphMode,
-    batch_descriptor: BatchDescriptor,
+    batch_descriptor: FullGraphKey | BatchDescriptor,
     piecewise_index: int | None,
 ) -> str:
     mode = runtime_mode.name
@@ -77,26 +89,37 @@ def build_graph_filename(
     uniform = "U" if batch_descriptor.uniform else "X"
     lora = batch_descriptor.num_active_loras
     pc = piecewise_index if piecewise_index is not None else "N"
-    return f"graph_{index}_{mode}_t{tokens}_r{reqs}_{uniform}_l{lora}_pc{pc}.json"
+    name = f"graph_{index}_{mode}_t{tokens}_r{reqs}_{uniform}_l{lora}_pc{pc}"
+    if isinstance(batch_descriptor, FullGraphKey):
+        mql = batch_descriptor.max_query_len
+        name += f"_q{mql if mql is not None else 'N'}"
+    return name + ".json"
 
 
 _GRAPH_FILENAME_RE = re.compile(
-    r"graph_(\d+)_([A-Z_]+)_t(\d+)_r(\d+|N)_([UX])_l(\d+)_pc(\d+|N)\.json$"
+    r"graph_(\d+)_([A-Z_]+)_t(\d+)_r(\d+|N)_([UX])_l(\d+)_pc(\d+|N)(?:_q(\d+|N))?\.json$"
 )
 
 
 def parse_graph_filename(
     filename: str,
-) -> tuple[int, CUDAGraphMode, BatchDescriptor, int | None] | None:
+) -> tuple[int, CUDAGraphMode, FullGraphKey | BatchDescriptor, int | None] | None:
     m = _GRAPH_FILENAME_RE.match(filename)
     if not m:
         return None
-    bd = BatchDescriptor(
+    fields = dict(
         num_tokens=int(m.group(3)),
         num_reqs=int(m.group(4)) if m.group(4) != "N" else None,
         uniform=m.group(5) == "U",
         num_active_loras=int(m.group(6)),
     )
+    if m.group(8) is not None:  # a FULL graph's key
+        mql = m.group(8)
+        bd: FullGraphKey | BatchDescriptor = FullGraphKey(
+            **fields, max_query_len=int(mql) if mql != "N" else None
+        )
+    else:
+        bd = BatchDescriptor(**fields)
     pc = int(m.group(7)) if m.group(7) != "N" else None
     return int(m.group(1)), CUDAGraphMode[m.group(2)], bd, pc
 
@@ -107,7 +130,7 @@ def parse_graph_filename(
 
 
 def capture_or_load_graph(
-    batch_descriptor: BatchDescriptor,
+    batch_descriptor: FullGraphKey,
     runnable: Callable[[], Any],
     runtime_mode: CUDAGraphMode,
     graph_pool: Any,
