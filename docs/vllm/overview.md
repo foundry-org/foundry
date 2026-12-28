@@ -113,7 +113,9 @@ LOAD calls between segments). Load only archives you wrote.
       too). With warm caches the warm-up is short, and most of LOAD's gain over a native start whose
       caches are cold is this warm-up (see the table above).
 - **Logging.** Loggers are named `vllm.foundry.*` (not `__name__`) so that vLLM's logging configuration covers them.
-- **Identity.** SAVE writes `identity.json` per rank: GPU and driver, software versions (vLLM, torch, FlashInfer,
+- **Archive metadata.** SAVE writes one file per rank as its last step, `archive.json`: the identity, the KV cache
+  budget and the memory layout. A rank directory without it holds no archive (an interrupted SAVE), and SAVE recreates
+  the rank directory each time. The identity: GPU and driver, software versions (vLLM, torch, FlashInfer,
   NCCL, cuBLAS, CUTLASS DSL, Triton, DeepGEMM, Foundry), a digest of vLLM's `compile_factors()` plus the KV and
   capture sizes, a digest of the `VLLM_*` environment (without addresses, ports and Kubernetes service links), the
   experimental switches, the world size and Foundry's allocation region (`base_addr`, `region_size`,
@@ -133,7 +135,7 @@ too the ranks agree and all start natively together.
 | `vllm source` | vLLM is not a 0.34.x release, or a pinned function's source differs from 0.34.0's |
 | `process` | the worker started without Foundry's hook (for example `VLLM_ENABLE_V1_MULTIPROCESSING=0`) |
 | `config` | torch.compile on (pass `--compilation-config '{"mode": 0}'`), breakable PIECEWISE graphs (pass `"cudagraph_mode": "FULL_DECODE_ONLY"`), extensible KV cache, sleep mode, DP > 1, multi-node, pipeline parallelism, prefill or decode context parallelism, DeepEP / NIXL EP all-to-all, EPLB, elastic EP, DBO / microbatching, weight offloading to CPU, KV cache offloading, multimodal encoder CUDA graphs, speculative decoding, LoRA, KV transfer, a non-`mp`/`uni` executor, `PYTORCH_CUDA_ALLOC_CONF` (or `PYTORCH_ALLOC_CONF`) with `expandable_segments:True` or a backend other than `native`; `enforce_eager` is a quiet no-op |
-| `archive` | LOAD: a rank has no finished SAVE, its `identity.json` differs from this engine's, or the archive cannot be read. SAVE: the rank directory is neither empty nor a Foundry archive, or cannot be read or written |
+| `archive` | LOAD: a rank has no finished SAVE (no `archive.json`), its identity differs from this engine's, or the archive cannot be read. SAVE: the rank directory cannot be recreated |
 | `region` | Foundry's allocation region cannot be reserved at `base_addr` (another mapping overlaps it) |
 | `distributed init` | another rank of the engine fell back at one of the steps above |
 | `weights_loaded` | SAVE and LOAD: a model weight lies outside Foundry's region, so its address can change between starts. This rules out vLLM's weight-cache daemon (`vllm preload`, `--load-format ipc_cache`) on vLLM 0.34, whose weights are attached over CUDA IPC at an address the driver picks per process |

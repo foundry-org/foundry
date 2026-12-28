@@ -26,25 +26,13 @@ from foundry.allocation_region import parse_size
 from foundry.integration.vllm import config as fconfig
 from foundry.integration.vllm.api import Unsupported
 from foundry.integration.vllm.config import (
-    SAVE_COMPLETE,
-    SAVE_STARTED,
+    ARCHIVE,
     CUDAGraphExtensionMode,
     compute_rank,
     get_config,
 )
 
 log = logging.getLogger("vllm.foundry.runtime")
-
-FINAL_ALLOC_OFFSET = "final_alloc_offset.json"
-
-
-def mark_save_complete(workspace_dir: str, seconds: float) -> None:
-    """Record that this rank's SAVE wrote every file (atomic: tmp + replace)."""
-    path = Path(workspace_dir) / SAVE_COMPLETE
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps({"seconds": round(seconds, 3)}))
-    os.replace(tmp, path)
-
 
 # ---------------------------------------------------------------------------
 # Worker-scope state (per process, set by setup_graph_extension)
@@ -98,14 +86,13 @@ def setup_graph_extension(parallel_config: Any) -> None:
     log.info("[foundry] rank=%d workspace_dir=%s", rank, workspace_dir)
 
     if cfg.mode == CUDAGraphExtensionMode.SAVE:
-        # config.save_target_refusal checked that a directory here is empty or
-        # a Foundry archive. Nothing is set up yet: a filesystem error is a
-        # native start, not a failed engine.
+        # SAVE starts over: whatever an earlier SAVE left here is no archive
+        # until this one writes ``archive.json`` last. Nothing is set up yet: a
+        # filesystem error is a native start, not a failed engine.
         try:
             if workspace_dir.exists():
                 shutil.rmtree(workspace_dir)
             workspace_dir.mkdir(parents=True, exist_ok=True)
-            (workspace_dir / SAVE_STARTED).write_text(json.dumps({"pid": os.getpid()}))
         except OSError as e:
             raise Unsupported("archive", f"SAVE cannot write {workspace_dir}: {e}") from e
     elif cfg.mode == CUDAGraphExtensionMode.LOAD:
@@ -159,10 +146,11 @@ def skip_to_scratch_boundary() -> None:
     fops.set_current_alloc_offset(scratch)
 
 
-# SAVE: the cursor at each ``LAYOUT_POINTS`` entry. LOAD: SAVE's layout
-# (``final_alloc_offset.json``), read once.
+# SAVE: the cursor at each ``LAYOUT_POINTS`` entry and the KV cache budget.
+# LOAD: SAVE's ``archive.json``, read once.
 _points: dict[str, int] = {}
-_layout: dict[str, Any] | None = None
+_kv_budget: dict[str, Any] | None = None
+_archive: dict[str, Any] | None = None
 
 
 def alloc_offset() -> int:
@@ -170,34 +158,61 @@ def alloc_offset() -> int:
 
 
 def record_layout_point(point: str) -> None:
-    """SAVE: the cursor at ``point`` (written by ``capture_final_alloc_offset``)."""
+    """SAVE: the cursor at ``point`` (written by ``write_archive``)."""
     _points[point] = alloc_offset()
 
 
-def capture_final_alloc_offset(workspace_dir: str) -> int:
-    """SAVE, after the captures: record the watermark, the allocations still
-    live and the cursor at each layout point. LOAD maps only the live ones.
-    Reservations other libraries carved from the region (torch symmetric
-    memory, FlashInfer workspaces) are not allocations, so they stay unmapped
-    and their owners map them again on LOAD at the same addresses."""
+def record_kv_budget(budget: dict[str, Any]) -> None:
+    """SAVE: the KV cache budget (written by ``write_archive``)."""
+    global _kv_budget
+    _kv_budget = dict(budget)
+
+
+def write_archive(workspace_dir: str, identity: dict[str, Any], seconds: float) -> int:
+    """SAVE's last step: this rank's archive metadata in one file, written
+    atomically (tmp + replace). Only what LOAD needs (the SAVE's duration goes
+    to the log), so that two SAVEs of one engine write the same content: the
+    engine identity, the KV cache budget, and
+    the layout (the watermark, the allocations still live and the cursor at
+    each layout point; LOAD maps only the live ones). Reservations other
+    libraries carved from the region (torch symmetric memory, FlashInfer
+    workspaces) are not allocations, so they stay unmapped and their owners map
+    them again on LOAD at the same addresses. Returns the watermark."""
     offset = alloc_offset()
     ranges = fops.get_live_region_ranges()
-    with open(os.path.join(workspace_dir, FINAL_ALLOC_OFFSET), "w") as f:
-        json.dump({"final_alloc_offset": offset, "live_ranges": ranges, "points": _points}, f)
-    log.info("[foundry] final_alloc_offset %.2f GiB, %d live ranges", offset / 2**30, len(ranges))
+    data = {
+        "identity": identity,
+        "kv_budget": _kv_budget,
+        "layout": {"final_alloc_offset": offset, "live_ranges": ranges, "points": _points},
+    }
+    path = Path(workspace_dir) / ARCHIVE
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data))
+    os.replace(tmp, path)
+    log.info(
+        "[foundry] SAVE wrote %s: final_alloc_offset %.2f GiB, %d live ranges, %.1f s",
+        ARCHIVE,
+        offset / 2**30,
+        len(ranges),
+        seconds,
+    )
     return offset
+
+
+def archived() -> dict[str, Any]:
+    """LOAD: this rank's archive metadata (``write_archive``)."""
+    global _archive
+    if _archive is None:
+        cfg = get_config()
+        if cfg is None or cfg.workspace_dir is None:
+            raise RuntimeError("[foundry] LOAD has no rank workspace directory")
+        _archive = json.loads((Path(cfg.workspace_dir) / ARCHIVE).read_text())
+    return _archive
 
 
 def archived_layout() -> dict[str, Any]:
     """LOAD: SAVE's layout of this rank."""
-    global _layout
-    if _layout is None:
-        cfg = get_config()
-        if cfg is None or cfg.workspace_dir is None:
-            raise RuntimeError("[foundry] LOAD has no rank workspace directory")
-        with open(os.path.join(cfg.workspace_dir, FINAL_ALLOC_OFFSET)) as f:
-            _layout = json.load(f)
-    return _layout
+    return archived()["layout"]
 
 
 def layout_mismatch(point: str) -> str | None:

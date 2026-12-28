@@ -11,19 +11,16 @@ from __future__ import annotations
 
 import contextlib
 import gc
-import json
 import logging
 import os
 import time
 from collections.abc import Callable, Iterator, Mapping
-from pathlib import Path
 from typing import Any
 
 from foundry.integration.vllm import config as fconfig
 from foundry.integration.vllm import identity, support
 from foundry.integration.vllm.api import INTEGRATION_API_VERSION, Unsupported
 from foundry.integration.vllm.config import (
-    KV_CACHE_BUDGET,
     LAYOUT_POINTS,
     CUDAGraphExtensionMode,
     get_config,
@@ -138,12 +135,6 @@ def before_distributed_init(vllm_config: Any) -> None:
     if cfg.mode == CUDAGraphExtensionMode.LOAD:
         reason = identity.archive_unusable_reason(
             cfg.workspace_root, range(parallel.world_size), _identity
-        )
-        if reason is not None:
-            raise Unsupported("archive", reason)
-    else:
-        reason = fconfig.save_target_refusal(
-            Path(cfg.workspace_root) / f"rank_{fconfig.compute_rank(parallel)}"
         )
         if reason is not None:
             raise Unsupported("archive", reason)
@@ -262,9 +253,8 @@ def after_load_model(model: Any = None) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _archived_kv_budget(workspace_dir: str) -> int:
-    data = json.loads((Path(workspace_dir) / KV_CACHE_BUDGET).read_text())
-    return int(data["available_bytes"])
+def _archived_kv_budget() -> int:
+    return int(_runtime().archived()["kv_budget"]["available_bytes"])
 
 
 def _place_kv_cache(archived: int, measured: int | None) -> bool:
@@ -311,7 +301,7 @@ def replay_kv_budget() -> int | None:
     # profile), so the allocation sequence matches the lean SAVE's.
     gc.collect()
     torch.accelerator.empty_cache()
-    archived = _archived_kv_budget(require_workspace_dir())
+    archived = _archived_kv_budget()
     if not _place_kv_cache(archived, None):
         return None  # native: vLLM profiles
     log.info("[foundry] lean LOAD: no profiling")
@@ -322,14 +312,12 @@ def record_kv_budget(measured: int) -> int:
     mode = get_graph_extension_mode()
     if mode == CUDAGraphExtensionMode.NONE:
         return measured
-    workspace_dir = require_workspace_dir()
     if mode == CUDAGraphExtensionMode.SAVE:
-        _runtime().record_layout_point("kv_cache")
-        (Path(workspace_dir) / KV_CACHE_BUDGET).write_text(
-            json.dumps({"available_bytes": measured})
-        )
+        rt = _runtime()
+        rt.record_layout_point("kv_cache")
+        rt.record_kv_budget({"available_bytes": measured})
         return measured
-    archived = _archived_kv_budget(workspace_dir)
+    archived = _archived_kv_budget()
     return archived if _place_kv_cache(archived, measured) else measured
 
 
@@ -459,9 +447,7 @@ def capture_scope(
     fops.stop_allocation_region()
     if mode == CUDAGraphExtensionMode.SAVE and not profile_only:
         # After stopping the region, so the watermark covers only the graphs.
-        rt.capture_final_alloc_offset(workspace_dir)
-        identity.write_identity(workspace_dir, _identity)
-        rt.mark_save_complete(workspace_dir, time.perf_counter() - started)
+        rt.write_archive(workspace_dir, _identity, time.perf_counter() - started)
     elif mode == CUDAGraphExtensionMode.LOAD:
         final = int(rt.archived_layout()["final_alloc_offset"])
         if rt.alloc_offset() == final:

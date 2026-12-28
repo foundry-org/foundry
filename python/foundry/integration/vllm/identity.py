@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the Foundry project
 """Archive identity: what the graphs of an archive depend on.
 
-SAVE writes the identity of its engine next to the graphs of every rank
-(``rank_<N>/identity.json``, before ``save_complete.json``). LOAD restores an
+SAVE writes the identity of its engine next to the graphs of every rank, in
+the archive metadata it writes last (``rank_<N>/archive.json``). LOAD restores an
 archive only when every rank of its world finished its SAVE and recorded the
 identity LOAD computes for itself; otherwise it starts natively and logs the
 first difference (``api.Unsupported`` at step ``"archive"``). Every rank reads
@@ -23,16 +23,16 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
-import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from foundry.integration.vllm.config import SAVE_COMPLETE
+from foundry.integration.vllm.config import ARCHIVE
 
 ARCHIVE_FORMAT = 1
-IDENTITY = "identity.json"
+# What a SAVE of an earlier integration left instead of ``archive.json``.
+OLD_ARCHIVE_FILES = ("save_complete.json", "identity.json")
 
 # Distributions whose code ends up in the captured graphs or decides what is
 # captured. A missing one is recorded as None.
@@ -211,13 +211,6 @@ def mismatch(recorded: Mapping[str, Any], current: Mapping[str, Any]) -> str | N
     return None
 
 
-def write_identity(workspace_dir: str | Path, identity: Mapping[str, Any]) -> None:
-    path = Path(workspace_dir) / IDENTITY
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(identity, indent=1, sort_keys=True))
-    os.replace(tmp, path)
-
-
 def archive_unusable_reason(
     workspace_root: str | Path, ranks: range | list[int], current: Mapping[str, Any]
 ) -> str | None:
@@ -225,17 +218,18 @@ def archive_unusable_reason(
     ``ranks``, or None when LOAD may restore it."""
     root = Path(workspace_root)
     for rank in ranks:
-        rank_dir = root / f"rank_{rank}"
+        path = root / f"rank_{rank}" / ARCHIVE
         try:
-            finished = (rank_dir / SAVE_COMPLETE).is_file()
-        except OSError as e:
-            return f"rank {rank}'s archive in {root} cannot be read: {e}"
-        if not finished:
+            recorded = json.loads(path.read_text())["identity"]
+        except FileNotFoundError:
+            if any((path.parent / old).exists() for old in OLD_ARCHIVE_FILES):
+                return (
+                    f"rank {rank}'s archive in {root} has an older Foundry format (no "
+                    f"{ARCHIVE}); SAVE again"
+                )
             return f"rank {rank} has no finished SAVE in {root}"
-        try:
-            recorded = json.loads((rank_dir / IDENTITY).read_text())
-        except (OSError, ValueError) as e:
-            return f"rank {rank} has no readable {IDENTITY} in {root}: {e}"
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            return f"rank {rank}'s archive in {root} cannot be read: {e!r}"
         reason = mismatch(recorded, current)
         if reason is not None:
             return f"rank {rank}: {reason}"

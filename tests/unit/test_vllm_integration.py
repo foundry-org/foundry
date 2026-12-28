@@ -548,8 +548,7 @@ def _write_archive(root: Path, ranks, ident):
     for rank in ranks:
         rank_dir = root / f"rank_{rank}"
         rank_dir.mkdir(parents=True)
-        identity.write_identity(rank_dir, ident)
-        (rank_dir / config.SAVE_COMPLETE).write_text("{}")
+        (rank_dir / config.ARCHIVE).write_text(json.dumps({"identity": ident}))
 
 
 def test_complete_archive_of_the_same_engine_is_used(tmp_path):
@@ -671,26 +670,44 @@ def test_relative_workspace_root_is_relative_to_the_toml(tmp_path, monkeypatch):
     assert config.CUDAGraphExtensionConfig.from_mapping({}).workspace_root is None
 
 
-def test_save_does_not_delete_a_directory_that_is_not_an_archive(tmp_path):
-    rank_dir = tmp_path / "rank_0"
-    assert config.save_target_refusal(rank_dir) is None
-    rank_dir.mkdir()
-    assert config.save_target_refusal(rank_dir) is None
-    (rank_dir / "notes.txt").write_text("mine")
-    assert "will not delete" in config.save_target_refusal(rank_dir)
-    (rank_dir / config.SAVE_COMPLETE).write_text("{}")
-    assert config.save_target_refusal(rank_dir) is None
-
-
-@pytest.mark.parametrize("marker", [config.SAVE_STARTED, config.KV_CACHE_BUDGET])
-def test_save_replaces_the_directory_of_an_interrupted_save(tmp_path, marker):
-    # A SAVE that stopped after profiling left its KV budget and some graphs,
-    # but none of the files it writes at the end.
+def test_a_rank_directory_without_archive_json_holds_no_archive(tmp_path):
+    """An interrupted SAVE leaves graphs but no archive.json: LOAD finds no archive (SAVE
+    recreates the directory next time without a check)."""
     rank_dir = tmp_path / "rank_0"
     rank_dir.mkdir()
-    (rank_dir / marker).write_text("{}")
-    (rank_dir / "graph_0_FULL_t8_r8_U_l0_pcN.cugraph").write_bytes(b"")
-    assert config.save_target_refusal(rank_dir) is None
+    (rank_dir / "graph_0_FULL_t8_r8_U_l0_pcN_q1.cugraph").write_bytes(b"")
+    reason = identity.archive_unusable_reason(tmp_path, range(1), _identity())
+    assert "no finished SAVE" in reason
+    (rank_dir / config.ARCHIVE).write_text("{not json")
+    assert "cannot be read" in identity.archive_unusable_reason(tmp_path, range(1), _identity())
+    (rank_dir / config.ARCHIVE).unlink()
+    (rank_dir / "save_complete.json").write_text("{}")  # an earlier integration's SAVE
+    assert "older Foundry format" in identity.archive_unusable_reason(
+        tmp_path, range(1), _identity()
+    )
+
+
+def test_save_writes_one_archive_file_last_and_load_reads_it(tmp_path, monkeypatch):
+    from foundry.integration.vllm import runtime
+
+    monkeypatch.setattr(runtime, "alloc_offset", lambda: 150 * GIB)
+    monkeypatch.setattr(
+        runtime.fops, "get_live_region_ranges", lambda: [[GIB, 2 * GIB]], raising=False
+    )
+    monkeypatch.setattr(runtime, "_points", {"kv_cache": 110 * GIB})
+    monkeypatch.setattr(runtime, "_archive", None)
+    runtime.record_kv_budget({"available_bytes": 40 * GIB})
+    assert runtime.write_archive(str(tmp_path), {"engine": "e1"}, 12.3456) == 150 * GIB
+    assert sorted(p.name for p in tmp_path.iterdir()) == [config.ARCHIVE]  # no temporary left
+    _activate_mode(tmp_path, "load")
+    assert runtime.archived()["identity"] == {"engine": "e1"}
+    assert runtime.archived()["kv_budget"] == {"available_bytes": 40 * GIB}
+    assert runtime.archived_layout() == {
+        "final_alloc_offset": 150 * GIB,
+        "live_ranges": [[GIB, 2 * GIB]],
+        "points": {"kv_cache": 110 * GIB},
+    }
+    assert "save_seconds" not in runtime.archived()  # two SAVEs write the same content
 
 
 def test_unreadable_archive_locations_are_refusals_not_errors(tmp_path, monkeypatch):
@@ -699,9 +716,7 @@ def test_unreadable_archive_locations_are_refusals_not_errors(tmp_path, monkeypa
     def denied(*_a, **_k):
         raise PermissionError(13, "Permission denied")
 
-    monkeypatch.setattr(Path, "exists", denied)
-    assert "cannot be read" in config.save_target_refusal(tmp_path / "rank_0")
-    monkeypatch.setattr(Path, "is_file", denied)
+    monkeypatch.setattr(Path, "read_text", denied)
     assert "cannot be read" in identity.archive_unusable_reason(tmp_path, range(1), ident)
 
 
@@ -874,6 +889,12 @@ class _FakeRuntime:
     def archived_layout(self):
         return self.layout
 
+    def record_kv_budget(self, budget):
+        self.kv_budget = budget
+
+    def archived(self):
+        return {"layout": self.layout, "kv_budget": self.kv_budget}
+
     def layout_mismatch(self, point):
         return config.layout_mismatch(self.layout, point, self.cursor)
 
@@ -919,7 +940,7 @@ def _activate_mode(tmp_path, mode):
 
 
 def _load_at(tmp_path, rt, budget=40 * GIB):
-    (tmp_path / hooks.KV_CACHE_BUDGET).write_text(json.dumps({"available_bytes": budget}))
+    rt.kv_budget = {"available_bytes": budget}
     _activate_mode(tmp_path, "load")
     rt.layout = LAYOUT
 
@@ -936,9 +957,7 @@ def test_save_records_the_layout_points_and_the_kv_budget(tmp_path, fake_rt):
     assert api.replay_kv_budget() is None
     assert api.record_kv_budget(40 * GIB) == 40 * GIB
     assert fake_rt.points == {k: v for k, v in LAYOUT["points"].items() if k != "capture"}
-    assert json.loads((tmp_path / hooks.KV_CACHE_BUDGET).read_text()) == {
-        "available_bytes": 40 * GIB
-    }
+    assert fake_rt.kv_budget == {"available_bytes": 40 * GIB}
     assert fake_rt.mapped == [] and fake_rt.builds == []
 
 
