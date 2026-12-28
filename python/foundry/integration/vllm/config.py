@@ -13,8 +13,8 @@ virtual-address region and the archive directory. Every key is optional::
     scratch_space_size = "2GB"
     # hook_library_path = "/abs/path/libcuda_hook.so"   # default: next to foundry.ops
 
-    [experimental]  # lean SAVE/LOAD, off by default
-    skip_profile_run = false
+    [experimental]  # off by default
+    skip_jit_warmup = false
 
 The configuration is loaded once per process into a module-level singleton.
 Nothing here imports vLLM or touches the GPU.
@@ -44,12 +44,24 @@ logger = logging.getLogger("vllm.foundry.config")
 # memory layout. SAVE writes it as its last step (atomically); a rank directory
 # without it holds no archive, and SAVE recreates the rank directory each time.
 ARCHIVE = "archive.json"
+# The memory plan: the sizes vLLM's profiling measured in a recording start
+# (a SAVE that found no plan for this engine). SAVE and LOAD size the KV cache
+# from it and run no profiling pass (hooks.replay_kv_budget). A recording start
+# writes it without an archive; SAVE keeps it when it recreates the directory.
+MEMORY_PLAN = "memory_plan.json"
 
 
 class CUDAGraphExtensionMode(str, enum.Enum):
     NONE = "none"
     SAVE = "save"
     LOAD = "load"
+
+
+# Switches of earlier revisions that the memory plan replaced: accepted with a
+# warning and ignored, so an existing TOML keeps working.
+RETIRED_SWITCHES = {
+    "experimental": frozenset({"skip_profile_run", "skip_cudagraph_memory_profile"}),
+}
 
 
 @dataclass
@@ -60,19 +72,16 @@ class ExperimentalConfig:
     Each switch changes the allocation sequence, so it must have the same value
     on SAVE and LOAD (the archive identity records them):
 
-    - ``skip_cudagraph_memory_profile``: skip vLLM's throwaway graph-memory
-      profiling capture (needs ``VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0``,
-      which activation sets for the engine processes);
     - ``skip_capture_warmup``: skip the eager warmup forward before each capture;
-    - ``skip_jit_warmup``: skip the runner's ``warmup_kernels`` pass;
-    - ``skip_profile_run``: skip the memory-profiling forward (needs a fixed KV
-      size: ``--num-gpu-blocks-override`` or ``--kv-cache-memory-bytes``).
+    - ``skip_jit_warmup``: skip the runner's ``warmup_kernels`` pass.
+
+    vLLM's memory profiling (the profile run and the graph-memory estimate)
+    needs no switch: with a memory plan SAVE and LOAD skip it alike
+    (``MEMORY_PLAN``).
     """
 
-    skip_cudagraph_memory_profile: bool = False
     skip_capture_warmup: bool = False
     skip_jit_warmup: bool = False
-    skip_profile_run: bool = False
 
     def enabled(self) -> list[str]:
         return [f.name for f in fields(self) if getattr(self, f.name)]
@@ -111,12 +120,24 @@ class CUDAGraphExtensionConfig:
         unknown = set(data) - known
         if unknown:
             raise ValueError(f"[foundry] unknown keys in {source}: {sorted(unknown)}")
-        experimental = dict(data.get("experimental", {}))
-        unknown = set(experimental) - {f.name for f in fields(ExperimentalConfig)}
-        if unknown:
-            raise ValueError(
-                f"[foundry] unknown keys in [experimental] of {source}: {sorted(unknown)}"
-            )
+        tables = {}
+        for name, table_cls in (("experimental", ExperimentalConfig),):
+            table = dict(data.get(name, {}))
+            for key in sorted(RETIRED_SWITCHES.get(name, ()) & set(table)):
+                del table[key]
+                logger.warning(
+                    "[foundry] [%s] %s in %s is no longer used: SAVE and LOAD size "
+                    "memory from the memory plan and run no profiling pass",
+                    name,
+                    key,
+                    source,
+                )
+            unknown = set(table) - {f.name for f in fields(table_cls)}
+            if unknown:
+                raise ValueError(
+                    f"[foundry] unknown keys in [{name}] of {source}: {sorted(unknown)}"
+                )
+            tables[name] = table_cls(**{k: bool(v) for k, v in table.items()})
         base_addr = data.get("base_addr", cls.base_addr)
         workspace_root = data.get("workspace_root")
         if workspace_root is not None and source != "<defaults>":
@@ -132,7 +153,7 @@ class CUDAGraphExtensionConfig:
             region_size=data.get("region_size", cls.region_size),
             workspace_root=workspace_root,
             scratch_space_size=data.get("scratch_space_size", cls.scratch_space_size),
-            experimental=ExperimentalConfig(**{k: bool(v) for k, v in experimental.items()}),
+            **tables,
         )
 
 
@@ -202,9 +223,10 @@ def child_environment(
         "FOUNDRY_EARLY_RESERVE_BASE": hex(cfg.base_addr),
         "FOUNDRY_EARLY_RESERVE_SIZE": str(parse_size(cfg.region_size)),
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        # vLLM's own startup plan would set the KV size after the archive's
+        # identity is computed; Foundry's memory plan replaces it.
+        "VLLM_ENABLE_STARTUP_PLAN": "0",
     }
-    if cfg.experimental.skip_cudagraph_memory_profile:
-        updates["VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS"] = "0"
     return updates
 
 
@@ -254,9 +276,10 @@ LAYOUT_POINTS = ("load_model", "weights_loaded", "kv_cache", "capture")
 # the allocations that land in it, so that LOAD never holds more memory than
 # SAVE did at the same point:
 #   "weights":  [load_model, weights_loaded), before the weight load;
-#   "kv_cache": [kv_cache, end of SAVE), after vLLM's profiling, right before
-#               the KV cache is allocated (the KV cache, then the graphs' memory).
-# vLLM's profiling between them allocates and frees as on SAVE.
+#   "kv_cache": [kv_cache, end of SAVE), right before the KV cache is
+#               allocated (the KV cache, then the graphs' memory).
+# Between them LOAD does what SAVE did: nothing with a memory plan, vLLM's
+# profiling (allocated and freed as on SAVE) without one.
 PREMAP_STEPS = {"weights": "weights_loaded", "kv_cache": None}
 
 # How far SAVE's KV budget may exceed what LOAD's own profiling measured before
@@ -351,6 +374,75 @@ def kv_placement_refusal(
         return (
             f"the KV cache and graph memory SAVE allocated ({_gib(premap_bytes)}) exceed the "
             f"free device memory ({_gib(free_bytes)})"
+        )
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Memory plan: the sizes SAVE and LOAD use instead of vLLM's profiling
+# ---------------------------------------------------------------------------
+
+MEMORY_PLAN_SCHEMA = 1
+
+
+def _canonical(value: Any) -> str:
+    """JSON form, so an identity read back from a file (lists) equals the
+    computed one (tuples)."""
+    return json.dumps(value, sort_keys=True)
+
+
+def memory_plan(
+    *,
+    identity: dict[str, Any],
+    kv_budget: int,
+    peak_activation: int,
+    graph_estimate: int,
+    workspace_bytes: list[int] | tuple[int, ...] = (),
+    kv_cache_bytes: int | None = None,
+) -> dict[str, Any]:
+    """What a recording start keeps of vLLM's profiling: the KV cache budget
+    it measured, the transient peak above the memory allocated before the KV
+    cache (the profile run's activations and workspaces plus the graph-memory
+    estimate), the size of each slot of vLLM's shared workspace after it (the
+    profile run grows them; vLLM locks them after capture), and the engine
+    identity it was measured for. ``kv_cache_bytes``: what vLLM allocates for
+    the KV cache when it is less than the budget (``--num-gpu-blocks-override``
+    caps the block count; vLLM 0.34's budget on the GMS read-only path also
+    leaves out the mapped weights)."""
+    return {
+        "schema": MEMORY_PLAN_SCHEMA,
+        "identity": identity,
+        "kv_budget": int(kv_budget),
+        "peak_activation": int(peak_activation),
+        "graph_estimate": int(graph_estimate),
+        "workspace_bytes": [int(b) for b in workspace_bytes],
+        "kv_cache_bytes": int(kv_budget if kv_cache_bytes is None else kv_cache_bytes),
+    }
+
+
+def memory_plan_refusal(
+    plan: dict[str, Any] | None, identity: dict[str, Any], free_bytes: int
+) -> str | None:
+    """Why this start cannot size its memory from ``plan`` (None: it can).
+
+    ``free_bytes``: the device's free memory where vLLM would start profiling;
+    the KV cache and the peak above it must fit there, as they did when the
+    plan was measured."""
+    if plan is None:
+        return "no memory plan for this engine"
+    if plan.get("schema") != MEMORY_PLAN_SCHEMA:
+        return f"the memory plan has schema {plan.get('schema')!r}, not {MEMORY_PLAN_SCHEMA}"
+    if _canonical(plan.get("identity")) != _canonical(identity):
+        return "the memory plan was measured for another engine configuration"
+    need = (
+        int(plan.get("kv_cache_bytes", plan["kv_budget"]))
+        + int(plan["peak_activation"])
+        + sum(int(b) for b in plan.get("workspace_bytes", ()))
+    )
+    if need > free_bytes:
+        return (
+            f"the KV cache, workspace and peak memory of the plan ({_gib(need)}) exceed "
+            f"the free device memory ({_gib(free_bytes)})"
         )
     return None
 

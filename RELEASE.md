@@ -6,7 +6,9 @@
   persistence for vLLM's V2 model runner on stock vLLM 0.34.x through a
   `vllm.general_plugins` entry point (`FOUNDRY_VLLM_CONFIG`,
   `FOUNDRY_VLLM_MODE=save|load`), FULL graphs; source-pinned interim patches
-  stand in for the vLLM hooks until they exist. See `docs/vllm/overview.md`.
+  stand in for the vLLM hooks until they exist. SAVE and LOAD size memory from
+  a plan that the first SAVE of an engine measures, without vLLM's profiling.
+  See `docs/vllm/overview.md`.
 
 ## Breaking
 

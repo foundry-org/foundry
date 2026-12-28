@@ -11,7 +11,8 @@ installs one with the shape the vLLM hook is meant to have
 * ``CudaGraphManager.capture`` is replaced by a copy of vLLM 0.34.0's loop
   that hands each FULL graph of a ``ModelCudaGraphManager`` to the registered
   backend while it is active. Without an active backend it captures exactly
-  like vLLM. The backend may also skip the eager warmup before each capture.
+  like vLLM. The backend also runs (or skips) the eager warmup before each
+  capture.
 * ``ModelCudaGraphManager.run_fullgraph`` serves the output buffers the
   backend returned for a graph; other graphs replay as before.
 
@@ -56,8 +57,9 @@ class GraphCaptureBackend(Protocol):
 
     def is_active(self) -> bool: ...
 
-    def skip_warmup(self) -> bool:
-        """Skip the eager warmup forward before each capture."""
+    def warmup(self, run: Callable[[], Any], mode: CUDAGraphMode | None = None) -> None:
+        """The eager warmup forward before one capture of capture mode
+        ``mode``: call ``run()`` to run it, or skip it."""
         ...
 
     def capture(
@@ -111,8 +113,8 @@ def _capture(
 ) -> None:
     """vLLM 0.34.0's ``CudaGraphManager.capture`` with a capture backend.
 
-    Changes from vLLM: the backend may skip the warmup forward, and captures
-    the FULL graphs of a ``ModelCudaGraphManager`` instead of
+    Changes from vLLM: the backend runs (or skips) the warmup forward, and
+    captures the FULL graphs of a ``ModelCudaGraphManager`` instead of
     ``torch.cuda.graph``.
     """
     with graph_capture(self.device, stream) as context, ExitStack() as stack:
@@ -141,8 +143,12 @@ def _capture(
 
                 # Warmup (a capture backend may skip it)
                 backend = get_graph_capture_backend()
-                if backend is None or not backend.skip_warmup():
+                if backend is None:
                     forward_fn(CUDAGraphMode.NONE)
+                else:
+                    backend.warmup(
+                        lambda forward_fn=forward_fn: forward_fn(CUDAGraphMode.NONE), desc.cg_mode
+                    )
 
                 if desc.cg_mode == CUDAGraphMode.PIECEWISE and not self.use_breakable_cg:
                     forward_fn(CUDAGraphMode.PIECEWISE)
@@ -208,17 +214,17 @@ def _run_fullgraph(self: ModelCudaGraphManager, desc: BatchExecutionDescriptor):
 
 class ApiBackend:
     """The capture backend that forwards to Foundry's versioned API
-    (``api.capture_one``, ``api.skip_capture_warmup``)."""
+    (``api.capture_one``, ``api.capture_warmup``)."""
 
     def is_active(self) -> bool:
         from foundry.integration.vllm import api
 
         return api.is_active()
 
-    def skip_warmup(self) -> bool:
+    def warmup(self, run, mode=None):
         from foundry.integration.vllm import api
 
-        return api.skip_capture_warmup()
+        api.capture_warmup(run, mode)
 
     def capture(self, manager, desc, forward, pool):
         from foundry.integration.vllm import api

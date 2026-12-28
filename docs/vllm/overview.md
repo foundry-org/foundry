@@ -27,13 +27,15 @@ vLLM's warm-up (1 GPU: 182.3 s). LOAD's gain over a warm native start is small f
 takes seconds.
 
 The ready times include the weight load (from the page cache). LOAD skips vLLM's kernel warm-up (see "Kernel
-warm-up"), the graph captures and their warm-up forwards; it still runs vLLM's profiling passes, which the
-experimental lean switches skip.
+warm-up") and the graph captures. These measurements predate the memory plan (below): SAVE and LOAD both ran vLLM's
+memory profiling.
 
 ## Use it
 
 ```bash
 export FOUNDRY_VLLM_CONFIG=$PWD/recipe/vllm/foundry.toml
+# The first SAVE of an engine records the memory plan and starts natively; stop it once it
+# serves and run SAVE again, which saves the graphs:
 FOUNDRY_VLLM_MODE=save vllm serve Qwen/Qwen3-30B-A3B-FP8 -tp 4 \
     --compilation-config '{"mode": 0}' --no-enable-extensible-kv-cache
 # stop it once it serves; then, with the same flags:
@@ -45,7 +47,8 @@ FOUNDRY_VLLM_MODE=load vllm serve Qwen/Qwen3-30B-A3B-FP8 -tp 4 \
 `foundry`). The TOML keys are documented in `python/foundry/integration/vllm/config.py`; `FOUNDRY_VLLM_MODE` replaces
 the TOML's `mode`.
 
-SAVE writes `<workspace_root>/rank_<N>/` per rank and then serves normally. LOAD restores from it; when it cannot
+SAVE writes `<workspace_root>/rank_<N>/` per rank and then serves normally (the first one, a recording start, writes
+only the memory plan there; see "Memory plan"). LOAD restores from it; when it cannot
 (see "Fallback"), it logs why and starts natively.
 
 **Archive location.** Without `workspace_root` in the TOML, the archive goes to
@@ -79,17 +82,19 @@ LOAD calls between segments). Load only archives you wrote.
   same offset at each point, and maps SAVE's live ranges in two steps, each right before the allocations that land in
   them, so LOAD never holds more memory than SAVE did at the same point:
     - **Weights**, before the weight load (`extend_preallocation`, which starts the span).
-    - **KV cache and graph memory**, after vLLM's profiling and right before the KV cache is allocated
-      (`extend_preallocation`); then the graph templates build in the background (not earlier: their driver memory
-      would count in vLLM's profiling, which SAVE ran before it had graphs).
+    - **KV cache and graph memory**, right before the KV cache is allocated (`extend_preallocation`); then the graph
+      templates build in the background (not earlier: their driver memory would count in vLLM's profiling when it
+      runs).
 
-  vLLM's profiling in between allocates and frees as on SAVE: memory SAVE freed is mapped on demand when LOAD
-  allocates it and released when LOAD frees it. Reservations other libraries carve from the region (torch symmetric
+  In between LOAD does what SAVE did: nothing with a memory plan, vLLM's profiling (allocating and freeing as on
+  SAVE) without one. Memory SAVE freed is mapped on demand when LOAD allocates it and released when LOAD frees it. Reservations other libraries carve from the region (torch symmetric
   memory, FlashInfer workspaces) are not mapped: their owners map them again at the same address.
-- **KV budget.** SAVE records vLLM's profiled budget. LOAD profiles too (so both allocate alike) and uses SAVE's
-  budget, because the graphs reference the KV cache and the memory after it at SAVE's addresses. Before mapping it,
-  LOAD checks that SAVE's budget is within what its own profiling allows (1 % slack, at most 1 GiB) and that the GPU
-  has the free memory for the KV cache and graph memory; otherwise it starts natively (see "Fallback").
+- **KV budget.** SAVE and LOAD take it from the memory plan (next section) and run no profiling. LOAD uses SAVE's
+  budget, because the graphs reference the KV cache and the memory after it at SAVE's addresses, after checking that
+  the GPU has the free memory for the KV cache and graph memory; otherwise it starts natively (see "Fallback"). An
+  archive saved without a plan (vLLM's own interface, which has no call site before profiling yet) was sized by
+  vLLM's profiling: its LOAD profiles too and checks that SAVE's budget is within what that allows (1 % slack, at
+  most 1 GiB).
 - **FULL graphs.** A graph-capture backend in MRV2's `CudaGraphManager.capture` captures each FULL graph through
   Foundry (SAVE) or restores it (LOAD); vLLM serves the output buffers the backend returns.
 - **All-reduce.** FlashInfer all-reduce stays on: its workspace (and the fused all-reduce + RMSNorm one) is created at
@@ -155,13 +160,46 @@ Seam IDs refer to the vLLM hook spec (draft). Each patch wraps one vLLM 0.34.0 f
 | `patch_load_model` | `GPUModelRunner.load_model` (+ loader's `load_model`) | `before_load_model`, `after_load_model` | c2 |
 | `patch_determine_available_memory` | `Worker.determine_available_memory` | `replay_kv_budget`, `record_kv_budget` | c4 |
 | `patch_capture_model` | `GPUModelRunner.capture_model` | `capture_scope`, `lock_workspace_after_capture`, `log_init_summary` | c3, e1-e4, a5 |
-| `patch_full_capture` (`capture_hook.py`) | `CudaGraphManager.capture`, `ModelCudaGraphManager.run_fullgraph` | `capture_one`, `skip_capture_warmup` | b1-b3 |
-| `patch_profile_cudagraph_memory` | `GPUModelRunner.profile_cudagraph_memory` | (mode none inside) | b4 |
+| `patch_full_capture` (`capture_hook.py`) | `CudaGraphManager.capture`, `ModelCudaGraphManager.run_fullgraph` | `capture_warmup`, `capture_one` | b1-b3 |
+| `patch_profile_cudagraph_memory` | `GPUModelRunner.profile_cudagraph_memory` | `replay_graph_memory_estimate`, `record_graph_memory_estimate` (mode none inside) | b4 |
 | `patch_nccl_all_reduce` | `PyNcclCommunicator.all_reduce` | (an error inside a FULL graph SAVE) | d4 |
 | `patch_kernel_warmup` | `gpu_worker.kernel_warmup` | (skipped while active) | a2 / L1 config pins |
 | `patch_jit_warmup` (experimental) | `gpu_worker.warmup_kernels` | | L1 config pin |
-| `patch_profile_run` (experimental) | `GPUModelRunner.profile_run` | | L1 knob |
+| `patch_profile_run` | `GPUModelRunner.profile_run` | `prepare_profile_run` | e0 |
 | `patch_engine_core_spawn` (API server) | `numa_utils.configure_subprocess` (engine core) | `configure_subprocess` | a4 |
+
+## Memory plan
+
+vLLM sizes the KV cache by profiling: a forward at the largest batch (`profile_run`) and a throwaway capture of the
+largest graphs (`profile_cudagraph_memory`), then a measurement. Both passes create state on first use that depends
+on the process (workspaces, buffers grown in steps), and a LOAD must allocate exactly as its SAVE did. So neither runs
+them: they take the sizes from a memory plan (`memory_plan.json` in each rank directory).
+
+1. **Recording start.** A SAVE that finds no plan for this engine (or any rank of it without one) runs vLLM's
+   profiling as usual, which also warms the JIT caches. It records the KV budget, vLLM's peak memory above what is
+   allocated before the KV cache, the graph-memory estimate and the engine identity, then starts natively on every
+   rank: its graphs are captured natively and nothing is archived. This start replaces the warm native start a SAVE
+   needed before (FlashInfer's autotune cache).
+2. **SAVE.** With a plan valid on every rank (same identity, and the free memory holds the KV cache and the peak),
+   SAVE skips the profile run and the estimate, creates the profile run's workspaces where the profile run would
+   start (`api.prepare_profile_run`: FlashInfer's TRT-LLM attention workspace when a layer uses FlashInfer, vLLM's
+   FlashInfer all-reduce workspace, vLLM's MoE permute scratch at the size of the largest batch), grows vLLM's shared
+   workspace to the plan's sizes, and returns the plan's budget. It keeps the plan when it replaces the rank
+   directory, so the archive carries it.
+3. **LOAD** does the same, then maps SAVE's KV cache and graph memory. A rank whose plan does not fit takes every
+   rank to a native start. After capture LOAD keeps vLLM's workspace locked, as SAVE and a native start do: the
+   restored graphs read it at SAVE's addresses, so a growth would move it under them, and a size the plan missed
+   fails loudly instead.
+
+The plan replaces vLLM's own startup plan, which Foundry turns off (`VLLM_ENABLE_STARTUP_PLAN=0`) while it is
+active: vLLM's would set the KV size after the archive identity is computed. With an explicit
+`--kv-cache-memory-bytes` vLLM measures no peak, and the plan then checks the KV cache alone. With `--num-gpu-blocks-override` the plan checks the KV cache vLLM allocates (that many blocks), not the budget it
+measured, which can be larger than the free memory (vLLM 0.34's budget leaves out weights mapped read-only from GMS).
+
+Without the profiling passes, state they used to create on first use is created later, at the first warm-up or
+capture, on SAVE and LOAD alike (both run the warm-ups). Before the first warm-up on vLLM's capture stream, Foundry
+creates that stream's cuBLAS workspace, and the first warm-up of each capture mode starts from an emptied allocator
+cache, on SAVE and LOAD alike.
 
 ## Experimental
 
@@ -169,9 +207,11 @@ The interim patches (`patches.py`, `capture_hook.py`, `support.py`'s source pins
 deleted when vLLM has the hook named in its "Replaced by" (the RFC's vLLM hooks PR, vllm#74759 tracks it), and the
 0.34 series is the only one they cover.
 
-The lean switches in the TOML's `[experimental]` table (`skip_cudagraph_memory_profile`, `skip_capture_warmup`,
-`skip_jit_warmup`, `skip_profile_run`) skip vLLM's throwaway profiling and warmup passes. They are off by default, must
-match between SAVE and LOAD (the identity records them), and are kept for a follow-up.
+The switches in the TOML's `[experimental]` table (`skip_capture_warmup`, `skip_jit_warmup`) skip vLLM's warm-up
+passes on SAVE and LOAD alike. They are off by default and must match between SAVE and LOAD (the identity records
+them). The profiling switches of earlier revisions (`[experimental] skip_profile_run`,
+`skip_cudagraph_memory_profile`) are replaced by the memory plan: a TOML
+that sets them still loads, with a warning, and they do nothing.
 
 ## Not supported yet
 

@@ -26,13 +26,17 @@ unless `FOUNDRY_VLLM_CONFIG` names a Foundry TOML.
 ## Run
 
 ```bash
-bash serve_qwen3-30ba3b_tp.sh 4 --save   # captures, archives under VLLM_CACHE_ROOT, then serves
+bash serve_qwen3-30ba3b_tp.sh 4 --save   # first time: records the memory plan, serves natively
 # stop it (Ctrl-C) once it serves
+bash serve_qwen3-30ba3b_tp.sh 4 --save   # captures, archives under VLLM_CACHE_ROOT, then serves
+# stop it once it serves
 bash serve_qwen3-30ba3b_tp.sh 4 --load   # restores the graphs instead of capturing
 bash serve_qwen3-30ba3b_tp.sh 4          # plain vLLM, for a reference
 ```
 
-SAVE runs once (no second pass). The archive goes to `$VLLM_CACHE_ROOT/foundry/archive/<key>`, keyed by the
+The first SAVE of an engine is a recording start: it runs vLLM's memory profiling, keeps the sizes (the memory plan)
+and serves natively. Every later SAVE and LOAD sizes memory from that plan without profiling, so both allocate
+alike; a SAVE runs once (no second pass). The archive goes to `$VLLM_CACHE_ROOT/foundry/archive/<key>`, keyed by the
 engine's identity (set `workspace_root` in `foundry.toml` to choose a directory). SAVE overwrites its `rank_<N>/`; LOAD checks that every rank finished its
 SAVE with the same GPU, software, vLLM configuration and `VLLM_*` environment, and otherwise logs the difference and
 starts natively.

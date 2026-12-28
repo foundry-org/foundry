@@ -9,11 +9,13 @@ processes vLLM spawns.
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import os
 import shutil
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -160,6 +162,51 @@ def alloc_offset() -> int:
 def record_layout_point(point: str) -> None:
     """SAVE: the cursor at ``point`` (written by ``write_archive``)."""
     _points[point] = alloc_offset()
+
+
+def _workspace_manager() -> Any:
+    from vllm.v1.worker.workspace import (
+        current_workspace_manager,
+        is_workspace_manager_initialized,
+    )
+
+    return current_workspace_manager() if is_workspace_manager_initialized() else None
+
+
+def workspace_sizes() -> list[int]:
+    """Bytes of each slot of vLLM's shared workspace (``WorkspaceManager``),
+    which the profile run grows to the largest batch's need."""
+    manager = _workspace_manager()
+    if manager is None:
+        return []
+    return [manager._workspace_size_bytes(w) for w in manager._current_workspaces]
+
+
+def grow_workspaces(sizes: list[int]) -> None:
+    """Grow vLLM's shared workspace slots to ``sizes`` (``workspace_sizes`` of
+    a profiled start), as the profile run would have: vLLM locks the workspace
+    after capture, and captured graphs read it. Resizes like
+    ``WorkspaceManager._ensure_workspace_size``: drop the slot, empty the
+    allocator cache, allocate."""
+    manager = _workspace_manager()
+    if manager is None:
+        return
+    slots = manager._current_workspaces
+    for i, size in enumerate(sizes[: len(slots)]):
+        if manager._workspace_size_bytes(slots[i]) >= size:
+            continue
+        slots[i] = None
+        manager._retained[i] = None
+        torch.accelerator.empty_cache()
+        with manager._alloc_context():
+            slots[i] = torch.empty((int(size),), dtype=torch.uint8, device=manager._device)
+
+
+def release_cached_memory() -> None:
+    """``gc.collect()`` and ``empty_cache()``: what vLLM's throwaway passes do
+    to the allocator before and after they run."""
+    gc.collect()
+    torch.accelerator.empty_cache()
 
 
 def record_kv_budget(budget: dict[str, Any]) -> None:
@@ -365,6 +412,104 @@ def _eager_deep_gemm_init() -> None:
             dg._lazy_init()
     except Exception as e:  # noqa: BLE001 - optional component
         log.debug("[foundry] DeepGEMM eager init skipped: %s", e)
+
+
+def _uses_flashinfer_attention(vllm_config: Any) -> bool:
+    for layer in vllm_config.compilation_config.static_forward_context.values():
+        backend = getattr(layer, "attn_backend", None)
+        if backend is not None and backend.get_name() == "FLASHINFER":
+            return True
+    return False
+
+
+def _preallocate_flashinfer_standalone_allreduce_workspace(vllm_config: Any) -> None:
+    """vLLM's FlashInfer all-reduce workspace for standalone all-reduces, as
+    its first eligible all-reduce would create it (``_ensure_workspace``, the
+    same sizes): vLLM creates it lazily, inside its graph-memory estimate."""
+    if vllm_config.parallel_config.tensor_parallel_size <= 1:
+        return
+    from vllm.distributed.parallel_state import get_tp_group
+
+    communicator = get_tp_group().device_communicator
+    fi_ar = getattr(communicator, "fi_ar_comm", None)
+    if fi_ar is None or fi_ar.disabled:
+        return
+    fi_ar._ensure_workspace(
+        vllm_config.model_config.get_hidden_size(), vllm_config.model_config.dtype
+    )
+
+
+def _moe_permute_scratches(vllm_config: Any) -> Iterator[tuple[Any, Any]]:
+    """(MoE config, ``MoEPermuteScratch``) of every MoE layer whose experts use
+    vLLM's shared MoE permute scratch (the CUTLASS FP8 and W4A8 experts and the
+    Humming experts, also behind a fallback wrapper such as
+    ``TritonOrCutlassExperts``). A layer without a modular kernel has none."""
+    compilation = vllm_config.compilation_config
+    for name in compilation.static_all_moe_layers:
+        layer = compilation.static_forward_context[name]
+        kernel = layer.routed_experts.quant_method.moe_kernel
+        if kernel is None:
+            continue
+        pending = [kernel.fused_experts]
+        while pending:
+            experts = pending.pop()
+            pending += [
+                getattr(experts, attr)
+                for attr in ("experts", "fallback_experts")
+                if getattr(experts, attr, None) is not None
+            ]
+            get_scratch = getattr(experts, "_get_permute_scratch", None)
+            scratch = get_scratch() if get_scratch is not None else None
+            if scratch is not None:
+                yield layer.moe_config, scratch
+
+
+def _reserve_moe_permute_scratch(vllm_config: Any) -> None:
+    """vLLM's MoE permute scratch (``MoEPermuteScratch``) at its full size, as
+    the profile run's largest batch would grow it: the most tokens one MoE
+    call sees (the scheduler's ``max_num_batched_tokens``, times the MoE
+    data-parallel size, whose ranks' tokens an all-gather can join) times the
+    layer's top-k. vLLM grows it on first use and keeps one per expert count
+    and device in its workspace manager; without the profile run, a later
+    larger batch would reallocate it (LOAD: under the restored graphs) or hit
+    the locked workspace (SAVE)."""
+    max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    for moe_config, scratch in _moe_permute_scratches(vllm_config):
+        dp = max(1, moe_config.moe_parallel_config.dp_size)
+        scratch.reserve(max_tokens * dp * moe_config.experts_per_token)
+
+
+def prepare_profiling_state(vllm_config: Any) -> None:
+    """At the start of vLLM's profile run, SAVE and LOAD alike: create the
+    state vLLM otherwise creates lazily inside its graph-memory estimate
+    (FlashInfer's TRT-LLM attention workspace when a layer uses FlashInfer,
+    vLLM's FlashInfer all-reduce workspace) or grows in the profile run (the
+    MoE permute scratch), so the estimate leaves nothing behind; with a memory
+    plan, where the profile run would start (vllm#74842 builds the attention
+    workspaces at this point in vLLM itself). Memory made here counts in the
+    profile run's peak instead of the estimate, so the KV budget is unchanged.
+    ``prepare_graph_capture`` later finds them made."""
+    if _uses_flashinfer_attention(vllm_config):
+        from vllm.v1.attention.backends.flashinfer import _get_trtllm_workspace_buffer
+
+        _get_trtllm_workspace_buffer()
+    _preallocate_flashinfer_standalone_allreduce_workspace(vllm_config)
+    _reserve_moe_permute_scratch(vllm_config)
+
+
+_capture_streams: set[int] = set()
+
+
+def prepare_capture_stream() -> None:
+    """Before the first warm-up or capture on vLLM's graph-capture stream (the
+    current stream), SAVE and LOAD alike: the cuBLAS workspace of that stream,
+    which the first warm-up GEMM would otherwise create (and keep) inside the
+    warm-ups."""
+    stream = torch.cuda.current_stream().cuda_stream
+    if stream in _capture_streams:
+        return
+    _capture_streams.add(stream)
+    fops.preallocate_cublas_workspaces()
 
 
 def _eager_inductor_lazy_init(device: torch.device) -> None:
