@@ -285,6 +285,31 @@ def _run_load(archive, workload, load_api):
     fdry.stop_allocation_region()
 
 
+def _run_load_diverged(archive, workload, load_api):
+    """LOAD allocates in the region before the graph what SAVE did not: the
+    restore raises (the cursor is past the graph's start) instead of aborting,
+    and maps nothing of the graph."""
+    import foundry as fdry
+
+    w = WORKLOADS[workload]
+    fdry.load_cuda_modules_and_libraries("hook_archive")
+    _prefix(w)
+    extra = torch.empty(4 << 20, dtype=torch.uint8, device="cuda")  # a new segment
+    path = os.path.join(archive, GRAPH_JSON)
+    try:
+        if load_api == "load":
+            fdry.CUDAGraph.load(path)
+        else:
+            pending = fdry.CUDAGraph.start_graph_builds([path])
+            fdry.CUDAGraph.finish_graph_loads(pending)
+    except RuntimeError as e:
+        assert "past SAVE's start" in str(e), e
+    else:
+        raise AssertionError("LOAD restored a graph past its SAVE start")
+    del extra
+    fdry.stop_allocation_region()
+
+
 CASES = [
     pytest.param(w, api, mmap, id=f"{w}-{api}" + ("" if mmap else "-no_mmap"))
     for w in WORKLOADS
@@ -313,6 +338,11 @@ def saved(tmp_path_factory):
 def test_load_matches_save(saved, workload, load_api, mmap):
     env = {} if mmap else {"FOUNDRY_MMAP_ARCHIVE": "0"}
     run_phase(__file__, "load", saved(workload), workload, load_api, env=env)
+
+
+@pytest.mark.parametrize("load_api", ["load", "builds"])
+def test_load_refuses_a_diverged_layout(saved, load_api):
+    run_phase(__file__, "load_diverged", saved("add"), "add", load_api)
 
 
 CU_EVENT_DEFAULT = 0x0
@@ -366,4 +396,6 @@ def test_event_flags_archived(saved, workload):
 
 if __name__ == "__main__":
     mode, archive, *rest = sys.argv[1:]
-    {"--save": _run_save, "--load": _run_load}[mode](archive, *rest)
+    {"--save": _run_save, "--load": _run_load, "--load_diverged": _run_load_diverged}[mode](
+        archive, *rest
+    )
