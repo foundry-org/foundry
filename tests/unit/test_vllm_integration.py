@@ -404,13 +404,22 @@ def _vllm_config(**changes):
             rank=0,
             data_parallel_index=0,
             disable_custom_all_reduce=False,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_elastic_ep=False,
+            enable_dbo=False,
+            ubatch_size=0,
         ),
         "cache_config": dict(
             enable_extensible_kv_cache=False,
             num_gpu_blocks_override=None,
             kv_cache_memory_bytes=None,
+            kv_offloading_size=None,
         ),
-        "compilation_config": dict(mode=0),
+        "compilation_config": dict(
+            mode=0, cudagraph_mm_encoder=False, use_breakable_cudagraph=False, cudagraph_mode=None
+        ),
         "offload_config": dict(
             uva=SimpleNamespace(cpu_offload_gb=0), prefetch=SimpleNamespace(offload_group_size=0)
         ),
@@ -426,6 +435,18 @@ def _vllm_config(**changes):
 
 def test_supported_config_is_accepted():
     assert support.config_unsupported_reason(_vllm_config(), environ={}) is None
+
+
+@pytest.mark.parametrize(
+    "section, field",
+    [("parallel_config", "enable_dbo"), ("cache_config", "kv_offloading_size")],
+)
+def test_a_config_field_this_vllm_lacks_is_a_refusal(section, field):
+    """A renamed or dropped field refuses instead of letting the check pass."""
+    vllm_config = _vllm_config()
+    delattr(getattr(vllm_config, section), field)
+    reason, quiet = support.config_unsupported_reason(vllm_config, environ={})
+    assert field in reason and quiet is False
 
 
 @pytest.mark.parametrize(
@@ -1076,6 +1097,24 @@ def test_graph_filename_round_trip():
     name = graph_ops.build_graph_filename(3, CUDAGraphMode.PIECEWISE, bd, 5)
     assert graph_ops.parse_graph_filename(name) == (3, CUDAGraphMode.PIECEWISE, bd, 5)
     assert graph_ops.parse_graph_filename("bcg_t8_rN_U_l0.json") is None
+    # FULL graphs are keyed by max_query_len too: descriptors that differ only there get
+    # their own archive names instead of stopping SAVE in the middle of the capture.
+    descs = [
+        SimpleNamespace(
+            num_tokens=64,
+            num_reqs=16,
+            uniform_token_count=4,
+            num_active_loras=0,
+            max_query_len=mql,
+        )
+        for mql in (4, None)
+    ]
+    keys = [graph_ops.graph_identifier_of(d) for d in descs]
+    assert keys[0] != keys[1]
+    names = [graph_ops.build_graph_filename(7, CUDAGraphMode.FULL, k, None) for k in keys]
+    assert names[0] != names[1] and names[0].endswith("_q4.json") and names[1].endswith("_qN.json")
+    for k, name in zip(keys, names):
+        assert graph_ops.parse_graph_filename(name) == (7, CUDAGraphMode.FULL, k, None)
 
 
 # ---------------------------------------------------------------------------
@@ -1126,9 +1165,7 @@ def _fake_unit_scales(monkeypatch, use_mx=True):
 def _cfg(heads=64, tokens=8192, capture=512):
     return SimpleNamespace(
         model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(index_n_heads=heads)
-            if heads
-            else SimpleNamespace()
+            hf_text_config=SimpleNamespace(index_n_heads=heads) if heads else SimpleNamespace()
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=tokens),
         compilation_config=SimpleNamespace(max_cudagraph_capture_size=capture),

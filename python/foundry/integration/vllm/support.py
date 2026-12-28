@@ -305,6 +305,24 @@ def config_unsupported_reason(
     vllm_config: Any, environ: Mapping[str, str] = os.environ
 ) -> tuple[str, bool] | None:
     """``(reason, quiet)`` when this engine configuration cannot be persisted,
+    else None. ``quiet``: there is nothing to persist (no CUDA graphs).
+
+    The checks read the configuration fields by name, without defaults: a
+    vLLM that renamed or dropped one is refused (a check that silently passed
+    could persist what cannot be replayed)."""
+    try:
+        return _config_unsupported_reason(vllm_config, environ)
+    except AttributeError as e:
+        return (
+            f"this vLLM's configuration lacks a field Foundry's checks read ({e}); "
+            "a vLLM version Foundry was not checked against"
+        ), False
+
+
+def _config_unsupported_reason(
+    vllm_config: Any, environ: Mapping[str, str] = os.environ
+) -> tuple[str, bool] | None:
+    """``(reason, quiet)`` when this engine configuration cannot be persisted,
     else None. ``quiet``: there is nothing to persist (no CUDA graphs)."""
     from foundry.integration.vllm.config import get_config
 
@@ -313,68 +331,67 @@ def config_unsupported_reason(
     cache = vllm_config.cache_config
     compilation = vllm_config.compilation_config
 
-    if getattr(model, "enforce_eager", False):
+    if model.enforce_eager:
         return "enforce_eager captures no CUDA graphs", True
-    mode = getattr(compilation, "mode", 0)
+    mode = compilation.mode
     if int(mode) != 0:
         return (
             f"torch.compile is on (compilation mode {mode!r}); SAVE and LOAD need the "
             "uncompiled path: pass --compilation-config '{\"mode\": 0}'"
         ), False
-    if getattr(cache, "enable_extensible_kv_cache", False):
+    if cache.enable_extensible_kv_cache:
         return (
             "the extensible KV cache remaps memory after capture: pass "
             "--no-enable-extensible-kv-cache"
         ), False
-    if getattr(model, "enable_sleep_mode", False):
+    if model.enable_sleep_mode:
         return "sleep mode uses its own graph memory pool", False
-    backend = getattr(parallel, "distributed_executor_backend", None)
+    backend = parallel.distributed_executor_backend
     if backend not in (None, "mp", "uni"):
         return f"executor {backend!r} is not supported", False
-    if getattr(parallel, "data_parallel_size", 1) > 1:
+    if parallel.data_parallel_size > 1:
         return "data parallelism is not supported yet", False
-    if getattr(parallel, "nnodes", 1) > 1:
+    if parallel.nnodes > 1:
         return "multi-node engines are not supported yet", False
-    if getattr(parallel, "pipeline_parallel_size", 1) > 1:
+    if parallel.pipeline_parallel_size > 1:
         return (
             "pipeline parallelism is not supported yet (a non-last stage's graphs output "
             "intermediate tensors)"
         ), False
     for name in ("prefill_context_parallel_size", "decode_context_parallel_size"):
-        if getattr(parallel, name, 1) > 1:
+        if getattr(parallel, name) > 1:
             return f"context parallelism ({name} > 1) is not supported yet", False
-    if getattr(parallel, "enable_elastic_ep", False):
+    if parallel.enable_elastic_ep:
         return "elastic expert parallelism is not supported yet", False
-    if getattr(parallel, "all2all_backend", None) in UNSUPPORTED_ALL2ALL:
+    if parallel.all2all_backend in UNSUPPORTED_ALL2ALL:
         return f"all2all backend {parallel.all2all_backend!r} is not supported yet", False
-    if getattr(parallel, "enable_eplb", False):
+    if parallel.enable_eplb:
         return "EPLB is not supported yet", False
-    if getattr(parallel, "enable_dbo", False) or getattr(parallel, "ubatch_size", 0) > 1:
+    if parallel.enable_dbo or parallel.ubatch_size > 1:
         return (
             "microbatched (DBO / ubatch) CUDA graphs are not persisted yet: drop "
             "--enable-dbo and --ubatch-size"
         ), False
-    offload = getattr(vllm_config, "offload_config", None)
+    offload = vllm_config.offload_config
     if offload is not None and (
-        getattr(getattr(offload, "uva", None), "cpu_offload_gb", 0) > 0
-        or getattr(getattr(offload, "prefetch", None), "offload_group_size", 0) > 0
+        offload.uva.cpu_offload_gb > 0 or offload.prefetch.offload_group_size > 0
     ):
         return (
             "weight offloading to CPU (--cpu-offload-gb, prefetch offload) is not "
             "supported: the captured graphs would read weights it moves"
         ), False
-    if getattr(cache, "kv_offloading_size", None) is not None:
+    if cache.kv_offloading_size is not None:
         return "KV cache offloading is not supported yet", False
     allocator = allocator_unsupported_reason(environ)
     if allocator is not None:
         return allocator, False
-    if getattr(compilation, "cudagraph_mm_encoder", False):
+    if compilation.cudagraph_mm_encoder:
         return (
             "multimodal encoder CUDA graphs (cudagraph_mm_encoder) are not persisted yet: "
             "they would be captured natively inside Foundry's region"
         ), False
-    cudagraph_mode = getattr(compilation, "cudagraph_mode", None)
-    if getattr(compilation, "use_breakable_cudagraph", False) and (
+    cudagraph_mode = compilation.cudagraph_mode
+    if compilation.use_breakable_cudagraph and (
         cudagraph_mode is not None and cudagraph_mode.has_piecewise_cudagraphs()
     ):
         return (
