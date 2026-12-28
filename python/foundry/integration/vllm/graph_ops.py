@@ -219,7 +219,16 @@ def finish_graph_load(identifier: GraphIdentifier) -> tuple[Any, Any]:
     index = _pending_graph_builds.identifier_to_index.get(identifier)
     if index is None:
         raise RuntimeError(f"[foundry] graph not in the archive: {identifier}")
-    return FoundryCUDAGraph.finish_one_graph_load(_pending_graph_builds.pending, index)
+    try:
+        return FoundryCUDAGraph.finish_one_graph_load(_pending_graph_builds.pending, index)
+    except RuntimeError as e:
+        # The region layout diverged from SAVE's: restored graphs and the KV
+        # cache already sit at SAVE's addresses, so this process cannot start
+        # natively.
+        raise RuntimeError(
+            f"[foundry] LOAD cannot restore graph {identifier}: {e}. Start without "
+            "the archive (native) or SAVE again."
+        ) from e
 
 
 # ---------------------------------------------------------------------------
