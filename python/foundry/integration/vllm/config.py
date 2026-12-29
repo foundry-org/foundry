@@ -1,29 +1,54 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the Foundry project
-"""Foundry vLLM-integration configuration.
+"""Configuration of the Foundry vLLM integration: one TOML file per engine.
 
-Provides ``CUDAGraphExtensionMode``, ``CUDAGraphExtensionConfig``,
-``load_graph_extension_config``, and the rank-computation helper.
+The TOML selects the mode (``none`` / ``save`` / ``load``), Foundry's
+virtual-address region and the archive directory. Every key is optional::
+
+    mode = "save"  # or "load"; FOUNDRY_VLLM_MODE overrides it
+    base_addr = 0x600000000000  # must match between SAVE and LOAD
+    region_size = "512GB"
+    # workspace_root = "/abs/archive"  # default: keyed under VLLM_CACHE_ROOT;
+    #                                  # a relative path is relative to this TOML
+    scratch_space_size = "2GB"
+    # hook_library_path = "/abs/path/libcuda_hook.so"   # default: next to foundry.ops
+
+    [experimental]  # off by default
+    skip_jit_warmup = false
+
+The configuration is loaded once per process into a module-level singleton.
+Nothing here imports vLLM or touches the GPU.
 """
 
 from __future__ import annotations
 
 import enum
+import hashlib
 import importlib.util
-from dataclasses import dataclass
+import json
+import logging
+import os
+from collections.abc import Iterable
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Any
 
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
-from vllm.logger import init_logger
 
-if TYPE_CHECKING:
-    from vllm.config import ParallelConfig
+logger = logging.getLogger("vllm.foundry.config")
 
-log = init_logger("vllm.foundry.config")
+# A rank's archive metadata: the engine identity, the KV cache budget and the
+# memory layout. SAVE writes it as its last step (atomically); a rank directory
+# without it holds no archive, and SAVE recreates the rank directory each time.
+ARCHIVE = "archive.json"
+# The memory plan: the sizes vLLM's profiling measured in a recording start
+# (a SAVE that found no plan for this engine). SAVE and LOAD size the KV cache
+# from it and run no profiling pass (hooks.replay_kv_budget). A recording start
+# writes it without an archive; SAVE keeps it when it recreates the directory.
+MEMORY_PLAN = "memory_plan.json"
 
 
 class CUDAGraphExtensionMode(str, enum.Enum):
@@ -32,68 +57,127 @@ class CUDAGraphExtensionMode(str, enum.Enum):
     LOAD = "load"
 
 
+# Switches of earlier revisions that the memory plan replaced: accepted with a
+# warning and ignored, so an existing TOML keeps working.
+RETIRED_SWITCHES = {
+    "experimental": frozenset({"skip_profile_run", "skip_cudagraph_memory_profile"}),
+}
+
+
+@dataclass
+class ExperimentalConfig:
+    """Lean SAVE/LOAD switches. EXPERIMENTAL: off by default and kept for a
+    follow-up; see docs/vllm/overview.md for what was validated.
+
+    Each switch changes the allocation sequence, so it must have the same value
+    on SAVE and LOAD (the archive identity records them):
+
+    - ``skip_capture_warmup``: skip the eager warmup forward before each capture;
+    - ``skip_jit_warmup``: skip the runner's ``warmup_kernels`` pass.
+
+    vLLM's memory profiling (the profile run and the graph-memory estimate)
+    needs no switch: with a memory plan SAVE and LOAD skip it alike
+    (``MEMORY_PLAN``).
+    """
+
+    skip_capture_warmup: bool = False
+    skip_jit_warmup: bool = False
+
+    def enabled(self) -> list[str]:
+        return [f.name for f in fields(self) if getattr(self, f.name)]
+
+
 @dataclass
 class CUDAGraphExtensionConfig:
     mode: CUDAGraphExtensionMode = CUDAGraphExtensionMode.NONE
     hook_library_path: str | None = None
-    # Path to libnvshmem_host.so for NVSHMEM-based kernels (e.g. DeepEP).
-    nvshmem_host_path: str | None = None
     base_addr: int = 0x600000000000
-    region_size: str = "64GB"
-    workspace_root: str = "foundry_archive"
+    region_size: str = "512GB"
+    # None: default_workspace_root, keyed by the engine's identity, resolved
+    # before distributed init (hooks.before_distributed_init).
+    workspace_root: str | None = None
+    # Set per rank by runtime.setup_graph_extension: <workspace_root>/rank_<N>.
     workspace_dir: str | None = None
-    # Scratch space reserved for non-deterministic NCCL allocations.
-    # After skip_to_scratch_boundary(), allocations start from
-    # base_addr + scratch_space_size.
-    scratch_space_size: str = "64MB"
+    # Space reserved for NCCL's process-dependent allocations. After
+    # skip_to_scratch_boundary(), allocations start at base_addr + this size.
+    scratch_space_size: str = "2GB"
+    experimental: ExperimentalConfig = field(default_factory=ExperimentalConfig)
 
     @classmethod
-    def from_toml(cls, path: str | Path) -> CUDAGraphExtensionConfig:
+    def from_toml(cls, path: str | Path, mode: str | None = None) -> CUDAGraphExtensionConfig:
         with open(path, "rb") as f:
             data = tomllib.load(f)
+        return cls.from_mapping(data, source=str(path), mode=mode)
 
-        mode_str = data.get("mode", cls.mode.value)
-        mode = CUDAGraphExtensionMode(mode_str)
-
-        base_addr_value = data.get("base_addr", cls.base_addr)
-        base_addr = int(base_addr_value, 0) if isinstance(base_addr_value, str) else base_addr_value
-
-        hook_library_path = data.get("hook_library_path")
-        if hook_library_path is None:
-            hook_library_path = cls._detect_hook_so_path()
-
+    @classmethod
+    def from_mapping(
+        cls, data: dict[str, Any], source: str = "<defaults>", mode: str | None = None
+    ) -> CUDAGraphExtensionConfig:
+        """Build from parsed TOML keys; ``mode``, when given, replaces the
+        TOML's. Unknown keys are an error: a misspelt switch must not silently
+        change what SAVE and LOAD do."""
+        known = {f.name for f in fields(cls)} - {"workspace_dir"}
+        unknown = set(data) - known
+        if unknown:
+            raise ValueError(f"[foundry] unknown keys in {source}: {sorted(unknown)}")
+        tables = {}
+        for name, table_cls in (("experimental", ExperimentalConfig),):
+            table = dict(data.get(name, {}))
+            for key in sorted(RETIRED_SWITCHES.get(name, ()) & set(table)):
+                del table[key]
+                logger.warning(
+                    "[foundry] [%s] %s in %s is no longer used: SAVE and LOAD size "
+                    "memory from the memory plan and run no profiling pass",
+                    name,
+                    key,
+                    source,
+                )
+            unknown = set(table) - {f.name for f in fields(table_cls)}
+            if unknown:
+                raise ValueError(
+                    f"[foundry] unknown keys in [{name}] of {source}: {sorted(unknown)}"
+                )
+            tables[name] = table_cls(**{k: bool(v) for k, v in table.items()})
+        base_addr = data.get("base_addr", cls.base_addr)
+        workspace_root = data.get("workspace_root")
+        if workspace_root is not None and source != "<defaults>":
+            # Relative to the TOML, never to the engine's working directory.
+            workspace_root = os.path.join(
+                os.path.dirname(os.path.abspath(source)), os.path.expanduser(workspace_root)
+            )
+        hook = data.get("hook_library_path") or detect_hook_library_path()
         return cls(
-            mode=mode,
-            hook_library_path=hook_library_path,
-            nvshmem_host_path=data.get("nvshmem_host_path"),
-            base_addr=base_addr,
+            mode=CUDAGraphExtensionMode(mode or data.get("mode", cls.mode.value)),
+            hook_library_path=hook,
+            base_addr=int(base_addr, 0) if isinstance(base_addr, str) else int(base_addr),
             region_size=data.get("region_size", cls.region_size),
-            workspace_root=data.get("workspace_root", cls.workspace_root),
+            workspace_root=workspace_root,
             scratch_space_size=data.get("scratch_space_size", cls.scratch_space_size),
+            **tables,
         )
 
-    @staticmethod
-    def _detect_hook_so_path() -> str | None:
-        spec = importlib.util.find_spec("foundry.ops")
-        if spec and spec.origin:
-            ops_so_path = Path(spec.origin).resolve()
-            hook_so_path = ops_so_path.parent / "libcuda_hook.so"
-            if hook_so_path.exists():
-                return str(hook_so_path)
+
+def detect_hook_library_path() -> str | None:
+    """Foundry's driver hook (``libcuda_hook.so``) next to ``foundry.ops``."""
+    spec = importlib.util.find_spec("foundry")
+    if spec is None or not spec.submodule_search_locations:
         return None
+    for location in spec.submodule_search_locations:
+        hook = Path(location) / "libcuda_hook.so"
+        if hook.exists():
+            return str(hook.resolve())
+    return None
 
 
-# Module-global config singleton (process-local).
+# Process-local singleton, set by load_graph_extension_config.
 _config: CUDAGraphExtensionConfig | None = None
 
 
-def load_graph_extension_config(path: str) -> None:
-    """Load TOML and set the process-local ``_config`` singleton.
-
-    Idempotent for the same path; loading a different path replaces.
-    """
+def load_graph_extension_config(path: str, mode: str | None = None) -> CUDAGraphExtensionConfig:
+    """Load the TOML at ``path`` into this process's configuration."""
     global _config
-    _config = CUDAGraphExtensionConfig.from_toml(path)
+    _config = CUDAGraphExtensionConfig.from_toml(path, mode=mode)
+    return _config
 
 
 def get_config() -> CUDAGraphExtensionConfig | None:
@@ -107,46 +191,269 @@ def get_graph_extension_mode() -> CUDAGraphExtensionMode:
 
 
 def get_workspace_root() -> str | None:
-    if _config is None:
-        return None
-    return _config.workspace_root
+    return None if _config is None else _config.workspace_root
 
 
-def get_workspace_dir() -> str | None:
-    if _config is None:
-        return None
+def require_workspace_dir() -> str:
+    """This rank's archive directory; set by ``runtime.setup_graph_extension``."""
+    if _config is None or _config.workspace_dir is None:
+        raise RuntimeError("[foundry] graph extension is not initialized")
     return _config.workspace_dir
 
 
-def get_hook_library_path() -> str | None:
-    if _config is None:
+def child_environment(
+    cfg: CUDAGraphExtensionConfig | None, environ: dict[str, str] | Any
+) -> dict[str, str]:
+    """The environment updates an engine process needs to start with Foundry's
+    hook under ``cfg`` (see ``api.child_environment``)."""
+    from foundry.allocation_region import parse_size
+
+    if cfg is None or cfg.mode == CUDAGraphExtensionMode.NONE:
+        return {}
+    if not cfg.hook_library_path:
+        raise RuntimeError(
+            "[foundry] libcuda_hook.so not found next to foundry.ops; set hook_library_path"
+        )
+    preload = [p for p in environ.get("LD_PRELOAD", "").split(":") if p]
+    updates = {
+        "LD_PRELOAD": ":".join(
+            [cfg.hook_library_path, *(p for p in preload if p != cfg.hook_library_path)]
+        ),
+        "FOUNDRY_MODE": cfg.mode.value,
+        "FOUNDRY_EARLY_RESERVE_BASE": hex(cfg.base_addr),
+        "FOUNDRY_EARLY_RESERVE_SIZE": str(parse_size(cfg.region_size)),
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        # vLLM's own startup plan would set the KV size after the archive's
+        # identity is computed; Foundry's memory plan replaces it.
+        "VLLM_ENABLE_STARTUP_PLAN": "0",
+    }
+    return updates
+
+
+def region_identity(cfg: CUDAGraphExtensionConfig) -> dict[str, Any]:
+    """The allocation region as the archive identity records it."""
+    from foundry.allocation_region import parse_size
+
+    return {
+        "base_addr": hex(cfg.base_addr),
+        "region_size": parse_size(cfg.region_size),
+        "scratch_space_size": parse_size(cfg.scratch_space_size),
+    }
+
+
+def default_workspace_root(cache_root: str, identity: dict[str, Any]) -> str:
+    """``<cache_root>/foundry/archive/<16 hex of the sha256 of the identity>``.
+
+    Without ``workspace_root`` in the TOML, the archive goes under vLLM's cache
+    (``VLLM_CACHE_ROOT``), keyed by the engine's identity (``identity.py``: the
+    vLLM configuration and environment digests, software, GPU, world size), as
+    the SGLang integration keys it by its launch arguments: engines that differ
+    never share an archive, and a LOAD finds the SAVE of the same deployment."""
+    blob = json.dumps(identity, sort_keys=True, default=str).encode()
+    key = hashlib.sha256(blob).hexdigest()[:16]
+    return os.path.join(os.path.expanduser(cache_root), "foundry", "archive", key)
+
+
+def ranges_within(start: int, end: int, ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The (offset, size) ranges that overlap [start, end), in offset order.
+
+    Foundry's ``preallocate_ranges`` / ``extend_preallocation`` clip them to the
+    span and round them out to the mapping granularity.
+    """
+    return sorted((o, n) for o, n in ranges if o + n > start and o < end)
+
+
+# ---------------------------------------------------------------------------
+# Memory layout: what LOAD maps, and when
+# ---------------------------------------------------------------------------
+
+# Points of a worker's start, in order, where SAVE records the allocation
+# cursor of the region (``archive.json``, "layout" / "points"). LOAD must reach
+# each at the same offset: every address a graph references follows from it.
+LAYOUT_POINTS = ("load_model", "weights_loaded", "kv_cache", "capture")
+
+# LOAD maps the ranges live at the end of SAVE in two steps, each right before
+# the allocations that land in it, so that LOAD never holds more memory than
+# SAVE did at the same point:
+#   "weights":  [load_model, weights_loaded), before the weight load;
+#   "kv_cache": [kv_cache, end of SAVE), right before the KV cache is
+#               allocated (the KV cache, then the graphs' memory).
+# Between them LOAD does what SAVE did: nothing with a memory plan, vLLM's
+# profiling (allocated and freed as on SAVE) without one.
+PREMAP_STEPS = {"weights": "weights_loaded", "kv_cache": None}
+
+# How far SAVE's KV budget may exceed what LOAD's own profiling measured before
+# LOAD refuses it: 1 % of the budget, at most 1 GiB (run-to-run noise).
+KV_BUDGET_SLACK_MAX = 1 << 30
+
+
+def layout_mismatch(layout: dict[str, Any], point: str, cursor: int) -> str | None:
+    """Why LOAD's allocation cursor at ``point`` breaks SAVE's layout, or None."""
+    expected = layout.get("points", {}).get(point)
+    if expected is None:
+        return f"the archive has no {point!r} layout point (saved by an older integration)"
+    if int(expected) != cursor:
+        return (
+            f"the allocations before {point} differ from SAVE's "
+            f"(region offset {cursor:#x}, SAVE {int(expected):#x})"
+        )
+    return None
+
+
+def premap_ranges(
+    layout: dict[str, Any], step: str, cursor: int
+) -> tuple[list[tuple[int, int]], int, int]:
+    """``(ranges, end_offset, bytes)`` LOAD maps at ``step`` (``PREMAP_STEPS``):
+    the ranges live at the end of SAVE that overlap [cursor, end_offset), and
+    how many bytes of them fall inside it."""
+    last = PREMAP_STEPS[step]
+    end = int(layout["final_alloc_offset"]) if last is None else int(layout["points"][last])
+    live = [(int(o), int(n)) for o, n in layout["live_ranges"]]
+    ranges = ranges_within(cursor, end, live)
+    nbytes = sum(min(o + n, end) - max(o, cursor) for o, n in ranges)
+    return ranges, end, nbytes
+
+
+def _gib(n: int) -> str:
+    return f"{n / 2**30:.2f} GiB"
+
+
+def weights_outside_region_refusal(
+    storages: Iterable[tuple[int, int]], region_start: int, region_end: int
+) -> str | None:
+    """Why the model's weights rule out persisting its CUDA graphs, or None.
+
+    ``storages`` are the model's CUDA tensor storages as ``(address, bytes)``.
+    The graphs reference weights by address, and only allocations inside
+    Foundry's region get the same address on every start. A storage outside it
+    was allocated by something else, such as vLLM's weight-cache daemon
+    (``vllm preload``, ``--load-format ipc_cache``) attaching weights over CUDA
+    IPC at an address the driver picks per process: restored graphs would read
+    stale memory.
+    """
+    outside: dict[int, int] = {}
+    for ptr, nbytes in storages:
+        if nbytes > 0 and not (region_start <= ptr and ptr + nbytes <= region_end):
+            outside[ptr] = max(outside.get(ptr, 0), int(nbytes))
+    if not outside:
         return None
-    return _config.hook_library_path
+    return (
+        f"{len(outside)} model weight storages ({_gib(sum(outside.values()))}) lie outside "
+        "Foundry's address region, so their addresses can change between starts (for "
+        "example weights attached over CUDA IPC by vLLM's weight-cache daemon, "
+        "--load-format ipc_cache). With that daemon, CUDA graphs can be persisted only "
+        "when it shares weights through VMM (--weight-cache-backend vmm_ipc, which vLLM "
+        "0.34 lacks), so that they are mapped inside the region"
+    )
 
 
-def get_nvshmem_host_path() -> str | None:
-    if _config is None:
-        return None
-    return _config.nvshmem_host_path
+def kv_placement_refusal(
+    *,
+    archived_budget: int,
+    measured_budget: int | None,
+    premap_bytes: int,
+    free_bytes: int,
+) -> str | None:
+    """Why LOAD cannot put SAVE's KV cache (and the graphs' memory after it) at
+    SAVE's addresses on this GPU, or None.
+
+    LOAD must use SAVE's KV budget: the graphs reference the KV cache and the
+    memory allocated after it at SAVE's addresses. ``measured_budget`` is what
+    vLLM's profiling on this start allows under its memory settings (None when
+    the profiling was skipped), ``premap_bytes`` what the "kv_cache" step maps,
+    ``free_bytes`` the device's free memory now.
+    """
+    slack = min(KV_BUDGET_SLACK_MAX, archived_budget // 100)
+    if measured_budget is not None and archived_budget > measured_budget + slack:
+        return (
+            f"SAVE's KV cache budget ({_gib(archived_budget)}) exceeds what this start can "
+            f"use ({_gib(measured_budget)} measured under its memory settings); re-run SAVE "
+            "with the memory LOAD will have"
+        )
+    if premap_bytes > free_bytes:
+        return (
+            f"the KV cache and graph memory SAVE allocated ({_gib(premap_bytes)}) exceed the "
+            f"free device memory ({_gib(free_bytes)})"
+        )
+    return None
 
 
-def _compute_rank_from_parallel_config(
-    parallel_config: ParallelConfig,
-) -> int:
-    """Unique global rank for workspace naming.
+# ---------------------------------------------------------------------------
+# Memory plan: the sizes SAVE and LOAD use instead of vLLM's profiling
+# ---------------------------------------------------------------------------
 
-    Latest vLLM resets ``data_parallel_rank=0`` and ``data_parallel_size=1``
-    in each non-MoE DP replica (``vllm/v1/engine/core.py`` "treat like DP=1"
-    branch). ``data_parallel_index`` is the only DP shard identifier that
-    survives that reset. ``parallel_config.rank`` is the TP/PP rank inside
-    the shard; ``parallel_config.world_size`` is TP*PP*DCP per shard.
+MEMORY_PLAN_SCHEMA = 1
+
+
+def _canonical(value: Any) -> str:
+    """JSON form, so an identity read back from a file (lists) equals the
+    computed one (tuples)."""
+    return json.dumps(value, sort_keys=True)
+
+
+def memory_plan(
+    *,
+    identity: dict[str, Any],
+    kv_budget: int,
+    peak_activation: int,
+    graph_estimate: int,
+    workspace_bytes: list[int] | tuple[int, ...] = (),
+    kv_cache_bytes: int | None = None,
+) -> dict[str, Any]:
+    """What a recording start keeps of vLLM's profiling: the KV cache budget
+    it measured, the transient peak above the memory allocated before the KV
+    cache (the profile run's activations and workspaces plus the graph-memory
+    estimate), the size of each slot of vLLM's shared workspace after it (the
+    profile run grows them; vLLM locks them after capture), and the engine
+    identity it was measured for. ``kv_cache_bytes``: what vLLM allocates for
+    the KV cache when it is less than the budget (``--num-gpu-blocks-override``
+    caps the block count; vLLM 0.34's budget on the GMS read-only path also
+    leaves out the mapped weights)."""
+    return {
+        "schema": MEMORY_PLAN_SCHEMA,
+        "identity": identity,
+        "kv_budget": int(kv_budget),
+        "peak_activation": int(peak_activation),
+        "graph_estimate": int(graph_estimate),
+        "workspace_bytes": [int(b) for b in workspace_bytes],
+        "kv_cache_bytes": int(kv_budget if kv_cache_bytes is None else kv_cache_bytes),
+    }
+
+
+def memory_plan_refusal(
+    plan: dict[str, Any] | None, identity: dict[str, Any], free_bytes: int
+) -> str | None:
+    """Why this start cannot size its memory from ``plan`` (None: it can).
+
+    ``free_bytes``: the device's free memory where vLLM would start profiling;
+    the KV cache and the peak above it must fit there, as they did when the
+    plan was measured."""
+    if plan is None:
+        return "no memory plan for this engine"
+    if plan.get("schema") != MEMORY_PLAN_SCHEMA:
+        return f"the memory plan has schema {plan.get('schema')!r}, not {MEMORY_PLAN_SCHEMA}"
+    if _canonical(plan.get("identity")) != _canonical(identity):
+        return "the memory plan was measured for another engine configuration"
+    need = (
+        int(plan.get("kv_cache_bytes", plan["kv_budget"]))
+        + int(plan["peak_activation"])
+        + sum(int(b) for b in plan.get("workspace_bytes", ()))
+    )
+    if need > free_bytes:
+        return (
+            f"the KV cache, workspace and peak memory of the plan ({_gib(need)}) exceed "
+            f"the free device memory ({_gib(free_bytes)})"
+        )
+    return None
+
+
+def compute_rank(parallel_config: Any) -> int:
+    """Unique global rank, used to name the rank's archive directory.
+
+    vLLM resets ``data_parallel_rank`` to 0 and ``data_parallel_size`` to 1 in
+    each non-MoE DP replica ("treat like DP=1"); ``data_parallel_index``
+    survives that reset. ``parallel_config.rank`` is the TP/PP rank inside the
+    shard; ``world_size`` is TP*PP*DCP per shard.
     """
     dp_index = getattr(parallel_config, "data_parallel_index", 0) or 0
     return dp_index * parallel_config.world_size + parallel_config.rank
-
-
-def _uses_deepep_backend(parallel_config: ParallelConfig) -> bool:
-    return parallel_config.all2all_backend in (
-        "deepep_low_latency",
-        "deepep_high_throughput",
-    )

@@ -1,762 +1,716 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the Foundry project
-"""Runtime monkey-patch installer for the foundry vLLM integration.
+"""Call-site functions of the Foundry vLLM integration, reached through ``api``.
 
-Pattern: wrap orig + insert foundry calls. For functions that must be
-skipped on SAVE/LOAD (non-deterministic allocations), the patch replaces
-the callee with a no-op dummy. Only ``CUDAGraphWrapper.__call__`` is
-re-derived because it needs an inner block swap.
+Each function runs in a vLLM process at the point named in ``api``'s call-site
+table. Today ``patches`` calls them from wrapped vLLM functions; vLLM's own
+hooks will call ``api`` directly.
 """
 
 from __future__ import annotations
 
-import functools
+import contextlib
+import gc
+import json
+import logging
 import os
 import time
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
+from typing import Any
 
-import torch
-from vllm.logger import init_logger
-
-from foundry.integration.vllm import runtime as rt
+from foundry.integration.vllm import config as fconfig
+from foundry.integration.vllm import identity, support
+from foundry.integration.vllm.api import INTEGRATION_API_VERSION, Unsupported
 from foundry.integration.vllm.config import (
+    LAYOUT_POINTS,
+    MEMORY_PLAN,
     CUDAGraphExtensionMode,
+    get_config,
     get_graph_extension_mode,
-    get_workspace_root,
-    load_graph_extension_config,
+    require_workspace_dir,
 )
 
-if TYPE_CHECKING:
-    from vllm.config import CompilationConfig
+log = logging.getLogger("vllm.foundry.hooks")
 
-log = init_logger("vllm.foundry.hooks")
+# This engine's identity, computed before distributed init; SAVE writes it.
+_identity: dict[str, Any] | None = None
+# Memory plan (config.MEMORY_PLAN). SAVE reads it before it replaces the rank
+# directory and writes it back; ``_memory_sizing``: "plan" (sized from it),
+# "recording" (this start measures it), "profiled" (vLLM's profiling sized the
+# KV cache: a caller without the replay_kv_budget call site), or None.
+_memory_plan: dict[str, Any] | None = None
+_memory_sizing: str | None = None
+# vLLM's graph-memory estimate of this start (recorded into the memory plan).
+_graph_estimate = 0
+# Capture modes whose first warm-up ran in this capture_model.
+_warmed_modes: set[Any] = set()
+# Archive key -> capture descriptor of the FULL graphs captured so far.
+_full_graph_keys: dict[Any, Any] = {}
+# The step of this process's fallback, if any (``deactivate``).
+_fallback_step: str | None = None
+# The worker's VllmConfig, from before_distributed_init (``replay_kv_budget``
+# creates the profile run's workspaces with it).
+_vllm_config: Any = None
 
-_INSTALLED = False
+# Steps whose refusal follows only from the engine configuration, which every
+# rank of an engine shares: they refuse on every rank alike, so the ranks need
+# not agree over a collective after them (``after_distributed_init``).
+SHARED_REFUSAL_STEPS = ("config",)
 
 
-def _quarantine_get_device_capability() -> None:
-    """Serve ``torch.cuda.get_device_capability`` from NVML so flashinfer's
-    module-level init can't trigger ``torch.cuda._lazy_init`` in the parent.
+def active() -> bool:
+    return get_graph_extension_mode() != CUDAGraphExtensionMode.NONE
 
-    If the parent ever initializes CUDA, vLLM's ``_maybe_force_spawn``
-    overrides our forkserver choice to spawn — killing the fork-based
-    fast-start path entirely. NVML reads the same (major, minor) tuple
-    without creating a CUDA runtime context, so the parent stays
-    fork-safe.
-    """
-    import torch
 
+def deactivate(step: str, reason: str, quiet: bool = False) -> None:
+    global _fallback_step
+    cfg = get_config()
+    if cfg is None or cfg.mode == CUDAGraphExtensionMode.NONE:
+        return
+    _fallback_step = step
+    if quiet:
+        log.info("[foundry] CUDA graph persistence off (%s: %s)", step, reason)
+    else:
+        log.warning(
+            "[foundry] CUDA graph persistence not used (unsupported at %s: %s); "
+            "capturing CUDA graphs natively",
+            step,
+            reason,
+        )
+    if support.hook_preloaded():
+        from foundry.integration.vllm import runtime as rt
+
+        rt.leave_graph_extension()
+    cfg.mode = CUDAGraphExtensionMode.NONE
+
+
+def child_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    return fconfig.child_environment(get_config(), environ)
+
+
+# ---------------------------------------------------------------------------
+# Distributed init
+# ---------------------------------------------------------------------------
+
+
+def before_distributed_init(vllm_config: Any) -> None:
+    """Refuse what cannot be persisted (raise ``Unsupported``), disable custom
+    all-reduce, then set up the region (and, on LOAD, the CUDA modules) before
+    any communicator exists.
+
+    The configuration refusals come first: every rank sees the same
+    configuration, so they refuse alike and leave custom all-reduce on. After
+    them, custom all-reduce is disabled on every rank before the checks that
+    can differ per rank (the hook, the archive), so that the communicators vLLM
+    creates next are built alike; ``after_distributed_init`` then makes every
+    rank fall back if any did."""
+    global _identity, _vllm_config
+    if not active():
+        return
+    _vllm_config = vllm_config
+    cfg = get_config()
+    refused = support.config_unsupported_reason(vllm_config)
+    if refused is not None:
+        reason, quiet = refused
+        raise Unsupported("config", reason, quiet=quiet)
+    parallel = vllm_config.parallel_config
     try:
-        import pynvml
-    except ImportError:
-        log.info(
-            "[foundry] pynvml not available; cannot quarantine "
-            "get_device_capability — parent may still init CUDA"
+        config_digest = identity.vllm_config_digest(vllm_config)
+    except (TypeError, ValueError) as e:
+        raise Unsupported("config", f"the vLLM config cannot be fingerprinted: {e}") from e
+
+    # vLLM's custom all-reduce registers each captured input's IPC handle with
+    # its peers after capture, and LOAD captures nothing: off while Foundry is
+    # active. Decode all-reduces run in FlashInfer (its workspace is created at
+    # a fixed point, runtime.prepare_graph_capture); larger ones fall through
+    # to torch symmetric memory or NCCL (an error inside a FULL graph SAVE).
+    # A later fallback keeps it off: the communicators exist by then.
+    if not parallel.disable_custom_all_reduce:
+        parallel.disable_custom_all_reduce = True
+        log.info("[foundry] custom all-reduce disabled while CUDA graphs are persisted")
+
+    if not support.hook_preloaded():
+        raise Unsupported(
+            "process",
+            "Foundry's libcuda_hook.so is not preloaded in this process (an in-process "
+            "engine core, or the plugin did not run before the engine processes started)",
         )
-        return
-    orig = torch.cuda.get_device_capability
-    _nvml_started = {"v": False}
-
-    def _resolve_index(device) -> int:
-        if device is None:
-            return 0
-        if isinstance(device, int):
-            return device
-        if hasattr(device, "index"):
-            return device.index or 0
-        return int(device)
-
-    def patched(device=None):
-        try:
-            if not _nvml_started["v"]:
-                pynvml.nvmlInit()
-                _nvml_started["v"] = True
-            idx = _resolve_index(device)
-            h = pynvml.nvmlDeviceGetHandleByIndex(idx)
-            return pynvml.nvmlDeviceGetCudaComputeCapability(h)
-        except Exception:
-            return orig(device)
-
-    torch.cuda.get_device_capability = patched
-    log.info("[foundry] torch.cuda.get_device_capability → NVML (keeps parent fork-safe)")
-
-
-def install_hooks(compilation_config: CompilationConfig) -> None:
-    """Idempotent. Loads the TOML and installs all patches."""
-    global _INSTALLED
-    if _INSTALLED:
-        return
-    cfg_path = compilation_config.graph_extension_config_path
-    if not cfg_path:
-        return
-
-    # Must run BEFORE anything that might import flashinfer. Cheap + safe to
-    # run in every process: when called in the engine child (after fork),
-    # CUDA init is already OK to happen, the patch just keeps returning the
-    # correct capability without paying for it.
-    _quarantine_get_device_capability()
-
-    # Measure subprocess spawn cost (parent stamped FOUNDRY_SPAWN_T0_NS right
-    # before fork; we are at the first foundry code that runs in the child).
-    # This window is Python + torch + vllm cold import with the LD_PRELOAD'd
-    # hook, plus vLLM's pre-install_hooks scaffolding — the biggest single
-    # chunk of LOAD time on remote servers.
-    t0_ns_str = os.environ.get("FOUNDRY_SPAWN_T0_NS")
-    if t0_ns_str:
-        spawn_elapsed_ms = (time.perf_counter_ns() - int(t0_ns_str)) / 1e6
-        log.info(
-            "[foundry TIMING] subprocess spawn → install_hooks: %.1f ms "
-            "(cold Python + torch + vllm import with LD_PRELOAD'd hook)",
-            spawn_elapsed_ms,
+    _identity = identity.compute_identity(
+        config_digest=config_digest,
+        env_digest=identity.vllm_env_digest(os.environ),
+        hardware=identity.describe_device(),
+        software=identity.software_versions(),
+        experimental=cfg.experimental.enabled(),
+        world_size=parallel.world_size,
+        api_version=INTEGRATION_API_VERSION,
+        region=fconfig.region_identity(cfg),
+    )
+    if cfg.workspace_root is None:
+        cfg.workspace_root = fconfig.default_workspace_root(_vllm_cache_root(), _identity)
+        log.info("[foundry] archive %s (default under VLLM_CACHE_ROOT)", cfg.workspace_root)
+    if cfg.mode == CUDAGraphExtensionMode.LOAD:
+        reason = identity.archive_unusable_reason(
+            cfg.workspace_root, range(parallel.world_size), _identity
         )
+        if reason is not None:
+            raise Unsupported("archive", reason)
 
-    load_graph_extension_config(cfg_path)
-    log.info(
-        "[foundry] install_hooks: mode=%s workspace=%s",
-        get_graph_extension_mode().value,
-        get_workspace_root(),
+    from foundry.integration.vllm import runtime as rt
+
+    global _memory_plan
+    _memory_plan = None
+    if cfg.mode == CUDAGraphExtensionMode.SAVE:
+        # setup_graph_extension replaces the rank directory: keep its plan.
+        _memory_plan = _read_memory_plan(
+            Path(cfg.workspace_root) / f"rank_{fconfig.compute_rank(parallel)}"
+        )
+    rt.setup_graph_extension(parallel)
+    if (
+        _memory_plan is not None
+        and fconfig.memory_plan_refusal(_memory_plan, _identity, free_bytes=1 << 62) is None
+    ):
+        # Keep a plan of this engine; another engine's is stale.
+        _write_memory_plan(_memory_plan)
+    else:
+        _memory_plan = None
+
+
+def _vllm_cache_root() -> str:
+    import vllm.envs as envs
+
+    return envs.VLLM_CACHE_ROOT
+
+
+def after_distributed_init() -> None:
+    """Every rank, active or not, right after vLLM's distributed init: the
+    ranks agree (one CPU-group all-reduce) whether every one of them is still
+    active, before any other Foundry collective. When one fell back, all do.
+    After a refusal of the configuration (``SHARED_REFUSAL_STEPS``) there is
+    nothing to agree on, and no collective runs."""
+    if get_config() is None:
+        return
+    ok = active()
+    if not ok and _fallback_step in SHARED_REFUSAL_STEPS:
+        # Every rank refused at the same step; no collective. A rank of a
+        # multi-node engine on another node never loads Foundry's patches, so
+        # it could never join one.
+        return
+    if not _all_ranks_agree(ok):
+        if ok:
+            deactivate(
+                "distributed init", "another rank of this engine cannot persist its CUDA graphs"
+            )
+        return
+    _runtime().skip_to_scratch_boundary()
+
+
+# ---------------------------------------------------------------------------
+# Memory layout. SAVE records the region cursor at each layout point
+# (``config.LAYOUT_POINTS``); LOAD checks it reaches each at the same offset
+# and maps SAVE's live ranges in two steps (``config.PREMAP_STEPS``): the
+# weights before the weight load, the KV cache and graph memory after vLLM's
+# profiling. Until the KV step, a LOAD that cannot keep SAVE's layout falls
+# back to a native start; every rank takes the same branch.
+# ---------------------------------------------------------------------------
+
+
+def _runtime():
+    from foundry.integration.vllm import runtime as rt
+
+    return rt
+
+
+def _all_ranks_agree(ok: bool) -> bool:
+    """True when ``ok`` holds on every rank of the engine (over vLLM's world
+    CPU group; vLLM's own init steps run on every rank in the same order)."""
+    from torch.distributed import ReduceOp
+    from vllm.distributed.parallel_state import get_world_group
+    from vllm.distributed.utils import all_reduce_int
+
+    return bool(all_reduce_int(get_world_group().cpu_group, int(ok), ReduceOp.MIN))
+
+
+def _continue_on_every_rank(step: str, reason: str | None, other: str) -> bool:
+    """Continue when no rank has a ``reason`` to stop; otherwise every rank
+    falls back to a native start at ``step`` (``other``: the reason a rank
+    without its own logs)."""
+    if _all_ranks_agree(reason is None):
+        return True
+    deactivate(step, reason or other)
+    return False
+
+
+def _keeps_layout(step: str, reason: str | None) -> bool:
+    """Continue when no rank has a ``reason`` to stop (on LOAD: every rank keeps
+    SAVE's layout); else fall back to a native start on all of them (nothing
+    was restored yet)."""
+    return _continue_on_every_rank(
+        step, reason, "another rank of this engine cannot persist its CUDA graphs"
     )
 
-    if get_graph_extension_mode() != CUDAGraphExtensionMode.NONE:
-        # NOTE(liuxs): vllm doesn't allow zero cudagraph_num_of_warmups, hardcode here
-        compilation_config.cudagraph_num_of_warmups = 0
-        log.info(
-            "[foundry] compilation_config.cudagraph_num_of_warmups=0 "
-            "(avoid asymmetric warmup forward through wrapper-fallthrough)"
-        )
-        # NOTE: Foundry only patches the V1 model runner
-        # (``vllm.v1.worker.gpu_model_runner.GPUModelRunner``). vLLM's
-        # ``VllmConfig.use_v2_model_runner`` property silently picks the
-        # V2 runner for certain architectures (currently
-        # ``Qwen3ForCausalLM`` per ``DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES``),
-        # which our patches don't touch — so capture_model runs unhooked
-        # and SAVE silently produces an empty archive. The serve scripts
-        # in ``recipe/vllm/*.sh`` export ``VLLM_USE_V2_MODEL_RUNNER=0``
-        # in their ``--save`` / ``--load`` branches to pin V1.
 
-    _patch_init_worker_distributed_environment()
-    _patch_kernel_warmup()
-    _patch_dummy_runs()
-    _patch_load_model()
-    _patch_prepare_comm_buffer()
-    _patch_capture_model()
-    _patch_cuda_graph_wrapper_call()
-    _patch_initialize_kv_caches()
-    _patch_subprocess_spawn_sites()
-    _patch_deepep()
-
-    _INSTALLED = True
-    log.info("[foundry] all patches installed")
-
-
-# ---------------------------------------------------------------------------
-# VMM region setup around NCCL.
-# ---------------------------------------------------------------------------
-
-
-def _patch_init_worker_distributed_environment() -> None:
-    from vllm.v1.worker import gpu_worker as gw
-
-    orig = gw.init_worker_distributed_environment
-
-    @functools.wraps(orig)
-    def patched(vllm_config, rank, distributed_init_method=None, local_rank=-1, backend="nccl"):
-        active = get_graph_extension_mode() != CUDAGraphExtensionMode.NONE
-        t0 = time.perf_counter()
-        if active:
-            rt.setup_graph_extension(vllm_config.parallel_config)
-        result = orig(vllm_config, rank, distributed_init_method, local_rank, backend)
-        if active:
-            rt.skip_to_scratch_boundary()
-            log.info(
-                "[foundry TIMING] init_worker_distributed_environment total: "
-                "%.3f s (setup_graph_extension + NCCL + skip_to_scratch)",
-                time.perf_counter() - t0,
-            )
-        return result
-
-    gw.init_worker_distributed_environment = patched
-
-
-# ---------------------------------------------------------------------------
-# Skip-with-dummy patches for non-deterministic functions.
-# ---------------------------------------------------------------------------
-
-
-def _patch_kernel_warmup() -> None:
-    import vllm.v1.worker.gpu_worker as gw
-
-    orig = gw.kernel_warmup
-
-    @functools.wraps(orig)
-    def patched(worker):
-        if get_graph_extension_mode() != CUDAGraphExtensionMode.NONE:
+def before_load_model() -> None:
+    mode = get_graph_extension_mode()
+    if mode == CUDAGraphExtensionMode.SAVE:
+        _runtime().record_layout_point("load_model")
+    elif mode == CUDAGraphExtensionMode.LOAD:
+        rt = _runtime()
+        if not _keeps_layout("load_model", rt.layout_mismatch("load_model")):
             return
-        return orig(worker)
-
-    gw.kernel_warmup = patched
-
-
-def _patch_dummy_runs() -> None:
-    """Skip ONLY the V1 sampler-warmup full forward inside
-    ``Worker.compile_or_warm_up_model`` (gpu_worker.py:691). The sampler
-    call right after (line 699) still runs on the zero hidden states so
-    its workspaces get allocated before the first real inference. By the
-    time it runs, ``_patch_capture_model`` has already called
-    ``fops.stop_allocation_region()`` — so sampler workspaces land in
-    the standard CUDA caching allocator, not the foundry VMM region.
-    They don't need to be deterministic across SAVE/LOAD; only the
-    captured-graph memory does.
-    """
-    from vllm.v1.worker import gpu_model_runner as gmr
-
-    cls = gmr.GPUModelRunner
-    orig_dummy = cls._dummy_run
-
-    @functools.wraps(orig_dummy)
-    def patched_dummy(self, *args, **kwargs):
-        if get_graph_extension_mode() == CUDAGraphExtensionMode.NONE:
-            return orig_dummy(self, *args, **kwargs)
-        # Targeted skip for ONE call site: the V1 sampler-warmup full
-        # forward at Worker.compile_or_warm_up_model — gpu_worker.py:691.
-        # That call's unique signature is cudagraph_runtime_mode=NONE +
-        # skip_eplb=True with no other "real-forward" flag set.
-        #
-        # Everything else passes through:
-        # - capture (is_graph_capturing=True)
-        # - capture warmup (force_attention=True for FULL; also dead since
-        #   we force cudagraph_num_of_warmups=0)
-        # - profile_run (is_profile=True)
-        # - runtime DP empty-shard phantom from Worker.execute_dummy_batch
-        #   (uniform_decode=True) — MUST run real forward so it joins the
-        #   peer shard's coordinate_batch_across_dp all-reduce + EP all2all
-        # - compile-warmup loop (no cudagraph_runtime_mode set; empty
-        #   anyway under our cudagraph_capture_sizes config)
-        from vllm.config import CUDAGraphMode
-
-        if (
-            kwargs.get("cudagraph_runtime_mode") == CUDAGraphMode.NONE
-            and kwargs.get("skip_eplb") is True
-            and not kwargs.get("is_profile")
-            and not kwargs.get("is_graph_capturing")
-            and not kwargs.get("force_attention")
-            and not kwargs.get("uniform_decode")
-        ):
-            n = args[0] if args else kwargs.get("num_tokens", 1)
-            d = self.model_config.get_hidden_size()
-            hs = torch.zeros(n, d, device=self.device, dtype=self.model_config.dtype)
-            return hs, hs
-        return orig_dummy(self, *args, **kwargs)
-
-    cls._dummy_run = patched_dummy
+        # Weight tensors get the addresses the archived graphs reference.
+        rt.premap("weights", *rt.premap_plan("weights"))
 
 
-# ---------------------------------------------------------------------------
-# GPUModelRunner.load_model: route model_loader.load_model through the
-# foundry overlap helper. Uses a closure over the un-patched callable to
-# avoid recursion. Lets upstream run untouched so it still wraps self.model
-# with CUDAGraphWrapper / UBatchWrapper.
-# ---------------------------------------------------------------------------
-
-
-def _load_model_with_overlap(runner, do_original_load: Callable, model_loader) -> torch.nn.Module:
-    """Unified preallocate → weight-load → start_graph_builds path for
-    SAVE/LOAD across dense, unquantized MoE, and quantized MoE models.
-    """
-    # NOTE(liuxs): no split-load. Previous design pre-called
-    # prepare_comm_buffer before preallocate based on a wrong assumption
-    # that the two would collide on memory regions — they don't (NVSHMEM's
-    # symmetric heap takes the large-alloc branch of cuMemAddressReserve
-    # at hook.cpp:2523 and lands outside the foundry preallocated region).
-    # Newer vLLM also uses modular kernels for quantized MoE which require
-    # weights to be loaded before prepare_comm_buffer, making the
-    # split-load path impossible to maintain anyway. All MoE variants now
-    # share this unified dense path.
+def after_load_model(model: Any = None) -> None:
     mode = get_graph_extension_mode()
     if mode == CUDAGraphExtensionMode.NONE:
-        return do_original_load()
+        return
+    rt = _runtime()
+    if mode == CUDAGraphExtensionMode.SAVE:
+        rt.record_layout_point("weights_loaded")
+    # SAVE and LOAD: the graphs reference the weights by address, so the
+    # weights must sit inside the region (``config.weights_outside_region_refusal``).
+    if model is None:
+        reason = "after_load_model got no model, so the weights' addresses cannot be checked"
+    else:
+        reason = rt.weights_refusal(model)
+    if reason is None and mode == CUDAGraphExtensionMode.LOAD:
+        reason = rt.layout_mismatch("weights_loaded")
+    _keeps_layout("weights_loaded", reason)
 
-    if mode == CUDAGraphExtensionMode.LOAD:
-        rt.preallocate_for_load_mode()
-    result = do_original_load()
-    if mode == CUDAGraphExtensionMode.LOAD:
-        # Start graph template builds AFTER weight load completes.
-        # Running them in parallel with weight load slowed weight load
-        # down (driver contention) without recovering meaningful time
-        # on the template-build side.
-        from foundry.integration.vllm.graph_ops import start_graph_builds
 
-        start_graph_builds()
-    return result
+# ---------------------------------------------------------------------------
+# KV budget: SAVE records it, LOAD reuses it at SAVE's addresses.
+# ---------------------------------------------------------------------------
 
 
-def _patch_load_model() -> None:
-    from vllm.v1.worker import gpu_model_runner as gmr
+def _archived_kv_budget() -> int:
+    return int(_runtime().archived()["kv_budget"]["available_bytes"])
 
-    cls = gmr.GPUModelRunner
-    orig = cls.load_model
 
-    @functools.wraps(orig)
-    def patched(self, *args, **kwargs):
-        if get_graph_extension_mode() == CUDAGraphExtensionMode.NONE:
-            return orig(self, *args, **kwargs)
-
-        t0 = time.perf_counter()
-        runner = self
-        orig_get_loader = gmr.get_model_loader
-
-        def patched_get_loader(load_config):
-            loader = orig_get_loader(load_config)
-            orig_loader_load = loader.load_model
-
-            def do_original_load():
-                return orig_loader_load(
-                    vllm_config=runner.vllm_config, model_config=runner.model_config
-                )
-
-            def patched_loader_load(*_args, **_kwargs):
-                return _load_model_with_overlap(runner, do_original_load, loader)
-
-            loader.load_model = patched_loader_load
-            return loader
-
-        gmr.get_model_loader = patched_get_loader
-        try:
-            result = orig(self, *args, **kwargs)
-        finally:
-            gmr.get_model_loader = orig_get_loader
-
-        log.info(
-            "[foundry TIMING] GPUModelRunner.load_model total: %.3f s "
-            "(preallocate + weight load + process_weights_after_loading "
-            "+ start_graph_builds)",
-            time.perf_counter() - t0,
+def _place_kv_cache(archived: int, measured: int | None) -> bool:
+    """LOAD, right before vLLM allocates the KV cache: map SAVE's KV cache and
+    the graph memory after it, or fall back natively when this GPU cannot
+    hold them (False). After this point a failure is an error."""
+    rt = _runtime()
+    reason = rt.layout_mismatch("kv_cache")
+    if reason is None:
+        ranges, end, nbytes = rt.premap_plan("kv_cache")
+        reason = fconfig.kv_placement_refusal(
+            archived_budget=archived,
+            measured_budget=measured,
+            premap_bytes=nbytes,
+            free_bytes=rt.free_device_memory(),
         )
-        return result
-
-    cls.load_model = patched
-
-
-# ---------------------------------------------------------------------------
-# prepare_communication_buffer_for_model post-orig hook: flush pending
-# NVSHMEM init for foundry-archived modules. DeepEP Buffer creation inside
-# the orig bootstraps the NVSHMEM runtime, after which nvshmemx_cumodule_init
-# can succeed for modules that were loaded earlier by
-# fops.load_cuda_modules_and_libraries in setup_graph_extension.
-# ---------------------------------------------------------------------------
-
-
-def _patch_prepare_comm_buffer() -> None:
-    from vllm.v1.worker import gpu_model_runner as gmr
-
-    orig = gmr.prepare_communication_buffer_for_model
-
-    @functools.wraps(orig)
-    def patched(model):
-        result = orig(model)
-        # NOTE(liuxs): init_nvshmem must run AFTER prepare_comm_buffer (which
-        # bootstraps the NVSHMEM runtime via DeepEP Buffer creation). Called
-        # earlier, nvshmemx_cumodule_init silently returns 0 and replayed
-        # graphs later fail with cuLaunchKernel errors.
-        if get_graph_extension_mode() == CUDAGraphExtensionMode.LOAD:
-            from foundry import ops as fops
-
-            t = time.perf_counter()
-            n = fops.init_nvshmem_for_loaded_modules()
-            log.info(
-                "[foundry TIMING] init_nvshmem_for_loaded_modules: %.3f s (%d modules)",
-                time.perf_counter() - t,
-                n,
-            )
-        return result
-
-    gmr.prepare_communication_buffer_for_model = patched
-
-
-# ---------------------------------------------------------------------------
-# GPUModelRunner.capture_model:
-#   pre-orig:  prepare_graph_capture (cuBLAS + attention workspaces land at
-#              deterministic offsets)
-#   orig:      runs on both SAVE and LOAD. On LOAD each CUDAGraphWrapper.__call__
-#              dispatches to capture_or_load_graph → finish_one_graph_load.
-#   post-orig: SAVE → save_graph_manifest + pack_fatbins + capture_final_alloc_offset
-#              LOAD → unlock_workspace (allow inference growth)
-#              both → stop_allocation_region (post-capture allocs use the
-#                     standard CUDA allocator; only captured-graph memory
-#                     needs the deterministic VMM region)
-# ---------------------------------------------------------------------------
-
-
-def _patch_capture_model() -> None:
-    from vllm.v1.worker import gpu_model_runner as gmr
-
-    cls = gmr.GPUModelRunner
-    orig = cls.capture_model
-
-    @functools.wraps(orig)
-    def patched(self):
-        mode = get_graph_extension_mode()
-        if mode == CUDAGraphExtensionMode.NONE:
-            return orig(self)
-
-        from foundry.integration.vllm.graph_ops import (
-            pack_fatbins,
-            save_graph_manifest,
-        )
-
-        builders = [
-            b for ag_list in self.attn_groups for ag in ag_list for b in ag.metadata_builders
-        ]
-        rt.prepare_graph_capture(metadata_builders=builders, device=self.device)
-
-        result = orig(self)
-
-        if mode == CUDAGraphExtensionMode.SAVE:
-            save_graph_manifest()
-            pack_fatbins()
-        elif mode == CUDAGraphExtensionMode.LOAD:
-            # NOTE(liuxs): see if there is better way to handle it
-            from vllm.v1.worker.workspace import unlock_workspace
-
-            unlock_workspace()
-            log.info("[foundry] unlocked workspace (allow growth at inference)")
-
-        # Only memory referenced by captured CUDA graphs needs the
-        # deterministic VMM region. Past this point (sampler warmup +
-        # inference allocations) the VMM overhead just slows things
-        # down, so switch back to the regular CUDA caching allocator.
-        from foundry import ops as fops
-
-        fops.stop_allocation_region()
-        log.info("[foundry] stopped allocation region after capture_model")
-
-        # Record the deterministic watermark on SAVE. We do this AFTER
-        # stop_allocation_region so the value reflects only the VMM cursor
-        # at end of capture — sampler warmup and any later allocations no
-        # longer advance it. Was previously a post-hook on
-        # compile_or_warm_up_model; same result, one fewer monkey-patch.
-        if mode == CUDAGraphExtensionMode.SAVE:
-            rt.capture_final_alloc_offset()
-
-        return result
-
-    cls.capture_model = patched
-
-
-# ---------------------------------------------------------------------------
-# CUDAGraphWrapper.__call__: re-derived to swap capture stanza with
-# capture_or_load_graph. Only place re-derivation is necessary.
-# ---------------------------------------------------------------------------
-
-
-def _patch_cuda_graph_wrapper_call() -> None:
-    from vllm.compilation import cuda_graph as cg_mod
-
-    cls = cg_mod.CUDAGraphWrapper
-    orig = cls.__call__
-
-    @functools.wraps(orig)
-    def patched(self, *args, **kwargs):
-        if get_graph_extension_mode() == CUDAGraphExtensionMode.NONE:
-            return orig(self, *args, **kwargs)
-
-        from contextlib import ExitStack
-        from unittest.mock import patch as mock_patch
-
-        from vllm.compilation.counter import compilation_counter
-        from vllm.compilation.cuda_graph import CUDAGraphEntry
-        from vllm.compilation.monitor import (
-            validate_cudagraph_capturing_enabled,
-        )
-        from vllm.config import CUDAGraphMode
-        from vllm.distributed.device_communicators.pynccl_allocator import (
-            set_graph_pool_id,
-        )
-        from vllm.forward_context import (
-            get_forward_context,
-            is_forward_context_available,
-        )
-        from vllm.platforms import current_platform
-        from vllm.utils.torch_utils import weak_ref_tensors
-
-        from foundry.integration.vllm.graph_ops import capture_or_load_graph
-
-        if not is_forward_context_available():
-            return self.runnable(*args, **kwargs)
-        fc = get_forward_context()
-        bd = fc.batch_descriptor
-        rm = fc.cudagraph_runtime_mode
-        if rm == CUDAGraphMode.NONE or rm != self.runtime_mode:
-            return self.runnable(*args, **kwargs)
-
-        assert bd is not None
-        if bd not in self.concrete_cudagraph_entries:
-            self.concrete_cudagraph_entries[bd] = CUDAGraphEntry(batch_descriptor=bd)
-        entry = self.concrete_cudagraph_entries[bd]
-
-        # vLLM main routes CPU-offload prefetch through an offloader that must
-        # be synced around capture/replay; a no-op when offloading is off.
-        # Absent on older branches.
-        try:
-            from vllm.model_executor.offloader.base import get_offloader
-        except ImportError:
-            get_offloader = None
-
-        if entry.cudagraph is None:
-            if get_graph_extension_mode() != CUDAGraphExtensionMode.LOAD:
-                validate_cudagraph_capturing_enabled()
-            entry.input_addresses = [x.data_ptr() for x in args if isinstance(x, torch.Tensor)]
-            with ExitStack() as stack:
-                if self.cudagraph_options.gc_disable:
-                    stack.enter_context(mock_patch("gc.collect", lambda: None))
-                    stack.enter_context(mock_patch("torch.accelerator.empty_cache", lambda: None))
-                if self.graph_pool is not None:
-                    set_graph_pool_id(self.graph_pool)
-                else:
-                    set_graph_pool_id(current_platform.graph_pool_handle())
-                if get_offloader is not None:
-                    get_offloader().sync_prev_onload()
-                graph, output = capture_or_load_graph(
-                    batch_descriptor=bd,
-                    runnable=self.runnable,
-                    weak_ref_output=self.cudagraph_options.weak_ref_output,
-                    runtime_mode=self.runtime_mode,
-                    graph_pool=self.graph_pool,
-                    runnable_args=args,
-                    runnable_kwargs=kwargs,
-                )
-            entry.output = weak_ref_tensors(output)
-            entry.cudagraph = graph
-            compilation_counter.num_cudagraph_captured += 1
-            return output
-
-        if get_offloader is not None:
-            get_offloader().sync_prev_onload()
-        entry.cudagraph.replay()
-        return entry.output
-
-    cls.__call__ = patched
-
-
-# ---------------------------------------------------------------------------
-# EngineCore._initialize_kv_caches: skip profile on SAVE-pass-2 / LOAD,
-# write/update warmup_state on SAVE.
-# ---------------------------------------------------------------------------
-
-
-def _patch_initialize_kv_caches() -> None:
-    import os
-
-    from vllm.v1.engine import core as core_mod
-
-    cls = core_mod.EngineCore
-    orig = cls._initialize_kv_caches
-
-    @functools.wraps(orig)
-    def patched(self, vllm_config):
-        mode = get_graph_extension_mode()
-        if mode == CUDAGraphExtensionMode.NONE:
-            return orig(self, vllm_config)
-
-        import time
-
-        import vllm.envs as envs
-        from vllm.v1.core.kv_cache_utils import (
-            generate_scheduler_kv_cache_config,
-            get_kv_cache_configs,
-        )
-
-        root = get_workspace_root()
-        ws = None
-        if root and os.path.exists(os.path.join(root, "warmup_state.json")):
-            ws = rt.load_warmup_state(root)
-            log.info(
-                "[foundry] %s mode: warmup_state.json found, skipping KV profiling",
-                mode.value.upper(),
-            )
-
-        # vLLM main (2026-07) registers kv-cache specs in the engine-core
-        # process before querying them; absent on older branches.
-        try:
-            from vllm.v1.core.kv_cache_utils import register_all_kvcache_specs
-
-            register_all_kvcache_specs(vllm_config)
-        except ImportError:
-            pass
-
-        specs = self.model_executor.get_kv_cache_specs()
-
-        # vLLM main: non-causal attention layers force-disable chunked
-        # prefill and prefix caching (mirror of the orig's handling).
-        if any(
-            getattr(spec, "non_causal", False)
-            for worker_specs in specs
-            for spec in worker_specs.values()
-        ):
-            if vllm_config.scheduler_config.enable_chunked_prefill:
-                log.info("[foundry] Disabling chunked prefill: non-causal attention layers.")
-                vllm_config.scheduler_config.enable_chunked_prefill = False
-            if vllm_config.cache_config.enable_prefix_caching:
-                log.info("[foundry] Disabling prefix caching: non-causal attention layers.")
-                vllm_config.cache_config.enable_prefix_caching = False
-
-        has_kv = any(s for s in specs)
-
-        if ws is not None:
-            available_mem = ws.available_gpu_memory
-            num_gpu = ws.num_gpu_blocks
-            num_cpu = ws.num_cpu_blocks
-        elif mode == CUDAGraphExtensionMode.LOAD:
-            raise RuntimeError("foundry LOAD requires warmup_state.json")
-        elif has_kv:
-            if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
-                assert self.available_gpu_memory_for_kv_cache > 0
-                available_mem = [self.available_gpu_memory_for_kv_cache] * len(specs)
-            else:
-                t = time.time()
-                available_mem = self.model_executor.determine_available_memory()
-                self.available_gpu_memory_for_kv_cache = available_mem[0]
-                log.info("[foundry TIMING] Memory profiling: %.3f s", time.time() - t)
-                log.info("[foundry] available_gpu_memory=%s", available_mem)
-            num_gpu = num_cpu = 0
-        else:
-            available_mem = [0] * len(specs)
-            num_gpu = num_cpu = 0
-
-        assert len(specs) == len(available_mem)
-        max_before = vllm_config.model_config.max_model_len
-        cfgs = get_kv_cache_configs(vllm_config, specs, available_mem)
-        if vllm_config.model_config.max_model_len != max_before:
-            self.collective_rpc(
-                "update_max_model_len",
-                args=(vllm_config.model_config.max_model_len,),
-            )
-        sched = generate_scheduler_kv_cache_config(cfgs)
-        if ws is None:
-            num_gpu = sched.num_blocks
-        elif sched.num_blocks != num_gpu:
-            log.warning(
-                "[foundry] num_gpu_blocks mismatch: loaded=%d computed=%d (using loaded)",
-                num_gpu,
-                sched.num_blocks,
-            )
-            sched = sched._replace(num_blocks=num_gpu)
-
-        vllm_config.cache_config.num_gpu_blocks = num_gpu
-        if sched.kv_cache_groups:
-            vllm_config.cache_config.block_size = min(
-                g.kv_cache_spec.block_size for g in sched.kv_cache_groups
-            )
-            # vLLM main: record capacity stats on cache_config (used by the
-            # scheduler/telemetry); absent on older branches.
-            try:
-                from vllm.v1.core.kv_cache_utils import get_kv_cache_capacity
-
-                num_tokens, max_concurrency = get_kv_cache_capacity(vllm_config, sched)
-                vllm_config.cache_config.kv_cache_size_tokens = num_tokens
-                vllm_config.cache_config.kv_cache_max_concurrency = max_concurrency
-            except ImportError:
-                pass
-        vllm_config.validate_block_size()
-
-        self.model_executor.initialize_from_config(cfgs)
-
-        # data_parallel_index survives vLLM's "treat as DP=1" reset; use
-        # it so only the DP-shard-0 EngineCore writes warmup_state.json.
-        dp_shard = getattr(vllm_config.parallel_config, "data_parallel_index", 0) or 0
-        if mode == CUDAGraphExtensionMode.SAVE and root is not None and dp_shard == 0:
-            os.makedirs(root, exist_ok=True)
-            if ws is not None:
-                ws.final_alloc_offset = rt.get_final_alloc_offset()
-                rt.save_warmup_state(root, ws)
-                log.info(
-                    "[foundry] Updated warmup state: final_alloc_offset=%d", ws.final_alloc_offset
-                )
-            else:
-                new = rt.create_warmup_state()
-                new.available_gpu_memory = available_mem
-                new.num_gpu_blocks = num_gpu
-                new.num_cpu_blocks = num_cpu
-                new.gpu_memory_utilization = vllm_config.cache_config.gpu_memory_utilization
-                new.final_alloc_offset = rt.get_final_alloc_offset()
-                rt.save_warmup_state(root, new)
-                log.info("[foundry] Saved warmup state: num_gpu_blocks=%d", num_gpu)
-
-        return sched
-
-    cls._initialize_kv_caches = patched
-
-
-# ---------------------------------------------------------------------------
-# Subprocess spawn sites: LD_PRELOAD injection.
-# ---------------------------------------------------------------------------
-
-
-def _patch_subprocess_spawn_sites() -> None:
-    # Multiproc executor worker spawn.
-    from vllm.v1.executor import multiproc_executor as me
-
-    if hasattr(me.WorkerProc, "make_worker_process"):
-        orig = me.WorkerProc.make_worker_process
-
-        @functools.wraps(orig)
-        def patched(*args, **kwargs):
-            rt.setup_ld_preload_env()
-            return orig(*args, **kwargs)
-
-        me.WorkerProc.make_worker_process = staticmethod(patched)
-
-    # EngineCore proc manager.
-    from vllm.v1.engine import utils as eu
-
-    orig_init = eu.CoreEngineProcManager.__init__
-
-    @functools.wraps(orig_init)
-    def patched_init(self, *args, **kwargs):
-        rt.setup_ld_preload_env()
-        return orig_init(self, *args, **kwargs)
-
-    eu.CoreEngineProcManager.__init__ = patched_init
-
-
-# ---------------------------------------------------------------------------
-# DeepEP buffer kwargs: use_fabric=True, num_nvl_bytes=0 on any foundry mode.
-# ---------------------------------------------------------------------------
-
-
-def _patch_deepep() -> None:
+    if not _keeps_layout("kv_cache", reason):
+        return False
+    rt.premap("kv_cache", ranges, end, nbytes)
+    log.info(
+        "[foundry] LOAD: KV cache budget %d bytes from SAVE (this start measured %s)",
+        archived,
+        "nothing (profiling skipped)" if measured is None else f"{measured} bytes",
+    )
+    from foundry.integration.vllm import graph_ops
+
+    # Build the graph templates in the background while the KV cache is set
+    # up. Not earlier: their driver memory would count in vLLM's profiling,
+    # which SAVE ran before it had any graph.
+    graph_ops.start_graph_builds()
+    return True
+
+
+def _read_memory_plan(rank_dir: Path) -> dict[str, Any] | None:
     try:
-        from vllm.distributed.device_communicators import all2all
-    except Exception:
+        return json.loads((rank_dir / MEMORY_PLAN).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _write_memory_plan(plan: dict[str, Any]) -> None:
+    (Path(require_workspace_dir()) / MEMORY_PLAN).write_text(json.dumps(plan))
+
+
+def _planned_archive() -> bool:
+    return bool(_runtime().archived()["kv_budget"].get("planned", False))
+
+
+def replay_kv_budget() -> int | None:
+    """Top of ``Worker.determine_available_memory`` (every rank, SAVE and
+    LOAD): the KV cache budget, sized from the memory plan without vLLM's
+    profiling, or None to let vLLM profile.
+
+    With a plan valid on every rank, SAVE and LOAD take the same path: no
+    profile run and no graph-memory estimate, the profile run's workspaces
+    (``prepare_profile_run``) at the same point, and the plan's budget. A SAVE
+    without one is a recording start: vLLM profiles, ``record_kv_budget``
+    writes the plan and the start captures its graphs natively. A LOAD sizes
+    memory as its SAVE did: from the plan, or by profiling (an archive saved
+    without a plan)."""
+    global _memory_plan, _memory_sizing
+    mode = get_graph_extension_mode()
+    if mode == CUDAGraphExtensionMode.NONE:
+        return None
+    rt = _runtime()
+    workspace_dir = require_workspace_dir()
+    if mode == CUDAGraphExtensionMode.LOAD:
+        if not _planned_archive():
+            _memory_sizing = "profiled"
+            return None
+        _memory_plan = _read_memory_plan(Path(workspace_dir))
+    reason = fconfig.memory_plan_refusal(_memory_plan, _identity, rt.free_device_memory())
+    if not _all_ranks_agree(reason is None):
+        if mode == CUDAGraphExtensionMode.LOAD:
+            # SAVE's KV cache needs the plan's sizes: every rank starts natively.
+            deactivate("kv_cache", reason or "another rank cannot use the memory plan")
+            return None
+        _memory_sizing = "recording"
+        log.warning(
+            "[foundry] SAVE: %s; this start profiles to record the memory plan and captures "
+            "its CUDA graphs natively. The next SAVE saves them.",
+            reason or "another rank has no usable memory plan",
+        )
+        return None
+    import torch
+
+    # What vLLM's profiling would leave: the profile run's workspaces, made at
+    # its start (prepare_profile_run), vLLM's shared workspace at its size
+    # after profiling, and an emptied allocator cache.
+    gc.collect()
+    torch.accelerator.empty_cache()
+    if _vllm_config is not None:
+        prepare_profile_run(_vllm_config)
+    # The shared workspace the profile run would have grown (vLLM locks it
+    # after capture, and the captured graphs read it).
+    rt.grow_workspaces(_memory_plan.get("workspace_bytes", []))
+    gc.collect()
+    torch.accelerator.empty_cache()
+    budget = int(_memory_plan["kv_budget"])
+    if mode == CUDAGraphExtensionMode.SAVE:
+        rt.record_layout_point("kv_cache")
+        rt.record_kv_budget({"available_bytes": budget, "planned": True})
+    elif not _place_kv_cache(_archived_kv_budget(), None):
+        return None  # native: vLLM profiles
+    _memory_sizing = "plan"
+    log.info(
+        "[foundry] %s: KV cache budget %d bytes from the memory plan, no profiling",
+        mode.value.upper(),
+        budget,
+    )
+    return budget
+
+
+def record_kv_budget(
+    measured: int, *, peak_activation: int | None = None, kv_cache_bytes: int | None = None
+) -> int:
+    """End of ``Worker.determine_available_memory`` after vLLM's profiling.
+
+    SAVE records the budget (and, in a recording start, the memory plan, then
+    starts natively). LOAD uses SAVE's budget at SAVE's addresses.
+    ``peak_activation``: vLLM's transient peak above the memory allocated so
+    far (``Worker.peak_activation_memory``; None when vLLM measured none),
+    recorded in the plan; ``kv_cache_bytes``: what vLLM will allocate for the
+    KV cache when less than the budget (``--num-gpu-blocks-override``)."""
+    global _memory_sizing
+    mode = get_graph_extension_mode()
+    if mode == CUDAGraphExtensionMode.NONE:
+        return measured
+    if mode == CUDAGraphExtensionMode.SAVE:
+        if _memory_sizing == "recording":
+            # vLLM measures no peak with an explicit --kv-cache-memory-bytes
+            # (the operator sized memory): the plan then checks the KV cache.
+            _write_memory_plan(
+                fconfig.memory_plan(
+                    identity=_identity,
+                    kv_budget=measured,
+                    peak_activation=peak_activation or 0,
+                    graph_estimate=_graph_estimate,
+                    workspace_bytes=_runtime().workspace_sizes(),
+                    kv_cache_bytes=kv_cache_bytes,
+                )
+            )
+            log.warning(
+                "[foundry] SAVE recorded the memory plan (KV cache budget %d bytes); "
+                "capturing CUDA graphs natively in this start",
+                measured,
+            )
+            deactivate("memory plan", "recording start", quiet=True)
+            return measured
+        _memory_sizing = "profiled"
+        rt = _runtime()
+        rt.record_layout_point("kv_cache")
+        rt.record_kv_budget({"available_bytes": measured, "planned": False})
+        return measured
+    archived = _archived_kv_budget()
+    return archived if _place_kv_cache(archived, measured) else measured
+
+
+# ---------------------------------------------------------------------------
+# Warmups and profiling passes
+# ---------------------------------------------------------------------------
+
+# kernel_autotune: vLLM's whole kernel_warmup, always skipped while active (it
+# allocates process-dependent workspaces; Foundry archives the CUDA modules the
+# graphs use). The others are the EXPERIMENTAL lean switches.
+_SKIPS = {
+    "kernel_autotune": None,
+    "jit": "skip_jit_warmup",
+    "capture": "skip_capture_warmup",
+}
+
+
+def skip_warmup(kind: str) -> bool:
+    if kind not in _SKIPS:
+        raise ValueError(f"[foundry] unknown warmup kind {kind!r}")
+    if not active():
+        return False
+    switch = _SKIPS[kind]
+    return switch is None or getattr(get_config().experimental, switch)
+
+
+def prepare_profile_run(vllm_config: Any) -> None:
+    """Start of vLLM's profile run (every rank, SAVE and LOAD): create what
+    vLLM's throwaway graph-memory estimate would create lazily
+    (``runtime.prepare_profiling_state``)."""
+    if not active():
         return
-    cls = getattr(all2all, "DeepEPLLAll2AllManager", None)
-    if cls is None or not hasattr(cls, "_make_all2all_kwargs"):
-        log.info("[foundry] DeepEP patch skipped (class/method not found)")
+    _runtime().prepare_profiling_state(vllm_config)
+
+
+def capture_warmup(warmup: Callable[[], Any], mode: Any = None) -> None:
+    """The eager warm-up forward before one capture of capture mode ``mode``,
+    SAVE and LOAD alike (the experimental switch skips them all). The capture
+    stream's cuBLAS workspace is made first, outside the warm-up, and the
+    first warm-up of each mode starts from an emptied allocator cache."""
+    first = mode not in _warmed_modes
+    _warmed_modes.add(mode)
+    if active():
+        _runtime().prepare_capture_stream()
+        if first:
+            _runtime().release_cached_memory()
+    if skip_warmup("capture"):
         return
+    warmup()
 
-    orig = cls._make_all2all_kwargs
 
-    @functools.wraps(orig)
-    def patched(self, *args, **kwargs):
-        out = orig(self, *args, **kwargs)
-        if isinstance(out, dict) and get_graph_extension_mode() != CUDAGraphExtensionMode.NONE:
-            if os.environ.get("FOUNDRY_DEEPEP_NVL_IPC", "0") == "1":
-                # Keep upstream's NVLink buffer (legacy cudaIpc sharing). The
-                # hook's VMM-IPC layer transports the fds via SCM_RIGHTS and
-                # maps peers at relocated VAs, which DeepEP absorbs through
-                # its buffer_ptrs_gpu device table - peer VAs are never baked
-                # into captured graphs. use_fabric stays off: fabric
-                # cuMemCreate needs IMEX, and exercising the IPC path is the
-                # point of this mode.
-                out["use_fabric"] = False
-            else:
-                # Default: force VMM-fabric buffers
-                # so the foundry cuMem hook tracks them, and disable the
-                # NVLink buffer (LL-mode uses RDMA) to avoid fabric-cuMemCreate
-                # collisions with preallocated region.
-                out["use_fabric"] = True
-                out["num_nvl_bytes"] = 0
-        return out
+def replay_graph_memory_estimate() -> int | None:
+    """Top of vLLM's graph-memory estimate. vLLM runs it only while profiling
+    (a recording start, or an engine without the memory plan's call site), on
+    SAVE and LOAD alike: None, run it."""
+    return None
 
-    cls._make_all2all_kwargs = patched
+
+def record_graph_memory_estimate(estimate: int) -> int:
+    """After vLLM's graph-memory estimate: kept for the memory plan. Returns
+    ``estimate``."""
+    global _graph_estimate
+    if active():
+        _graph_estimate = int(estimate)
+    return estimate
+
+
+def release_profiling_state(runner: Any) -> None:
+    """After vLLM's graph-memory estimate ran (whenever vLLM profiles, SAVE
+    and LOAD alike): drop the profiling block tables vLLM's teardown keeps on
+    the runner (it replaces them when it sets up the real KV cache), so the
+    estimate leaves no live tensor behind."""
+    if not active():
+        return
+    if hasattr(runner, "block_tables"):
+        del runner.block_tables
+    _runtime().release_cached_memory()
+
+
+@contextlib.contextmanager
+def profiling_capture() -> Iterator[None]:
+    """vLLM's throwaway graph-memory profile captures natively: the mode is
+    none inside, so neither capture backend archives its graphs."""
+    cfg = get_config()
+    if cfg is None or cfg.mode == CUDAGraphExtensionMode.NONE:
+        yield
+        return
+    mode = cfg.mode
+    cfg.mode = CUDAGraphExtensionMode.NONE
+    try:
+        yield
+    finally:
+        cfg.mode = mode
+
+
+# ---------------------------------------------------------------------------
+# capture_model
+#   before: workspaces at fixed offsets; LOAD starts the graph builds
+#   during: vLLM captures (SAVE) or restores (LOAD) every graph through
+#           capture_one
+#   after:  SAVE writes the manifest, kernel images, live ranges and identity,
+#           then marks the rank complete; LOAD empties the allocator cache;
+#           both stop the region
+# ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def capture_scope(
+    kind: str,
+    *,
+    vllm_config: Any,
+    device: Any,
+    metadata_builders: list,
+    profile_only: bool = False,
+    model_state: Any = None,
+) -> Iterator[None]:
+    mode = get_graph_extension_mode()
+    if mode == CUDAGraphExtensionMode.NONE:
+        yield
+        return
+    if kind != "decoder":
+        raise ValueError(f"[foundry] capture scope {kind!r} is not persisted (API 1.0: decoder)")
+    _warmed_modes.clear()
+    # SAVE only: a LOAD's archive comes from a SAVE that passed this check,
+    # and its graph builds already run.
+    if (
+        mode == CUDAGraphExtensionMode.SAVE
+        and model_state is not None
+        and not _continue_on_every_rank(
+            "model state",
+            support.model_state_unsupported_reason(model_state),
+            "another rank of this engine cannot persist its CUDA graphs",
+        )
+    ):
+        # Nothing captured yet: vLLM captures natively, outside the region.
+        yield
+        return
+    rt = _runtime()
+    if mode == CUDAGraphExtensionMode.SAVE:
+        rt.record_layout_point("capture")
+    else:
+        reason = rt.layout_mismatch("capture")
+        if reason is not None:
+            # The KV cache is already at SAVE's addresses; the graphs would
+            # read the wrong memory. Not recoverable in this process.
+            raise RuntimeError(f"[foundry] LOAD cannot restore the CUDA graphs: {reason}")
+    import torch
+
+    from foundry import ops as fops
+    from foundry.integration.vllm import graph_ops
+
+    rt.prepare_graph_capture(
+        metadata_builders=metadata_builders, device=device, vllm_config=vllm_config
+    )
+    if mode == CUDAGraphExtensionMode.LOAD:
+        graph_ops.start_graph_builds()
+    started = time.perf_counter()
+    try:
+        yield
+    except BaseException:
+        # Leave no region active behind an error (the process is failing).
+        fops.stop_allocation_region()
+        raise
+    workspace_dir = require_workspace_dir()
+    if mode == CUDAGraphExtensionMode.SAVE and not profile_only:
+        graph_ops.save_graph_manifest(workspace_dir)
+        graph_ops.pack_fatbins(workspace_dir)
+    elif mode == CUDAGraphExtensionMode.LOAD:
+        # Restored graphs were rebuilt at the driver level; the caching
+        # allocator does not know which of its free segments they still
+        # reference. Return those segments before inference.
+        torch.accelerator.empty_cache()
+    # Only memory referenced by captured graphs needs Foundry's region.
+    fops.stop_allocation_region()
+    if mode == CUDAGraphExtensionMode.SAVE and not profile_only:
+        # After stopping the region, so the watermark covers only the graphs.
+        rt.write_archive(workspace_dir, _identity, time.perf_counter() - started)
+    elif mode == CUDAGraphExtensionMode.LOAD:
+        final = int(rt.archived_layout()["final_alloc_offset"])
+        if rt.alloc_offset() == final:
+            log.info(
+                "[foundry] LOAD layout matches SAVE at %s and the end", ", ".join(LAYOUT_POINTS)
+            )
+        else:
+            log.warning(
+                "[foundry] LOAD ended its graph restore at region offset %#x, SAVE at %#x",
+                rt.alloc_offset(),
+                final,
+            )
+    log.info(
+        "[foundry TIMING] capture_model (%s): %.3f s", mode.value, time.perf_counter() - started
+    )
+
+
+def lock_workspace_after_capture() -> bool:
+    # Native capture sizes vLLM's workspace with the profile run and the
+    # captures, then locks it. SAVE and LOAD size it alike: from the memory
+    # plan (runtime.grow_workspaces, the MoE permute scratch in
+    # prepare_profile_run) or by vLLM's profiling. LOAD keeps it locked too:
+    # restored graphs read the workspace and the scratch at their SAVE
+    # addresses, so a later growth would move them under the graphs; locked,
+    # a gap in the sizing fails loudly instead.
+    if get_graph_extension_mode() != CUDAGraphExtensionMode.LOAD:
+        return True
+    return _memory_sizing is not None
+
+
+# ---------------------------------------------------------------------------
+# Capture backends
+# ---------------------------------------------------------------------------
+
+
+def capture_one(desc: Any, forward: Callable[[], Any], *, pool: Any):
+    if not active():
+        return None
+    from foundry.integration.vllm import graph_ops
+
+    if desc.num_ubatches > 1:
+        raise RuntimeError(f"[foundry] microbatched (DBO) graphs are not archived: {desc}")
+    key = graph_ops.graph_identifier_of(desc)
+    if key in _full_graph_keys and _full_graph_keys[key] != desc:
+        raise RuntimeError(
+            f"[foundry] two capture descriptors map to one archived graph: "
+            f"{_full_graph_keys[key]} and {desc}"
+        )
+    _full_graph_keys[key] = desc
+    # LOAD returns the output buffer restored from the archive; SAVE the one
+    # the captured forward filled.
+    return graph_ops.capture_or_load_graph(key, forward, desc.cg_mode, pool)
+
+
+def nccl_all_reduce_in_capture(in_tensor: Any) -> None:
+    """Interim: a pynccl all-reduce inside a FULL graph SAVE raises: a
+    restored graph cannot replay a captured NCCL kernel (it reads work
+    descriptors that only its capture fills). Elsewhere (warmups, Foundry
+    inactive) it is vLLM's call."""
+    if not active():
+        return
+    import torch
+
+    from foundry.integration.vllm import runtime as rt
+
+    if torch.cuda.is_current_stream_capturing() and rt.is_capture_active():
+        raise RuntimeError(
+            f"[foundry] an all-reduce of {in_tensor.numel() * in_tensor.element_size()} "
+            "bytes fell through to NCCL inside a FULL CUDA graph, which cannot be "
+            "restored; lower the largest CUDA graph size so FlashInfer all-reduce "
+            "covers it, or start this model without Foundry"
+        )
+
+
+def log_init_summary() -> None:
+    mode = get_graph_extension_mode()
+    if mode == CUDAGraphExtensionMode.NONE:
+        return
+    from foundry.integration.vllm import runtime as rt
+
+    state = rt.get_state()
+    if state is None:
+        return
+    if mode == CUDAGraphExtensionMode.SAVE:
+        done = f"{state.capture_index} graphs saved"
+    else:
+        done = f"{len(state.loaded_graphs)} graphs restored"
+    if _memory_sizing is not None:
+        done += f", memory {_memory_sizing}"
+    log.info(
+        "[foundry] init summary: %s, %s (%s)",
+        mode.value,
+        done,
+        get_config().workspace_dir,
+    )

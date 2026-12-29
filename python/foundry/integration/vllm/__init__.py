@@ -1,26 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the Foundry project
-"""vLLM integration for foundry.
+"""Foundry CUDA graph persistence for vLLM's V2 model runner (MRV2).
 
-Public API consumed by ``vllm/compilation/foundry_shim.py``:
-
-- :class:`CUDAGraphExtensionMode` — mode enum (``NONE``/``SAVE``/``LOAD``).
-- :func:`get_graph_extension_mode` — current mode (``NONE`` if not configured).
-- :func:`install_hooks` — entry point invoked from ``CompilationConfig.__post_init__``
-  when ``graph_extension_config_path`` is set. Loads the TOML and installs
-  every runtime monkey-patch.
-
-See ``foundry/docs/vllm/`` for the full architecture.
+``api`` is the versioned surface vLLM calls; ``plugin`` activates it on a plain
+``vllm serve`` through the ``vllm.general_plugins`` entry point
+(``FOUNDRY_VLLM_CONFIG``); ``patches`` holds the interim stand-ins for the vLLM
+hooks that do not exist yet. See docs/vllm/overview.md.
 """
 
-from foundry.integration.vllm.config import (
-    CUDAGraphExtensionMode,
-    get_graph_extension_mode,
+from foundry.integration.vllm.api import (
+    CONFIG_ENV,
+    INTEGRATION_API_VERSION,
+    MODE_ENV,
+    Unsupported,
 )
-from foundry.integration.vllm.hooks import install_hooks
 
-__all__ = [
-    "CUDAGraphExtensionMode",
-    "get_graph_extension_mode",
-    "install_hooks",
-]
+__all__ = ["CONFIG_ENV", "INTEGRATION_API_VERSION", "MODE_ENV", "Unsupported"]

@@ -82,7 +82,7 @@ Foundry ships engine integrations under `python/foundry/integration/`. Per-engin
 | Engine | Single GPU | DP | TP | EP |
 |---|:---:|:---:|:---:|:---:|
 | SGLang | ✅ | ✅ | ✅ | ✅ |
-| vLLM | ✅ | ✅ | 🚧 | ✅ |
+| vLLM (V2 runner, experimental) | 🚧 | 🚧 | ✅ | 🚧 |
 | TensorRT-LLM | 🚧 | 🚧 | 🚧 | 🚧 |
 
 ✅ validated end-to-end (SAVE → LOAD → query) &nbsp;·&nbsp; 🚧 not yet
@@ -92,6 +92,12 @@ SGLang EP covers DeepEP low-latency (NVSHMEM) and DeepEP v2 (NCCL symmetric
 windows). Every SGLang configuration is validated with the full decode-graph set
 (batch sizes 1..256) for restore time, per-token latency and greedy-output
 equality against unmodified SGLang; see [`docs/sglang/validated-configs.md`](docs/sglang/validated-configs.md).
+
+The vLLM integration targets vLLM's V2 model runner on stock vLLM 0.34.x (a
+`vllm.general_plugins` entry point; the V1-runner integration that needed a vLLM
+fork is gone). It is experimental: validated with 1 GPU, TP2 and TP4
+(Qwen3-30B-A3B, FULL decode graphs); see [`docs/vllm/overview.md`](docs/vllm/overview.md)
+for the numbers and what falls back to a native start.
 
 The SGLang adapter is part of upstream SGLang ([sgl-project/sglang#42254](https://github.com/sgl-project/sglang/pull/42254)): SGLang declares Foundry as an optional dependency (`sglang[foundry]`) and calls it through its in-tree adapter when `--cuda-graph-persistence` is set. No fork is needed. See the [SGLang recipe](recipe/sglang/README.md) for the supported versions.
 
@@ -178,8 +184,9 @@ directly. For SGLang, install `sglang[foundry]` (from source on `main` for break
 `--cuda-graph-persistence save` once, then `--cuda-graph-persistence load`;
 the archive goes under `SGLANG_CACHE_DIR` unless a Foundry TOML names one;
 ready-to-run scripts per model and topology are in the
-[SGLang recipe](recipe/sglang/README.md). For vLLM, see the
-[vLLM recipe](recipe/vllm/README.md).
+[SGLang recipe](recipe/sglang/README.md). For vLLM, point `FOUNDRY_VLLM_CONFIG`
+at a Foundry TOML and start `vllm serve` with `FOUNDRY_VLLM_MODE=save`, then
+`load`; see the [vLLM recipe](recipe/vllm/README.md).
 
 ## Testing
 

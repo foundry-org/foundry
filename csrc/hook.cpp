@@ -306,7 +306,12 @@ static void vmm_ipc_invalidate_export(CUdeviceptr dptr);
 // allocations replayed into it are pointer bumps (metadata.handle == 0,
 // from_preallocation == true). The span is backed by segments, each with its
 // own allocation handle: one for preallocate_region, one per live range for
-// preallocate_ranges, plus any hole prealloc_ensure_mapped fills on demand.
+// preallocate_ranges / extend_preallocation, plus any hole
+// prealloc_ensure_mapped fills on demand. A hole holds memory SAVE freed
+// before its end (a temporary), so freeing the allocation that filled it
+// releases it again (prealloc_release_on_demand), as SAVE did; premapped
+// segments stay mapped until free_preallocated_region, because restored
+// graphs may still reference them after the caching allocator let go.
 // The list is process-global because the VMM-IPC export path runs on other
 // threads and exports a carve through its segment's handle; it is kept sorted
 // by base and non-overlapping.
@@ -314,6 +319,7 @@ struct PreallocSegment {
   CUdeviceptr base;
   size_t size;
   CUmemGenericAllocationHandle handle;
+  bool on_demand;
 };
 static std::mutex g_prealloc_mutex;
 static std::vector<PreallocSegment> g_prealloc_segs;
@@ -518,7 +524,7 @@ static bool prealloc_ensure_mapped(CUdeviceptr addr, size_t size, CUdevice devic
               (unsigned long long)hole.first, hole.second, (int)r);
       return false;
     }
-    PreallocSegment seg{hole.first, hole.second, handle};
+    PreallocSegment seg{hole.first, hole.second, handle, true};
     g_prealloc_segs.insert(std::upper_bound(g_prealloc_segs.begin(), g_prealloc_segs.end(), seg,
                                             [](const PreallocSegment& a, const PreallocSegment& b) {
                                               return a.base < b.base;
@@ -530,6 +536,31 @@ static bool prealloc_ensure_mapped(CUdeviceptr addr, size_t size, CUdevice devic
             hole.second >> 20, (unsigned long long)hole.first);
   }
   return true;
+}
+
+// An allocation carved from the span was freed: release the holes that were
+// mapped on demand inside it (SAVE released that memory at the same point).
+// Segments mapped ahead of time stay. Returns the bytes released.
+static size_t prealloc_release_on_demand(CUdeviceptr ptr, size_t size) {
+  std::vector<PreallocSegment> released;
+  {
+    std::lock_guard<std::mutex> lock(g_prealloc_mutex);
+    auto it = g_prealloc_segs.begin();
+    while (it != g_prealloc_segs.end()) {
+      if (it->on_demand && it->base >= ptr && it->base + it->size <= ptr + size) {
+        released.push_back(*it);
+        it = g_prealloc_segs.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  size_t bytes = 0;
+  for (const auto& seg : released) {
+    vmm_release_mapping(seg.base, seg.size, seg.handle);
+    bytes += seg.size;
+  }
+  return bytes;
 }
 
 static uint64_t compute_hash(const std::vector<uint8_t>& data) {
@@ -2944,14 +2975,17 @@ CUresult cuMemFree_v2(CUdeviceptr dptr) {
       });
 
   if (found) {
-    // For preallocated memory, we just remove tracking but don't actually free
-    // The memory will be freed when free_preallocated_region() is called
+    // Memory carved from the preallocated span stays mapped until
+    // free_preallocated_region(), except holes mapped on demand for this
+    // allocation (see PreallocSegment).
     if (!metadata.from_preallocation) {
       typedef CUresult (*cuMemAddressFree_t)(CUdeviceptr, size_t);
       auto mem_addr_free_func = (cuMemAddressFree_t)CUDA_DRIVER_CALL(cuda_driver_entry_table,
                                                                      CUDA_ENTRY_cuMemAddressFree);
       vmm_release_mapping(metadata.ptr, metadata.size, metadata.handle);
       mem_addr_free_func(metadata.ptr, metadata.size);
+    } else {
+      prealloc_release_on_demand(metadata.ptr, metadata.size);
     }
 
     vmm_ipc_invalidate_export(dptr);
@@ -4215,9 +4249,12 @@ static bool prealloc_prepare(const char* who, CUdevice* device, size_t* granular
 // [start, end). All-or-nothing: a failed segment rolls back the ones mapped
 // before it (nothing has been handed out yet, so no fence is needed). The
 // cursor is not advanced; allocations consume the span as they land in it.
+// With `append`, the segments join the existing span instead of replacing it
+// and the span grows to `end`; they must not overlap a segment already mapped.
 static bool prealloc_install(const char* who,
                              const std::vector<std::pair<CUdeviceptr, size_t>>& segs,
-                             CUdeviceptr start, CUdeviceptr end, CUdevice device) {
+                             CUdeviceptr start, CUdeviceptr end, CUdevice device,
+                             bool append = false) {
   typedef CUresult (*cuMemUnmap_t)(CUdeviceptr, size_t);
   typedef CUresult (*cuMemRelease_t)(CUmemGenericAllocationHandle);
   auto mem_unmap = (cuMemUnmap_t)CUDA_DRIVER_CALL(cuda_driver_entry_table, CUDA_ENTRY_cuMemUnmap);
@@ -4240,12 +4277,22 @@ static bool prealloc_install(const char* who,
       }
       return false;
     }
-    mapped.push_back({sg.first, sg.second, handle});
+    mapped.push_back({sg.first, sg.second, handle, false});
     mapped_bytes += sg.second;
   }
   {
     std::lock_guard<std::mutex> lock(g_prealloc_mutex);
-    g_prealloc_segs = std::move(mapped);
+    if (append) {
+      g_prealloc_segs.insert(g_prealloc_segs.end(), mapped.begin(), mapped.end());
+      std::sort(g_prealloc_segs.begin(), g_prealloc_segs.end(),
+                [](const PreallocSegment& a, const PreallocSegment& b) { return a.base < b.base; });
+    } else {
+      g_prealloc_segs = std::move(mapped);
+    }
+  }
+  if (append) {
+    start = std::min<CUdeviceptr>(start, tls_storage.preallocated_start_addr);
+    end = std::max<CUdeviceptr>(end, tls_storage.preallocated_end_addr);
   }
   tls_storage.preallocated_start_addr = start;
   tls_storage.preallocated_end_addr = end;
@@ -4277,28 +4324,28 @@ bool preallocate_region(size_t size) {
                           start + aligned_size, device);
 }
 
-bool preallocate_ranges(const std::vector<std::pair<size_t, size_t>>& ranges, size_t end_offset) {
-  CUdevice device;
-  size_t granularity;
-  if (!prealloc_prepare("preallocate_ranges", &device, &granularity)) {
-    return false;
-  }
+// The segments that back `ranges` (offsets relative to the region base)
+// inside [cursor, end_offset): clipped, rounded out to the granularity, and
+// merged where they touch. False when end_offset is outside [cursor, region end).
+static bool prealloc_range_segments(const char* who,
+                                    const std::vector<std::pair<size_t, size_t>>& ranges,
+                                    size_t end_offset, size_t granularity, CUdeviceptr* out_start,
+                                    CUdeviceptr* out_end,
+                                    std::vector<std::pair<CUdeviceptr, size_t>>* out_segs) {
   const CUdeviceptr region_base = (CUdeviceptr)tls_storage.region.base;
   const CUdeviceptr region_end = region_base + tls_storage.region.size;
   const CUdeviceptr start = align_to(tls_storage.current_alloc_base_addr, kAllocAlignment);
   const CUdeviceptr end = region_base + end_offset;
   if (end > region_end || end < start) {
-    fprintf(stderr,
-            "[HOOK] ERROR: preallocate_ranges: end offset %zu is outside [cursor, region end)\n",
+    fprintf(stderr, "[HOOK] ERROR: %s: end offset %zu is outside [cursor, region end)\n", who,
             end_offset);
     return false;
   }
 
-  // Clip the ranges to [start, end), round them out to the granularity and
-  // merge the ones that touch.
   std::vector<std::pair<size_t, size_t>> sorted(ranges);
   std::sort(sorted.begin(), sorted.end());
-  std::vector<std::pair<CUdeviceptr, size_t>> segs;
+  std::vector<std::pair<CUdeviceptr, size_t>>& segs = *out_segs;
+  segs.clear();
   for (const auto& r : sorted) {
     CUdeviceptr a = region_base + (r.first / granularity) * granularity;
     CUdeviceptr b = region_base + align_to(r.first + r.second, granularity);
@@ -4314,7 +4361,55 @@ bool preallocate_ranges(const std::vector<std::pair<size_t, size_t>>& ranges, si
       segs.emplace_back(a, (size_t)(b - a));
     }
   }
+  *out_start = start;
+  *out_end = end;
+  return true;
+}
+
+bool preallocate_ranges(const std::vector<std::pair<size_t, size_t>>& ranges, size_t end_offset) {
+  CUdevice device;
+  size_t granularity;
+  if (!prealloc_prepare("preallocate_ranges", &device, &granularity)) {
+    return false;
+  }
+  CUdeviceptr start = 0;
+  CUdeviceptr end = 0;
+  std::vector<std::pair<CUdeviceptr, size_t>> segs;
+  if (!prealloc_range_segments("preallocate_ranges", ranges, end_offset, granularity, &start, &end,
+                               &segs)) {
+    return false;
+  }
   return prealloc_install("preallocate_ranges", segs, start, end, device);
+}
+
+bool extend_preallocation(const std::vector<std::pair<size_t, size_t>>& ranges, size_t end_offset) {
+  if (!tls_storage.has_preallocation) {
+    return preallocate_ranges(ranges, end_offset);
+  }
+  const CUdevice device = tls_storage.cached_device;
+  const size_t granularity = tls_storage.cached_granularity;
+  CUdeviceptr start = 0;
+  CUdeviceptr end = 0;
+  std::vector<std::pair<CUdeviceptr, size_t>> segs;
+  if (!prealloc_range_segments("extend_preallocation", ranges, end_offset, granularity, &start,
+                               &end, &segs)) {
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_prealloc_mutex);
+    for (const auto& sg : segs) {
+      for (const auto& seg : g_prealloc_segs) {
+        if (sg.first < seg.base + seg.size && seg.base < sg.first + sg.second) {
+          fprintf(stderr,
+                  "[HOOK] ERROR: extend_preallocation: 0x%llx size=%zu overlaps the mapped "
+                  "segment 0x%llx size=%zu\n",
+                  (unsigned long long)sg.first, sg.second, (unsigned long long)seg.base, seg.size);
+          return false;
+        }
+      }
+    }
+  }
+  return prealloc_install("extend_preallocation", segs, start, end, device, /*append=*/true);
 }
 
 void free_preallocated_region() {

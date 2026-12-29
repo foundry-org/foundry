@@ -1,10 +1,35 @@
-# Foundry 0.1.0
+# Foundry 0.2.0 (unreleased)
+
+## Highlights
+
+- **vLLM V2-runner integration (experimental, integration API 1.0).** CUDA graph
+  persistence for vLLM's V2 model runner on stock vLLM 0.34.x through a
+  `vllm.general_plugins` entry point (`FOUNDRY_VLLM_CONFIG`,
+  `FOUNDRY_VLLM_MODE=save|load`), FULL graphs; source-pinned interim patches
+  stand in for the vLLM hooks until they exist. SAVE and LOAD size memory from
+  a plan that the first SAVE of an engine measures, without vLLM's profiling.
+  See `docs/vllm/overview.md`.
+
+## Breaking
+
+- **The vLLM V1-runner integration is removed.** `foundry.integration.vllm`
+  (`install_hooks`, `CUDAGraphExtensionMode`, `get_graph_extension_mode`), its
+  docs under `docs/vllm/` and the recipes under `recipe/vllm/` are gone. It ran
+  vLLM's V1 model runner through the foundry-org/vllm fork, whose shim imports
+  `install_hooks`; upstream vLLM deleted the V1 runner
+  ([vllm-project/vllm#63373](https://github.com/vllm-project/vllm/pull/63373)).
+  Stay on foundry-core 0.1.x with that fork (vLLM 0.21). The SGLang
+  integration is unchanged.
+
+## Previous Releases
+
+## Foundry 0.1.0
 
 First release of the 0.1 line. Against 0.1.0rc5: one wheel for every CPython and
 every torch >= 2.14, exact RNG on LOAD, FlashInfer tactics without tuning under
 persistence, and persisted breakable prefill graphs (SGLang integration API 2.6).
 
-## Highlights
+### Highlights
 
 - **One wheel per CUDA major.** `foundry.ops` is built on the LibTorch Stable
   ABI (target torch 2.14) and registers torch custom ops instead of a pybind11
@@ -37,7 +62,7 @@ persistence, and persisted breakable prefill graphs (SGLang integration API 2.6)
   recipe sections for prefill graphs and unified memory; the SGLang docs are
   rewritten against the current code.
 
-## Validation
+### Validation
 
 2x H100 (driver 580.126.20, torch 2.14.1 / cu130, FlashInfer 0.7.5.post1),
 2026-12-02 to 2026-12-04:
@@ -53,7 +78,7 @@ persistence, and persisted breakable prefill graphs (SGLang integration API 2.6)
   EP2, with MTP, with breakable prefill and with unified memory.
 - Start-up times: see the Performance table in `README.md`.
 
-## Upgrading
+### Upgrading
 
 - **Save again.** Archives written by a release candidate must be saved again with
   0.1.0.
@@ -67,8 +92,6 @@ persistence, and persisted breakable prefill graphs (SGLang integration API 2.6)
 - `warmup_state.json` no longer carries FlashInfer tactics. When moving an
   archive to another machine, move `SGLANG_CACHE_DIR` with it.
 - `scratch_space_size` in the Foundry TOML is ignored (logged).
-
-## Previous Releases
 
 ## Foundry 0.1.0rc5
 

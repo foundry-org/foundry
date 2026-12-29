@@ -35,14 +35,22 @@ PUBLIC_MODULES = [
     "foundry.integration.sglang.pins",
     "foundry.integration.sglang.preflight",
     "foundry.integration.sglang.runtime",
-]
-
-# vLLM integration: imports vllm at module import, so tested only when vllm is installed.
-VLLM_MODULES = [
+    # vLLM integration modules that do not import vllm at module top
     "foundry.integration.vllm",
+    "foundry.integration.vllm.api",
     "foundry.integration.vllm.config",
     "foundry.integration.vllm.hooks",
+    "foundry.integration.vllm.identity",
+    "foundry.integration.vllm.patches",
+    "foundry.integration.vllm.plugin",
     "foundry.integration.vllm.runtime",
+    "foundry.integration.vllm.support",
+    "foundry_vllm_plugin",
+]
+
+# vLLM integration modules that import vllm at module import: tested only when vllm is installed.
+VLLM_MODULES = [
+    "foundry.integration.vllm.capture_hook",
     "foundry.integration.vllm.graph_ops",
 ]
 
@@ -94,7 +102,6 @@ def test_cudagraph_reexport_uses_python_wrapper():
 
 
 def test_vllm_integration_public_api():
-    pytest.importorskip("vllm")
     mod = importlib.import_module("foundry.integration.vllm")
-    for name in ("install_hooks", "CUDAGraphExtensionMode", "get_graph_extension_mode"):
+    for name in ("INTEGRATION_API_VERSION", "Unsupported", "CONFIG_ENV", "MODE_ENV"):
         assert hasattr(mod, name), f"foundry.integration.vllm.{name} not exported"

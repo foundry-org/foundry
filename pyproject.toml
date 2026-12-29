@@ -41,7 +41,13 @@ dev = [
     "pytest",
 ]
 
+# vLLM loads general plugins in every process; foundry_vllm_plugin does nothing
+# unless FOUNDRY_VLLM_CONFIG names a Foundry TOML (docs/vllm/overview.md).
+[project.entry-points."vllm.general_plugins"]
+foundry = "foundry_vllm_plugin:register"
+
 [tool.setuptools]
+py-modules = ["foundry_vllm_plugin"]
 packages = [
     "foundry",
     "foundry.integration",
