@@ -149,19 +149,13 @@ def capture_or_load_graph(
 
     if mode == CUDAGraphExtensionMode.SAVE:
         graph = FoundryCUDAGraph()
-        # torch's capture state is not visible for Foundry's driver-level
-        # capture, so mark it for the code that asks (is_capture_active).
-        rt.set_capture_active(True)
-        try:
-            # Foundry's fixed capture stream: LOAD rebuilds the templates on the
-            # same process-local stream.
-            with foundry_graph_ctx(graph, pool=graph_pool):
-                output = runnable()
-                # Join the offloader's copy stream inside the capture (a no-op
-                # without CPU offloading).
-                get_offloader().join_after_forward()
-        finally:
-            rt.set_capture_active(False)
+        # Foundry's fixed capture stream: LOAD rebuilds the templates on the
+        # same process-local stream.
+        with rt.capture_active(), foundry_graph_ctx(graph, pool=graph_pool):
+            output = runnable()
+            # Join the offloader's copy stream inside the capture (a no-op
+            # without CPU offloading).
+            get_offloader().join_after_forward()
         # The filename encodes everything LOAD needs; the JSON body is for
         # debugging only.
         filename = build_graph_filename(state.capture_index, runtime_mode, batch_descriptor, None)

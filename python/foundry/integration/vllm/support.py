@@ -22,7 +22,7 @@ import hashlib
 import importlib
 import inspect
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
 # The release series the interim patches are written for. Any release of the
@@ -114,6 +114,10 @@ PATCHED_SOURCES: dict[str, str] = {
     "vllm.v1.attention.backends.flashinfer:FlashInferMetadataBuilder._get_workspace_buffer": (
         "5b664c14514556a77cc2eb41d018378e59e62780c33a15bfe71a4f68cb9aed7e"
     ),
+    # runtime.prepare_profiling_state: the sparse-MLA workspace.
+    "vllm.v1.attention.backends.mla.flashinfer_mla_sparse:_get_workspace_buffer": (
+        "c17379650877b03909f1af4a27ced609c51d7c182da9b4314b86eb38435b7eda"
+    ),
     # runtime.prepare_profiling_state creates vLLM's FlashInfer all-reduce
     # workspace at the start of the profile run, as its first all-reduce would.
     (
@@ -188,6 +192,17 @@ CAPTURE_HOOK_SOURCES: dict[str, str] = {
 
 # all2all backends whose buffers Foundry does not yet keep at fixed addresses.
 UNSUPPORTED_ALL2ALL = frozenset({"deepep_low_latency", "deepep_high_throughput", "nixl_ep"})
+
+# Quantization methods (as vLLM resolves them, and their older names) that run
+# Marlin kernels. Marlin's lock buffer is created by the first call on each
+# stream, which only a warm-up makes before vLLM locks its workspace.
+MARLIN_QUANTIZATION = frozenset(
+    {"auto_gptq", "gptq", "gptq_marlin", "auto_awq", "awq", "awq_marlin"}
+)
+
+# Attention backends that need vLLM's warm-up forward: KIMI_K3_KV_BALANCED_MLA
+# raises when a decode shape first runs inside a capture.
+WARMUP_ATTENTION_BACKENDS = frozenset({"KIMI_K3_KV_BALANCED_MLA"})
 
 HOOK_LIBRARY = "libcuda_hook.so"
 
@@ -278,6 +293,50 @@ def model_state_unsupported_reason(model_state: Any, base: type | None = None) -
             f"the model state {cls.__module__}.{cls.__qualname__} captures CUDA graphs of its "
             "own (capture_inner_cudagraphs), which are not persisted yet"
         )
+    return None
+
+
+def _marlin_kernel(module: Any) -> str | None:
+    """The Marlin kernel class ``module`` runs, or None. vLLM keeps the kernel
+    it selected on the layer's quantization method (or scheme), MoE experts
+    below a modular kernel; a fallback wrapper counts with both its halves."""
+    seen: set[int] = set()
+    pending = [
+        value
+        for name in ("quant_method", "scheme", "kernel", "moe_kernel")
+        if (value := getattr(module, name, None)) is not None
+    ]
+    while pending:
+        obj = pending.pop()
+        cls = type(obj)
+        if id(obj) in seen or not cls.__module__.startswith("vllm.model"):
+            continue
+        seen.add(id(obj))
+        if any("Marlin" in base.__name__ for base in cls.__mro__):
+            return cls.__qualname__
+        pending += list(getattr(obj, "__dict__", {}).values())
+    return None
+
+
+def model_unsupported_reason(model: Any, backends: Collection[str] = ()) -> str | None:
+    """After the model load: why the kernels vLLM selected for ``model`` need a
+    warm-up, or None. ``backends``: the attention backends its layers use.
+
+    vLLM often selects Marlin only while it builds the model (compressed-tensors
+    W4A16, or an FP8 or FP4 layer no other kernel serves), so the configuration
+    check (``MARLIN_QUANTIZATION``) cannot see it."""
+    unsupported = WARMUP_ATTENTION_BACKENDS.intersection(backends)
+    if unsupported:
+        return (
+            f"attention backend {min(unsupported)} needs vLLM's warm-up forward, which "
+            "SAVE and LOAD skip"
+        )
+    for name, module in model.named_modules():
+        kernel = _marlin_kernel(module)
+        if kernel is not None:
+            return (
+                f"{name} runs a Marlin kernel ({kernel}), whose lock buffer only a warm-up creates"
+            )
     return None
 
 
@@ -382,6 +441,10 @@ def _config_unsupported_reason(
 
     if model.enforce_eager:
         return "enforce_eager captures no CUDA graphs", True
+    if model.quantization in MARLIN_QUANTIZATION:
+        return (
+            f"{model.quantization} models run Marlin kernels, which are not supported yet"
+        ), False
     mode = compilation.mode
     if int(mode) != 0:
         return (

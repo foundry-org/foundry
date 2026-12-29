@@ -142,8 +142,8 @@ def patch_kernel_warmup() -> None:
 def patch_jit_warmup() -> None:
     """Replaced by: config pin ``kernel_config.enable_jit_warmup=False`` (seam L1).
 
-    EXPERIMENTAL (lean): skips the runner's ``warmup_kernels`` pass, about six
-    eager forwards before capture."""
+    Skips the runner's ``warmup_kernels`` pass (about six eager forwards before
+    capture) on SAVE and LOAD alike (``hooks.WARMUPS``)."""
     import vllm.v1.worker.gpu_worker as gpu_worker
 
     from foundry.integration.vllm import hooks
@@ -153,7 +153,6 @@ def patch_jit_warmup() -> None:
     @functools.wraps(orig)
     def patched(*args, **kwargs):
         if hooks.skip_warmup("jit"):
-            log.info("[foundry] lean: skipped warmup_kernels")
             return None
         return orig(*args, **kwargs)
 
@@ -337,6 +336,7 @@ def patch_capture_model() -> None:
             metadata_builders=builders,
             profile_only=profile_only,
             model_state=self.model_state,
+            graph_manager=self.cudagraph_manager,
         ):
             result = orig(self, profile_only=profile_only)
             # vLLM 0.34 locks its workspace at the end of capture_model.

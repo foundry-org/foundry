@@ -9,6 +9,7 @@ processes vLLM spawns.
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import json
 import logging
@@ -56,9 +57,24 @@ _state: CUDAGraphExtensionState | None = None
 _capture_active = False
 
 
-def set_capture_active(active: bool) -> None:
+@contextlib.contextmanager
+def capture_active() -> Iterator[None]:
+    """Around one capture on SAVE. torch's capture state is not visible for
+    Foundry's driver-level capture, so mark it for the code that asks
+    (:func:`is_capture_active`).
+
+    torch.compile refuses to compile inside a capture, and SAVE runs no warm-up
+    that would have compiled before it. vLLM compiles a few functions whatever
+    its compilation mode, such as DeepSeek's grouped top-k router: inside a
+    capture, one that has no compiled code yet runs its Python ops instead. It
+    is compiled at its first call outside a capture."""
     global _capture_active
-    _capture_active = active
+    _capture_active = True
+    try:
+        with torch.compiler.set_stance("eager_on_recompile"):
+            yield
+    finally:
+        _capture_active = False
 
 
 def is_capture_active() -> bool:
@@ -323,6 +339,9 @@ def free_device_memory() -> int:
 
 
 def _preallocate_attention_workspaces(metadata_builders: list | None) -> None:
+    """FlashInfer's attention workspaces, for the attention groups that use
+    FlashInfer (also as one half of a composite backend). Another attention
+    backend reads neither buffer (394 MiB each by default): it gets none."""
     try:
         from vllm.v1.attention.backends.flashinfer import (
             FlashInferMetadataBuilder,
@@ -330,19 +349,27 @@ def _preallocate_attention_workspaces(metadata_builders: list | None) -> None:
         )
     except ImportError:
         return
+
+    def uses_flashinfer(builder: Any) -> bool:
+        return isinstance(builder, FlashInferMetadataBuilder) or any(
+            uses_flashinfer(b) for b in getattr(builder, "_builders", ())
+        )
+
+    builders = [b for b in metadata_builders or () if uses_flashinfer(b)]
+    if not builders:
+        return
     _get_trtllm_workspace_buffer()
-    for b in metadata_builders or ():
-        if isinstance(b, FlashInferMetadataBuilder):
-            b._get_workspace_buffer()
+    for b in builders:
+        b._get_workspace_buffer()
 
 
 def _preallocate_flashinfer_allreduce_workspace(vllm_config: Any) -> None:
     """Create FlashInfer's fused all-reduce workspace before graph capture.
 
     Models such as DeepSeek V3.2 / GLM-5 call the fused all-reduce + RMSNorm,
-    which creates its workspace on first use. A lean SAVE skips the warmup
-    forward, so the first use would be inside the capture, and LOAD runs no
-    forward at all. Calling the same function here, at the same point on SAVE
+    which creates its workspace on first use. SAVE runs no warm-up forward, so
+    the first use would be inside the capture, and LOAD runs no forward at
+    all. Calling the same function here, at the same point on SAVE
     and LOAD, creates the identical (cached) workspace in the same allocation
     sequence. Its kernels read peer buffers through a device table this process
     fills, so a restored graph uses this process's peer mappings.
@@ -400,9 +427,9 @@ def _eager_deep_gemm_init() -> None:
 
     Its first call imports DeepGEMM and enables PDL, which calls
     ``cudaFree(nullptr)``: inside a capture that is
-    cudaErrorStreamCaptureUnsupported and invalidates the capture. A SAVE
-    without the capture warm-up (experimental ``skip_capture_warmup``) makes
-    its first DeepGEMM call inside the first capture (block-FP8 MoE, e.g.
+    cudaErrorStreamCaptureUnsupported and invalidates the capture. SAVE and
+    LOAD run no capture warm-up, so the first DeepGEMM call would be inside the
+    first capture (block-FP8 MoE, e.g.
     Qwen3-30B-A3B-FP8 with DeepEP low latency). A no-op where DeepGEMM is
     off, absent or already initialized."""
     try:
@@ -414,12 +441,60 @@ def _eager_deep_gemm_init() -> None:
         log.debug("[foundry] DeepGEMM eager init skipped: %s", e)
 
 
-def _uses_flashinfer_attention(vllm_config: Any) -> bool:
-    for layer in vllm_config.compilation_config.static_forward_context.values():
-        backend = getattr(layer, "attn_backend", None)
-        if backend is not None and backend.get_name() == "FLASHINFER":
-            return True
-    return False
+def attention_backend_names(vllm_config: Any) -> set[str]:
+    """The attention backends the model's layers selected; a composite backend
+    counts as itself and both of its halves."""
+    names = set()
+    pending = [
+        getattr(layer, "attn_backend", None)
+        for layer in vllm_config.compilation_config.static_forward_context.values()
+    ]
+    while pending:
+        backend = pending.pop()
+        if backend is None:
+            continue
+        names.add(backend.get_name())
+        pending += [
+            getattr(backend, half, None) for half in ("general_backend_cls", "causal_backend_cls")
+        ]
+    return names
+
+
+def _uses_flashinfer_gdn_prefill(vllm_config: Any) -> bool:
+    """Whether a Gated DeltaNet layer runs FlashInfer's prefill kernel (vLLM
+    keeps the choice on the layer or on its ``chunk_gated_delta_rule``)."""
+    return any(
+        getattr(owner, "gdn_prefill_backend", None) == "flashinfer"
+        for layer in vllm_config.compilation_config.static_forward_context.values()
+        for owner in (layer, getattr(layer, "chunk_gated_delta_rule", None))
+    )
+
+
+def _preallocate_gdn_prefill_tensormaps(vllm_config: Any) -> None:
+    """FlashInfer's process-wide tensor-map buffer of its GDN prefill kernel
+    (``gdn_prefill_tensormaps``: 128 bytes per SM), as the kernel's first call
+    makes it. Without a warm-up that call is an eager step of SAVE's first
+    breakable capture, which LOAD never runs.
+
+    SM90 and SM120 only: the SM100 kernel allocates per call. The
+    context-parallel kernels (few sequences) keep buffers sized by the batch;
+    they are not made here, and a SAVE that creates one inside a capture writes
+    no archive (``breakable_ops.leftover_reason``)."""
+    if not _uses_flashinfer_gdn_prefill(vllm_config):
+        return
+    from flashinfer.utils import _get_cache_buf, get_compute_capability, get_device_sm_count
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if get_compute_capability(device)[0] in (9, 12):
+        _get_cache_buf("gdn_prefill_tensormaps", get_device_sm_count(device) * 128, device)
+
+
+# FlashInfer sparse-MLA backends: they share one workspace that the first
+# forward of each layer creates (``_prepare_mqa_kernel``) unless decode context
+# parallelism sized it when the metadata builder was made.
+_FLASHINFER_MLA_SPARSE = frozenset(
+    {"FLASHINFER_MLA_SPARSE", "FLASHINFER_MLA_SPARSE_SM90", "FLASHINFER_MLA_SPARSE_SM120"}
+)
 
 
 def _preallocate_flashinfer_standalone_allreduce_workspace(vllm_config: Any) -> None:
@@ -488,23 +563,59 @@ def prepare_profiling_state(vllm_config: Any) -> None:
     plan, where the profile run would start (vllm#74842 builds the attention
     workspaces at this point in vLLM itself). Memory made here counts in the
     profile run's peak instead of the estimate, so the KV budget is unchanged.
-    ``prepare_graph_capture`` later finds them made."""
-    if _uses_flashinfer_attention(vllm_config):
+    ``prepare_graph_capture`` later finds them made. FlashInfer's sparse-MLA
+    workspace, which the first forward of a layer would create (a warm-up
+    natively; inside the first capture on SAVE, and never on LOAD), and its GDN
+    prefill kernel's tensor maps are made here too. Each only when a layer of
+    this model selected that backend."""
+    backends = attention_backend_names(vllm_config)
+    if "FLASHINFER" in backends:
         from vllm.v1.attention.backends.flashinfer import _get_trtllm_workspace_buffer
 
         _get_trtllm_workspace_buffer()
+    if backends & _FLASHINFER_MLA_SPARSE:
+        from vllm.v1.attention.backends.mla import flashinfer_mla_sparse
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        flashinfer_mla_sparse._get_workspace_buffer(device)
+    _preallocate_gdn_prefill_tensormaps(vllm_config)
     _preallocate_flashinfer_standalone_allreduce_workspace(vllm_config)
     _reserve_moe_permute_scratch(vllm_config)
+
+
+def prepare_graph_outputs(manager: Any, vllm_config: Any) -> None:
+    """Before the first capture or restore, SAVE and LOAD alike: the persistent
+    buffer the FULL graphs of vLLM's ``ModelCudaGraphManager`` write their
+    output to, at the size its first warm-up gives it (the widest captured
+    batch, by the model's hidden size, in the model's dtype). vLLM 0.34 makes it
+    in the first warm-up (``store_capture_output``), which SAVE and LOAD skip; a
+    LOAD runs no forward before its graphs at all. Speculative decoding (the
+    auxiliary hidden states) and pipeline parallelism (intermediate tensors)
+    are refused (``support.config_unsupported_reason``), so the last rank's
+    hidden states are the only output. A model whose output has another width
+    fails SAVE's first capture when vLLM copies into the buffer."""
+    if manager is None or not manager.is_last_pp_rank or manager.hidden_states is not None:
+        return
+    max_tokens = max(
+        (d.num_tokens for descs in manager._capture_descs.values() for d in descs), default=0
+    )
+    if max_tokens == 0:
+        return
+    model_config = vllm_config.model_config
+    manager.hidden_states = torch.empty(
+        (max_tokens, model_config.get_hidden_size()),
+        dtype=model_config.dtype,
+        device=manager.device,
+    )
 
 
 _capture_streams: set[int] = set()
 
 
 def prepare_capture_stream() -> None:
-    """Before the first warm-up or capture on vLLM's graph-capture stream (the
-    current stream), SAVE and LOAD alike: the cuBLAS workspace of that stream,
-    which the first warm-up GEMM would otherwise create (and keep) inside the
-    warm-ups."""
+    """Before the first capture on vLLM's graph-capture stream (the current
+    stream), SAVE and LOAD alike: the cuBLAS workspace of that stream, which
+    the first GEMM on it would otherwise create (and keep) inside a capture."""
     stream = torch.cuda.current_stream().cuda_stream
     if stream in _capture_streams:
         return

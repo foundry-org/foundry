@@ -19,6 +19,11 @@ integration). Version history:
 - 1.0: the functions below (FULL graphs of the decoder).
 - 1.1: :func:`capture_one_breakable` and :data:`EAGER_OPS` (breakable
   PIECEWISE graphs).
+- 1.2: SAVE and LOAD run no warm-up: :func:`capture_warmup` never runs the
+  warm-up forward while active, and :func:`capture_scope` takes the runner's
+  ``graph_manager`` to create its output buffers before the first capture.
+  The archive identity records the warm-ups (``"none"``), so an archive saved
+  by 1.0 or 1.1 (with warm-ups) is not loaded.
 
 Call sites (vLLM side, in process order). Each entry gives the vLLM site, the
 function(s), the seam ID of the vLLM hook spec, and today's interim stand-in:
@@ -96,7 +101,7 @@ from typing import Any
 
 logger = logging.getLogger("vllm.foundry.api")
 
-INTEGRATION_API_VERSION = (1, 1)
+INTEGRATION_API_VERSION = (1, 2)
 MODES = ("save", "load")
 # Path of the Foundry TOML of the engine; unset means the integration is off.
 CONFIG_ENV = "FOUNDRY_VLLM_CONFIG"
@@ -139,13 +144,7 @@ def activate(*, mode: str | None, config_path: str) -> bool:
     if not os.path.isfile(config_path):
         raise FileNotFoundError(f"[foundry] Foundry config {config_path!r} does not exist")
     cfg = load_graph_extension_config(config_path, mode=mode)
-    if cfg.mode == CUDAGraphExtensionMode.NONE:
-        return False
-    if cfg.experimental.enabled():
-        logger.warning(
-            "[foundry] EXPERIMENTAL lean switches on: %s", ", ".join(cfg.experimental.enabled())
-        )
-    return True
+    return cfg.mode != CUDAGraphExtensionMode.NONE
 
 
 def is_active() -> bool:
@@ -326,13 +325,17 @@ def capture_scope(
     metadata_builders: list | None = None,
     profile_only: bool = False,
     model_state: Any = None,
+    graph_manager: Any = None,
 ):
     """Context manager around a capture set of ``GPUModelRunner.capture_model``;
     1.0 persists ``kind="decoder"`` (vLLM 0.34 captures every graph in one set).
     ``model_state``: the runner's; one that captures graphs of its own
     (``ModelState.capture_inner_cudagraphs``) makes every rank start natively.
     Before: the cuBLAS, attention and FlashInfer all-reduce workspaces at fixed
-    offsets (LOAD also starts the graph builds). After: SAVE writes the
+    offsets and, with ``graph_manager`` (the runner's
+    ``ModelCudaGraphManager``, 1.2), the persistent buffers its graphs write
+    their output to, which vLLM would make in the first warm-up (LOAD also
+    starts the graph builds). After: SAVE writes the
     manifest, kernel images, live ranges and identity and marks the rank
     complete; LOAD releases the allocator cache; both stop the region."""
     from foundry.integration.vllm import hooks
@@ -344,6 +347,7 @@ def capture_scope(
         metadata_builders=metadata_builders or [],
         profile_only=profile_only,
         model_state=model_state,
+        graph_manager=graph_manager,
     )
 
 
@@ -357,8 +361,8 @@ def lock_workspace_after_capture() -> bool:
 
 
 def skip_capture_warmup() -> bool:
-    """Whether the eager warmup forward before each capture is skipped
-    (EXPERIMENTAL ``skip_capture_warmup``; SAVE and LOAD must agree)."""
+    """Whether the eager warmup forward before each capture is skipped: always
+    on SAVE and LOAD (1.2; with 1.0 and 1.1 only under an experimental switch)."""
     from foundry.integration.vllm import hooks
 
     return hooks.skip_warmup("capture")
@@ -366,10 +370,12 @@ def skip_capture_warmup() -> bool:
 
 def capture_warmup(warmup: Callable[[], Any], mode: Any = None) -> None:
     """In place of the eager warm-up forward before each capture (FULL and
-    PIECEWISE; ``mode`` is the capture's ``CUDAGraphMode``): ``warmup()`` runs
-    it, on SAVE and LOAD alike, unless :func:`skip_capture_warmup`. The first
-    call on a capture stream first creates that stream's cuBLAS workspace,
-    outside the warm-up."""
+    PIECEWISE; ``mode`` is the capture's ``CUDAGraphMode``). SAVE and LOAD skip
+    it (1.2): what it would create on first use is created before the first
+    capture (:func:`prepare_profile_run`, :func:`capture_scope`). The first
+    call on a capture stream creates that stream's cuBLAS workspace, and the
+    first of each mode empties the allocator cache, SAVE and LOAD alike. While
+    inactive, ``warmup()`` runs."""
     from foundry.integration.vllm import hooks
 
     hooks.capture_warmup(warmup, mode)

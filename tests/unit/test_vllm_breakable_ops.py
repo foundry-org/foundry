@@ -331,3 +331,59 @@ def test_nccl_gather_scatter_guard(monkeypatch, collective):
         (collective, "out", "in", "eager"),
         (collective, "out", "in", "native"),
     ]
+
+
+# ---------------------------------------------------------------------------
+# SAVE reports what a capture leaves in the default pool
+# ---------------------------------------------------------------------------
+
+
+def _segment(*blocks, pool=(0, 0)):
+    return dict(
+        segment_pool_id=pool, blocks=[dict(address=a, size=n, state=s) for a, n, s in blocks]
+    )
+
+
+def test_a_buffer_left_by_a_breakable_capture_is_reported(bops, monkeypatch, caplog):
+    live, free = "active_allocated", "inactive"
+    inputs = _segment((0x1000, 512, live), (0x2000, 512, free))
+    snapshots = [
+        [inputs],
+        # The capture's own graph pool, freed scratch and the inputs are no leftovers.
+        [inputs, _segment((0x9000, 4096, live), pool=(0, 7)), _segment((0x5000, 64, free))],
+        [inputs],
+        [_segment((0x1000, 512, live), (0x2000, 16896, live))],
+    ]
+    monkeypatch.setattr(bops.torch.cuda, "memory_snapshot", lambda: snapshots.pop(0))
+    monkeypatch.setattr(bops, "_buffer_owner", lambda address: "FlashInfer gdn_prefill_tensormaps")
+    monkeypatch.setattr(bops, "_leftovers", [])
+
+    bops._record_leftovers("t64", bops._default_pool_blocks())
+    assert bops.leftover_reason() is None
+
+    bops._record_leftovers("t32", bops._default_pool_blocks())
+    reason = bops.leftover_reason()
+    assert "gdn_prefill_tensormaps (16896 bytes, t32)" in reason
+    assert "16896 bytes at 0x2000" in caplog.text
+
+
+def test_leftover_reason_lists_the_first_few(bops, monkeypatch):
+    left = [(f"t{i}", i, 64, "unknown owner") for i in range(6)]
+    monkeypatch.setattr(bops, "_leftovers", left)
+    reason = bops.leftover_reason()
+    assert "t3" in reason and "t4" not in reason and reason.endswith("and 2 more")
+
+
+def test_buffer_owner_names_flashinfers_cache(bops, monkeypatch):
+    buf = torch.empty(64, dtype=torch.uint8)
+    utils = types.ModuleType("flashinfer.utils")
+    utils._cache_buf = {("gdn_cp_sm90_t", "cuda:0"): buf}
+    per_stream = torch.empty(64, dtype=torch.uint8)
+    utils._stream_cache_buf = {("topk", "cuda:0", 7): per_stream}
+    package = types.ModuleType("flashinfer")
+    package.utils = utils
+    monkeypatch.setitem(sys.modules, "flashinfer", package)
+    monkeypatch.setitem(sys.modules, "flashinfer.utils", utils)
+    assert bops._buffer_owner(buf.data_ptr()) == "FlashInfer gdn_cp_sm90_t"
+    assert bops._buffer_owner(per_stream.data_ptr()) == "FlashInfer topk"
+    assert bops._buffer_owner(1) == "unknown owner"

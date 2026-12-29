@@ -8,7 +8,7 @@ The V1-runner integration, which needed the foundry-org/vllm fork, was removed b
 the V1 runner, vllm#63373); foundry-core 0.1.x keeps it.
 
 The design follows the SGLang integration: Foundry owns the logic behind a versioned API
-(`foundry.integration.vllm.api`, `INTEGRATION_API_VERSION = (1, 1)`), and vLLM is meant to carry only small, generic
+(`foundry.integration.vllm.api`, `INTEGRATION_API_VERSION = (1, 2)`), and vLLM is meant to carry only small, generic
 call sites that pass values. Until vLLM has a call site, Foundry installs a guarded stand-in for it (a monkeypatch,
 `patches.py`), one per hook.
 
@@ -29,7 +29,7 @@ seconds. The GLM arms read the weights from the shared model cache each time (32
 the weight load, native took 254.9 s, SAVE 297.0 s and LOAD 107.8 s, and `capture_model` took 193.4 s on SAVE and
 18.5 s on LOAD.
 
-The ready times include the weight load (from the page cache). LOAD skips vLLM's kernel warm-up (see "Kernel
+The ready times include the weight load (from the page cache). LOAD skips vLLM's kernel warm-up (see "No
 warm-up") and the graph captures. These measurements predate the memory plan (below): SAVE and LOAD both ran vLLM's
 memory profiling.
 
@@ -119,28 +119,55 @@ LOAD calls between segments). Load only archives you wrote.
   The GB200 TP4 run did not exercise this path.
 - **NCCL all-gather and reduce-scatter.** SAVE fails if either operation would run inside a FULL graph or a
   breakable segment. LOAD cannot restore the NCCL work descriptors. Both operations can still run in eager steps
-  between segments.
-- **Kernel warm-up.** vLLM's `kernel_warmup` is skipped while Foundry is active, on SAVE and LOAD alike: its JIT
-  warm-up registry, DeepGEMM's warm-up, FlashInfer's autotune and attention warm-up, and the Triton and CuTe DSL
-  warm-ups. They allocate process-dependent workspaces, which would move every later allocation away from the archived
-  addresses. Two consequences:
+  between segments. Until Foundry can restore NCCL work, these models do not run with Foundry at TP > 1, because they
+  all-gather inside the decode forward: InternLM2, OLMo Hybrid, Zamba2, Gemma3n, and Gemma4 with per-layer embeddings
+  (`hidden_size_per_layer_input` > 0). SAVE of such a model fails with the error above (checked with Gemma4 E2B at
+  TP2); start it without Foundry.
+- **No warm-up.** SAVE and LOAD run none of vLLM's warm-ups (`docs/overview.md`, "What both integrations share"):
+  not `kernel_warmup` (its JIT warm-up registry, DeepGEMM's warm-up, FlashInfer's autotune and attention warm-up,
+  the Triton and CuTe DSL warm-ups), not the runner's `warmup_kernels` forwards, and not the eager forward before each
+  capture. The archive identity records this (`warmups: "none"`), so an archive saved with warm-ups (integration API
+  1.0 or 1.1) is not loaded. What the warm-ups would create on first use, Foundry creates first, at the same point on
+  SAVE and LOAD: the profile run's workspaces (FlashInfer's TRT-LLM attention and sparse-MLA workspaces, the tensor
+  maps of FlashInfer's GDN prefill kernel on SM90 and SM120, the FlashInfer all-reduce workspace, the MoE permute
+  scratch), then before the first capture the cuBLAS workspaces, the attention metadata workspaces, the fused
+  all-reduce + RMSNorm workspace, DeepGEMM's initialization, the DSA indexer's unit MX scales, and the persistent
+  buffer the FULL graphs write their output to. The attention and GDN buffers are made only when a layer of the model
+  selected that backend. The first capture of each capture mode starts from an emptied allocator cache. Five
+  consequences:
     - SAVE captures FlashInfer's default tactics. The SGLang integration instead captures with the tactics a plain
       start tuned (API 2.5); the vLLM route does not replay vLLM's autotune cache yet. Measured cost on GLM-5.3: about
       1 % ITL.
     - Kernels the warm-up would have compiled at start-up compile at their first use while serving when the JIT caches
       are cold (a new host or pod): DeepGEMM's under `$VLLM_CACHE_ROOT/deep_gemm`, Triton's, FlashInfer's.
+    - Kernels that are cached in memory only compile at the first request of every start, warm caches or not. On
+      vLLM 0.34 (FlashInfer 0.7.3) these are the GDN prefill kernels of the Qwen3.5 and Qwen3.6 hybrid models: on
+      GB200 TP4 the first request takes 6.5 s against 0.34 s native, and the first prompt longer than the largest
+      graph 3.0 s against 0.14 s; later requests match native. A native start compiles them in its profile run.
+      FlashInfer 0.7.5 caches them on disk (vLLM 0.35 and later pin 0.7.6.post1).
       Measured on Qwen3-30B-A3B-FP8 (one GB200): with those caches moved away, 5 of the first 42 requests of new
       prompt lengths took 2.0-4.0 s instead of under 0.1 s, and the TTFT p99 of a 24-request benchmark was 3.1 s.
       Keep those caches on persistent storage, next to the archive (the default archive is under `VLLM_CACHE_ROOT`
       too). With warm caches the warm-up is short, and most of LOAD's gain over a native start whose
       caches are cold is this warm-up (see the table above).
+    - vLLM compiles a few functions with `torch.compile` whatever its compilation mode, such as DeepSeek's grouped
+      top-k router. torch.compile cannot run inside a capture, so SAVE captures the plain operators of a function that
+      has no compiled code yet (`runtime.capture_active`), and LOAD replays them. Called outside a graph, for example
+      by a prompt longer than the largest graph, it compiles at that first call.
+    - A model that needs a buffer Foundry does not make is refused, not loaded wrongly. Marlin kernels and Kimi K3's
+      `KIMI_K3_KV_BALANCED_MLA` attention backend are refused by name (steps `config` and `weights_loaded`). For any
+      other buffer, SAVE compares the live blocks of torch's default pool before and after the body of each breakable
+      capture, which LOAD never runs. If a capture left a block behind, SAVE logs its size and, when FlashInfer's
+      cache or vLLM's workspace manager holds it, its name; then no rank writes an archive. The engine keeps serving
+      with the graphs it captured. One known case: FlashInfer's context-parallel GDN prefill kernels, which vLLM
+      reaches inside a capture only with a very small `--max-num-seqs`.
 - **Logging.** Loggers are named `vllm.foundry.*` (not `__name__`) so that vLLM's logging configuration covers them.
 - **Archive metadata.** SAVE writes one file per rank as its last step, `archive.json`: the identity, the KV cache
   budget and the memory layout. A rank directory without it holds no archive (an interrupted SAVE), and SAVE recreates
   the rank directory each time. The identity: GPU and driver, software versions (vLLM, torch, FlashInfer,
   NCCL, cuBLAS, CUTLASS DSL, Triton, DeepGEMM, Foundry), a digest of vLLM's `compile_factors()` plus the KV and
   capture sizes, a digest of the `VLLM_*` environment (without addresses, ports and Kubernetes service links), the
-  experimental switches, the world size and Foundry's allocation region (`base_addr`, `region_size`,
+  warm-ups that run before the captures (none), the world size and Foundry's allocation region (`base_addr`, `region_size`,
   `scratch_space_size`: the graphs hold absolute addresses inside it).
 
 ## Fallback
@@ -156,11 +183,12 @@ too the ranks agree and all start natively together.
 |---|---|
 | `vllm source` | vLLM is not a 0.34.x release, or a pinned function's source differs from 0.34.0's |
 | `process` | the worker started without Foundry's hook (for example `VLLM_ENABLE_V1_MULTIPROCESSING=0`) |
-| `config` | torch.compile on (pass `--compilation-config '{"mode": 0}'`), extensible KV cache, sleep mode, DP > 1, multi-node, pipeline parallelism, prefill or decode context parallelism, DeepEP / NIXL EP all-to-all, EPLB, elastic EP, DBO / microbatching, weight offloading to CPU, KV cache offloading, multimodal encoder CUDA graphs, speculative decoding, LoRA, KV transfer, a non-`mp`/`uni` executor, `PYTORCH_CUDA_ALLOC_CONF` (or `PYTORCH_ALLOC_CONF`) with `expandable_segments:True` or a backend other than `native`; `enforce_eager` is a quiet no-op |
+| `config` | torch.compile on (pass `--compilation-config '{"mode": 0}'`), extensible KV cache, sleep mode, DP > 1, multi-node, pipeline parallelism, prefill or decode context parallelism, DeepEP / NIXL EP all-to-all, EPLB, elastic EP, DBO / microbatching, weight offloading to CPU, KV cache offloading, multimodal encoder CUDA graphs, speculative decoding, LoRA, KV transfer, GPTQ and AWQ models (Marlin kernels), a non-`mp`/`uni` executor, `PYTORCH_CUDA_ALLOC_CONF` (or `PYTORCH_ALLOC_CONF`) with `expandable_segments:True` or a backend other than `native`; `enforce_eager` is a quiet no-op |
 | `archive` | LOAD: a rank has no finished SAVE (no `archive.json`), its identity differs from this engine's, or the archive cannot be read. SAVE: the rank directory cannot be recreated |
 | `region` | Foundry's allocation region cannot be reserved at `base_addr` (another mapping overlaps it) |
 | `distributed init` | another rank of the engine fell back at one of the steps above |
 | `weights_loaded` | SAVE and LOAD: a model weight lies outside Foundry's region, so its address can change between starts. This rules out vLLM's weight-cache daemon (`vllm preload`, `--load-format ipc_cache`) on vLLM 0.34, whose weights are attached over CUDA IPC at an address the driver picks per process |
+| `weights_loaded` | SAVE and LOAD: vLLM selected a Marlin kernel for a layer while it built the model, or an attention backend that needs the warm-up forward (`KIMI_K3_KV_BALANCED_MLA`) |
 | `load_model`, `weights_loaded` | LOAD only: the region cursor is not where SAVE's was |
 | `kv_cache` | LOAD only: the cursor differs, SAVE's KV budget exceeds what this start measured, or the free memory cannot hold SAVE's KV cache and graph memory |
 | `model state` | SAVE only, at capture: the runner's model state captures CUDA graphs of its own (`capture_inner_cudagraphs`; vLLM 0.34: DeepSeek V4.1) |
@@ -183,7 +211,7 @@ Seam IDs refer to the vLLM hook spec (draft). The patches wrap the following vLL
 | `patch_breakable_nccl_all_reduce` | `PyNcclCommunicator.all_reduce` | (`EAGER_OPS`) | d4 |
 | `patch_nccl_gather_scatter` | `PyNcclCommunicator.all_gather`, `PyNcclCommunicator.reduce_scatter` | (refused during capture) | NCCL restore support |
 | `patch_kernel_warmup` | `gpu_worker.kernel_warmup` | (skipped while active) | a2 / L1 config pins |
-| `patch_jit_warmup` (experimental) | `gpu_worker.warmup_kernels` | | L1 config pin |
+| `patch_jit_warmup` | `gpu_worker.warmup_kernels` | (skipped while active) | L1 config pin |
 | `patch_profile_run` | `GPUModelRunner.profile_run` | `prepare_profile_run` | e0 |
 | `patch_engine_core_spawn` (API server) | `numa_utils.configure_subprocess` (engine core) | `configure_subprocess` | a4 |
 
@@ -201,10 +229,10 @@ them: they take the sizes from a memory plan (`memory_plan.json` in each rank di
    needed before (FlashInfer's autotune cache).
 2. **SAVE.** With a plan valid on every rank (same identity, and the free memory holds the KV cache and the peak),
    SAVE skips the profile run and the estimate, creates the profile run's workspaces where the profile run would
-   start (`api.prepare_profile_run`: FlashInfer's TRT-LLM attention workspace when a layer uses FlashInfer, vLLM's
-   FlashInfer all-reduce workspace, vLLM's MoE permute scratch at the size of the largest batch), grows vLLM's shared
-   workspace to the plan's sizes, and returns the plan's budget. It keeps the plan when it replaces the rank
-   directory, so the archive carries it.
+   start (`api.prepare_profile_run`: FlashInfer's TRT-LLM attention workspace when a layer uses FlashInfer, its GDN
+   prefill tensor maps, vLLM's FlashInfer all-reduce workspace, vLLM's MoE permute scratch at the size of the largest
+   batch), grows vLLM's shared workspace to the plan's sizes, and returns the plan's budget. It keeps the plan when it
+   replaces the rank directory, so the archive carries it.
 3. **LOAD** does the same, then maps SAVE's KV cache and graph memory. A rank whose plan does not fit takes every
    rank to a native start. After capture LOAD keeps vLLM's workspace locked, as SAVE and a native start do: the
    restored graphs read it at SAVE's addresses, so a growth would move it under them, and a size the plan missed
@@ -215,10 +243,8 @@ active: vLLM's would set the KV size after the archive identity is computed. Wit
 `--kv-cache-memory-bytes` vLLM measures no peak, and the plan then checks the KV cache alone. With `--num-gpu-blocks-override` the plan checks the KV cache vLLM allocates (that many blocks), not the budget it
 measured, which can be larger than the free memory (vLLM 0.34's budget leaves out weights mapped read-only from GMS).
 
-Without the profiling passes, state they used to create on first use is created later, at the first warm-up or
-capture, on SAVE and LOAD alike (both run the warm-ups). Before the first warm-up on vLLM's capture stream, Foundry
-creates that stream's cuBLAS workspace, and the first warm-up of each capture mode starts from an emptied allocator
-cache, on SAVE and LOAD alike.
+Without the profiling passes and the warm-ups, state they used to create on first use is created in Foundry's prepare
+step (see "No warm-up" above), on SAVE and LOAD alike.
 
 ## Experimental
 
@@ -226,17 +252,19 @@ The interim patches (`patches.py`, `capture_hook.py`, `support.py`'s source pins
 deleted when vLLM has the hook named in its "Replaced by" (the RFC's vLLM hooks PR, vllm#74759 tracks it), and the
 0.34 series is the only one they cover.
 
-The switches in the TOML's `[experimental]` table (`skip_capture_warmup`, `skip_jit_warmup`) skip vLLM's warm-up
-passes on SAVE and LOAD alike. They are off by default and must match between SAVE and LOAD (the identity records
-them). The profiling switches of earlier revisions (`[experimental] skip_profile_run`,
-`skip_cudagraph_memory_profile`) are replaced by the memory plan: a TOML
-that sets them still loads, with a warning, and they do nothing.
+The switches of earlier revisions in the TOML's `[experimental]` table (`skip_profile_run`,
+`skip_cudagraph_memory_profile`, `skip_capture_warmup`, `skip_jit_warmup`) are gone: SAVE and LOAD always skip
+those passes. A TOML that sets them still loads, with a warning, and they do nothing.
 
 ## Not supported yet
 
-Custom all-reduce restore (not planned: FlashInfer all-reduce is vLLM 0.34's default), EP with DeepEP / NIXL EP, EPLB,
-DP, multi-node, pipeline and context parallelism, elastic EP, DBO, CPU offloading, multimodal encoder graphs, model
-states with graphs of their own, speculative decoding, LoRA, torch.compile archives, the extensible KV cache, weights
-from vLLM's weight-cache daemon (`--load-format ipc_cache`; on newer vLLM the daemon's `--weight-cache-backend
-vmm_ipc` maps them inside Foundry's region, with the vLLM hooks), and vLLM releases outside the 0.34 series until vLLM
-has the hooks. Untested: H100 and x86 (every GPU run was on GB200, aarch64).
+Models that run Marlin kernels (GPTQ, AWQ, and any other layer vLLM serves with Marlin): the lock buffer Marlin
+creates on first use needs a warm-up. Custom all-reduce restore (not planned: FlashInfer all-reduce is vLLM 0.34's
+default), EP with DeepEP / NIXL EP, EPLB, DP, multi-node, pipeline and context parallelism, elastic EP, DBO, CPU
+offloading, multimodal encoder graphs, model states with graphs of their own, speculative decoding, LoRA,
+torch.compile archives, the extensible KV cache, weights from vLLM's weight-cache daemon (`--load-format ipc_cache`;
+on newer vLLM the daemon's `--weight-cache-backend vmm_ipc` maps them inside Foundry's region, with the vLLM hooks),
+and vLLM releases outside the 0.34 series until vLLM has the hooks.
+
+GPU runs so far: GB200 (aarch64) for the measurements on this page, and H100 (x86) at TP2 for
+Qwen3-30B-A3B-FP8 (FULL graphs) and Qwen3.6-35B-A3B-FP8 (breakable graphs).

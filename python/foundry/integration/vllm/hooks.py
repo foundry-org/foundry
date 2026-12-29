@@ -43,8 +43,15 @@ _memory_plan: dict[str, Any] | None = None
 _memory_sizing: str | None = None
 # vLLM's graph-memory estimate of this start (recorded into the memory plan).
 _graph_estimate = 0
-# Capture modes whose first warm-up ran in this capture_model.
-_warmed_modes: set[Any] = set()
+# Capture modes whose first capture ran in this capture_model.
+_captured_modes: set[Any] = set()
+# The warm-ups SAVE and LOAD run before the captures (archive identity): none.
+# vLLM's profiling passes, its JIT and kernel warm-ups and the eager forward
+# before each capture are skipped; what they would create on first use is
+# created at a fixed point instead (runtime.prepare_profiling_state,
+# runtime.prepare_graph_capture, runtime.prepare_graph_outputs). Only a
+# recording start (native) runs them.
+WARMUPS = "none"
 # Archive key -> capture descriptor of the FULL graphs captured so far.
 _full_graph_keys: dict[Any, Any] = {}
 # The step of this process's fallback, if any (``deactivate``).
@@ -141,7 +148,7 @@ def before_distributed_init(vllm_config: Any) -> None:
         env_digest=identity.vllm_env_digest(os.environ),
         hardware=identity.describe_device(),
         software=identity.software_versions(),
-        experimental=cfg.experimental.enabled(),
+        warmups=WARMUPS,
         world_size=parallel.world_size,
         api_version=INTEGRATION_API_VERSION,
         region=fconfig.region_identity(cfg),
@@ -275,6 +282,10 @@ def after_load_model(model: Any = None) -> None:
         reason = "after_load_model got no model, so the weights' addresses cannot be checked"
     else:
         reason = rt.weights_refusal(model)
+    if reason is None:
+        # Kernels vLLM selects only when it builds the model.
+        backends = rt.attention_backend_names(_vllm_config) if _vllm_config is not None else ()
+        reason = support.model_unsupported_reason(model, backends)
     if reason is None and mode == CUDAGraphExtensionMode.LOAD:
         reason = rt.layout_mismatch("weights_loaded")
     _keeps_layout("weights_loaded", reason)
@@ -449,23 +460,17 @@ def record_kv_budget(
 # Warmups and profiling passes
 # ---------------------------------------------------------------------------
 
-# kernel_autotune: vLLM's whole kernel_warmup, always skipped while active (it
-# allocates process-dependent workspaces; Foundry archives the CUDA modules the
-# graphs use). The others are the EXPERIMENTAL lean switches.
-_SKIPS = {
-    "kernel_autotune": None,
-    "jit": "skip_jit_warmup",
-    "capture": "skip_capture_warmup",
-}
+# The warm-up passes SAVE and LOAD skip (``WARMUPS``): vLLM's kernel_warmup
+# (autotune, JIT registry), the runner's warmup_kernels forwards, and the eager
+# forward before each capture.
+_WARMUP_KINDS = ("kernel_autotune", "jit", "capture")
 
 
 def skip_warmup(kind: str) -> bool:
-    if kind not in _SKIPS:
+    """Whether the warm-up pass ``kind`` is skipped: always on SAVE and LOAD."""
+    if kind not in _WARMUP_KINDS:
         raise ValueError(f"[foundry] unknown warmup kind {kind!r}")
-    if not active():
-        return False
-    switch = _SKIPS[kind]
-    return switch is None or getattr(get_config().experimental, switch)
+    return active()
 
 
 def prepare_profile_run(vllm_config: Any) -> None:
@@ -478,19 +483,18 @@ def prepare_profile_run(vllm_config: Any) -> None:
 
 
 def capture_warmup(warmup: Callable[[], Any], mode: Any = None) -> None:
-    """The eager warm-up forward before one capture of capture mode ``mode``,
-    SAVE and LOAD alike (the experimental switch skips them all). The capture
-    stream's cuBLAS workspace is made first, outside the warm-up, and the
-    first warm-up of each mode starts from an emptied allocator cache."""
-    first = mode not in _warmed_modes
-    _warmed_modes.add(mode)
-    if active():
-        _runtime().prepare_capture_stream()
-        if first:
-            _runtime().release_cached_memory()
-    if skip_warmup("capture"):
+    """In place of the eager warm-up forward before one capture of capture
+    mode ``mode``: SAVE and LOAD skip it (``WARMUPS``). The capture stream's
+    cuBLAS workspace is made first, and the first capture of each mode starts
+    from an emptied allocator cache, SAVE and LOAD alike. A native start runs
+    ``warmup()``."""
+    if not active():
+        warmup()
         return
-    warmup()
+    _runtime().prepare_capture_stream()
+    if mode not in _captured_modes:
+        _captured_modes.add(mode)
+        _runtime().release_cached_memory()
 
 
 def replay_graph_memory_estimate() -> int | None:
@@ -557,6 +561,7 @@ def capture_scope(
     metadata_builders: list,
     profile_only: bool = False,
     model_state: Any = None,
+    graph_manager: Any = None,
 ) -> Iterator[None]:
     mode = get_graph_extension_mode()
     if mode == CUDAGraphExtensionMode.NONE:
@@ -564,7 +569,7 @@ def capture_scope(
         return
     if kind != "decoder":
         raise ValueError(f"[foundry] capture scope {kind!r} is not persisted (API 1.0: decoder)")
-    _warmed_modes.clear()
+    _captured_modes.clear()
     # SAVE only: a LOAD's archive comes from a SAVE that passed this check,
     # and its graph builds already run.
     if (
@@ -596,6 +601,8 @@ def capture_scope(
     rt.prepare_graph_capture(
         metadata_builders=metadata_builders, device=device, vllm_config=vllm_config
     )
+    if graph_manager is not None:
+        rt.prepare_graph_outputs(graph_manager, vllm_config)
     if mode == CUDAGraphExtensionMode.LOAD:
         graph_ops.start_graph_builds()
     started = time.perf_counter()
@@ -617,8 +624,20 @@ def capture_scope(
     # Only memory referenced by captured graphs needs Foundry's region.
     fops.stop_allocation_region()
     if mode == CUDAGraphExtensionMode.SAVE and not profile_only:
-        # After stopping the region, so the watermark covers only the graphs.
-        rt.write_archive(workspace_dir, _identity, time.perf_counter() - started)
+        from foundry.integration.vllm import breakable_ops
+
+        reason = breakable_ops.leftover_reason()
+        if _all_ranks_agree(reason is None):
+            # After stopping the region, so the watermark covers only the graphs.
+            rt.write_archive(workspace_dir, _identity, time.perf_counter() - started)
+        else:
+            # The captured graphs are valid in this process; only a LOAD would
+            # miss the memory. No rank writes archive.json: no LOAD uses it.
+            log.warning(
+                "[foundry] SAVE wrote no archive: %s. This engine serves with the graphs it "
+                "captured; a LOAD would start natively",
+                reason or "another rank of this engine cannot persist its CUDA graphs",
+            )
     elif mode == CUDAGraphExtensionMode.LOAD:
         final = int(rt.archived_layout()["final_alloc_offset"])
         if rt.alloc_offset() == final:

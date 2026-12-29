@@ -12,8 +12,9 @@ the whole archive, so the ranks of one engine decide alike.
 The identity holds the GPU model and driver, the versions of the software
 whose code ends up in the graphs, a digest of the vLLM configuration (vLLM's
 own ``compile_factors`` plus the sizes that decide the captured shapes and the
-KV geometry), a digest of the ``VLLM_*`` environment, the experimental
-switches and Foundry's allocation region (the graphs hold absolute addresses
+KV geometry), a digest of the ``VLLM_*`` environment, which warm-ups run
+before the captures (they decide the allocation sequence) and Foundry's
+allocation region (the graphs hold absolute addresses
 inside it). Only digests of the configuration and the environment are
 recorded: they can hold paths and secrets.
 """
@@ -101,7 +102,7 @@ _COMPARED = (
     "software",
     "vllm_config_sha256",
     "vllm_env_sha256",
-    "experimental",
+    "warmups",
     "world_size",
     "region",
 )
@@ -182,14 +183,17 @@ def compute_identity(
     env_digest: str,
     hardware: Mapping[str, Any],
     software: Mapping[str, str | None],
-    experimental: list[str],
+    warmups: str,
     world_size: int,
     api_version: tuple[int, int],
     region: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """``region``: Foundry's allocation region (base address and sizes). The
-    graphs hold absolute addresses inside it, so a LOAD with another region
-    cannot use the archive; the layout checks compare offsets and cannot tell."""
+    """``warmups``: which warm-ups run before the captures (``"none"`` on the
+    plugin path); an archive saved after other warm-ups was allocated in
+    another sequence. ``region``: Foundry's allocation region (base address
+    and sizes). The graphs hold absolute addresses inside it, so a LOAD with
+    another region cannot use the archive; the layout checks compare offsets
+    and cannot tell."""
     return {
         "format": ARCHIVE_FORMAT,
         "integration_api": list(api_version),
@@ -197,7 +201,7 @@ def compute_identity(
         "software": dict(software),
         "vllm_config_sha256": config_digest,
         "vllm_env_sha256": env_digest,
-        "experimental": sorted(experimental),
+        "warmups": warmups,
         "world_size": world_size,
         "region": dict(region),
     }

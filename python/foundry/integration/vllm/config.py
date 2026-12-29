@@ -13,9 +13,6 @@ virtual-address region and the archive directory. Every key is optional::
     scratch_space_size = "2GB"
     # hook_library_path = "/abs/path/libcuda_hook.so"   # default: next to foundry.ops
 
-    [experimental]  # off by default
-    skip_jit_warmup = false
-
 The configuration is loaded once per process into a module-level singleton.
 Nothing here imports vLLM or touches the GPU.
 """
@@ -29,7 +26,7 @@ import json
 import logging
 import os
 from collections.abc import Iterable
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -57,34 +54,19 @@ class CUDAGraphExtensionMode(str, enum.Enum):
     LOAD = "load"
 
 
-# Switches of earlier revisions that the memory plan replaced: accepted with a
-# warning and ignored, so an existing TOML keeps working.
+# Switches of earlier revisions, now always on: SAVE and LOAD run no profiling
+# pass (the memory plan sizes memory) and no warm-up (hooks.capture_warmup).
+# Accepted with a warning and ignored, so an existing TOML keeps working.
 RETIRED_SWITCHES = {
-    "experimental": frozenset({"skip_profile_run", "skip_cudagraph_memory_profile"}),
+    "experimental": frozenset(
+        {
+            "skip_profile_run",
+            "skip_cudagraph_memory_profile",
+            "skip_capture_warmup",
+            "skip_jit_warmup",
+        }
+    ),
 }
-
-
-@dataclass
-class ExperimentalConfig:
-    """Lean SAVE/LOAD switches. EXPERIMENTAL: off by default and kept for a
-    follow-up; see docs/vllm/overview.md for what was validated.
-
-    Each switch changes the allocation sequence, so it must have the same value
-    on SAVE and LOAD (the archive identity records them):
-
-    - ``skip_capture_warmup``: skip the eager warmup forward before each capture;
-    - ``skip_jit_warmup``: skip the runner's ``warmup_kernels`` pass.
-
-    vLLM's memory profiling (the profile run and the graph-memory estimate)
-    needs no switch: with a memory plan SAVE and LOAD skip it alike
-    (``MEMORY_PLAN``).
-    """
-
-    skip_capture_warmup: bool = False
-    skip_jit_warmup: bool = False
-
-    def enabled(self) -> list[str]:
-        return [f.name for f in fields(self) if getattr(self, f.name)]
 
 
 @dataclass
@@ -101,7 +83,6 @@ class CUDAGraphExtensionConfig:
     # Space reserved for NCCL's process-dependent allocations. After
     # skip_to_scratch_boundary(), allocations start at base_addr + this size.
     scratch_space_size: str = "2GB"
-    experimental: ExperimentalConfig = field(default_factory=ExperimentalConfig)
 
     @classmethod
     def from_toml(cls, path: str | Path, mode: str | None = None) -> CUDAGraphExtensionConfig:
@@ -116,28 +97,25 @@ class CUDAGraphExtensionConfig:
         """Build from parsed TOML keys; ``mode``, when given, replaces the
         TOML's. Unknown keys are an error: a misspelt switch must not silently
         change what SAVE and LOAD do."""
-        known = {f.name for f in fields(cls)} - {"workspace_dir"}
+        known = ({f.name for f in fields(cls)} - {"workspace_dir"}) | set(RETIRED_SWITCHES)
         unknown = set(data) - known
         if unknown:
             raise ValueError(f"[foundry] unknown keys in {source}: {sorted(unknown)}")
-        tables = {}
-        for name, table_cls in (("experimental", ExperimentalConfig),):
+        for name, retired in RETIRED_SWITCHES.items():
             table = dict(data.get(name, {}))
-            for key in sorted(RETIRED_SWITCHES.get(name, ()) & set(table)):
-                del table[key]
-                logger.warning(
-                    "[foundry] [%s] %s in %s is no longer used: SAVE and LOAD size "
-                    "memory from the memory plan and run no profiling pass",
-                    name,
-                    key,
-                    source,
-                )
-            unknown = set(table) - {f.name for f in fields(table_cls)}
+            unknown = set(table) - retired
             if unknown:
                 raise ValueError(
                     f"[foundry] unknown keys in [{name}] of {source}: {sorted(unknown)}"
                 )
-            tables[name] = table_cls(**{k: bool(v) for k, v in table.items()})
+            for key in sorted(table):
+                logger.warning(
+                    "[foundry] [%s] %s in %s is no longer used: SAVE and LOAD run no "
+                    "profiling pass and no warm-up",
+                    name,
+                    key,
+                    source,
+                )
         base_addr = data.get("base_addr", cls.base_addr)
         workspace_root = data.get("workspace_root")
         if workspace_root is not None and source != "<defaults>":
@@ -153,7 +131,6 @@ class CUDAGraphExtensionConfig:
             region_size=data.get("region_size", cls.region_size),
             workspace_root=workspace_root,
             scratch_space_size=data.get("scratch_space_size", cls.scratch_space_size),
-            **tables,
         )
 
 

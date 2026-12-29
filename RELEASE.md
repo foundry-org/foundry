@@ -12,8 +12,21 @@
 - **vLLM breakable PIECEWISE graphs (integration API 1.1).** The segments are
   archived and restored, the eager steps between them (attention, the DSA
   indexer, NCCL all-reduces) are rebuilt on LOAD; validated on GLM-5.3 TP4.
+- **No warm-up on vLLM SAVE or LOAD (integration API 1.2).** SAVE and LOAD run
+  none of vLLM's warm-ups (kernel warm-up, JIT pass, eager forward before a
+  capture); a prepare step creates the buffers those passes would have created,
+  at full size and at the same point on both sides. The archive identity
+  records `warmups: "none"`, so 1.0 and 1.1 archives are not loaded.
+  Models that need a warm-up start natively (Marlin kernels, so GPTQ and AWQ;
+  Kimi K3's KV-balanced MLA). A SAVE whose breakable captures leave a buffer
+  behind names it and writes no archive.
 
 ## Breaking
+
+- **The `[experimental]` table in the vLLM config is retired.**
+  `skip_profile_run`, `skip_cudagraph_memory_profile`, `skip_capture_warmup`
+  and `skip_jit_warmup` are ignored with a warning; SAVE and LOAD always behave
+  as if all four were set.
 
 - **The vLLM V1-runner integration is removed.** `foundry.integration.vllm`
   (`install_hooks`, `CUDAGraphExtensionMode`, `get_graph_extension_mode`), its
