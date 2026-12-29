@@ -18,6 +18,10 @@ builds an engine config, an engine core or a worker:
 - a process with the hook preloaded (the engine core, the workers) checks the
   vLLM source the interim patches cover and installs them
   (``patches.install``), or falls back natively when the source differs.
+
+A vLLM with its own interface (``--cuda-graph-persistence``, see
+:func:`vllm_has_persistence_interface`) needs none of this: the plugin stands
+aside and the flag drives Foundry through :mod:`.api`.
 """
 
 from __future__ import annotations
@@ -29,11 +33,31 @@ from foundry.integration.vllm import api, support
 
 logger = logging.getLogger("vllm.foundry.plugin")
 
+# vLLM's CUDA graph persistence interface (CudaGraphPersistenceBackend).
+VLLM_INTERFACE = "vllm.v1.worker.gpu.cudagraph_persistence"
+
+
+def vllm_has_persistence_interface() -> bool:
+    """Whether this vLLM calls Foundry itself (``--cuda-graph-persistence``)."""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(VLLM_INTERFACE) is not None
+    except ImportError:
+        return False
+
 
 def register() -> None:
     """Free when ``FOUNDRY_VLLM_CONFIG`` is unset. Idempotent."""
     path = os.environ.get(api.CONFIG_ENV)
     if not path:
+        return
+    if vllm_has_persistence_interface():
+        logger.warning(
+            "[foundry] this vLLM has --cuda-graph-persistence {save,load} and "
+            "--cuda-graph-persistence-config <toml>; %s is ignored",
+            api.CONFIG_ENV,
+        )
         return
     if not api.activate(config_path=path, mode=os.environ.get(api.MODE_ENV) or None):
         return

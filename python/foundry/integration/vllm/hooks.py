@@ -52,6 +52,9 @@ _captured_modes: set[Any] = set()
 # runtime.prepare_graph_capture, runtime.prepare_graph_outputs). Only a
 # recording start (native) runs them.
 WARMUPS = "none"
+# On vLLM's own interface (--cuda-graph-persistence) vLLM runs its warm-ups on
+# SAVE and LOAD alike: it has no call site for Foundry to skip them yet.
+VLLM_WARMUPS = "vllm"
 # Archive key -> capture descriptor of the FULL graphs captured so far.
 _full_graph_keys: dict[Any, Any] = {}
 # The step of this process's fallback, if any (``deactivate``).
@@ -64,6 +67,9 @@ _vllm_config: Any = None
 # rank of an engine shares: they refuse on every rank alike, so the ranks need
 # not agree over a collective after them (``after_distributed_init``).
 SHARED_REFUSAL_STEPS = ("config",)
+
+# Inside capture_scope: the only place capture_one persists a graph.
+_in_capture_scope = False
 
 
 def active() -> bool:
@@ -148,7 +154,7 @@ def before_distributed_init(vllm_config: Any) -> None:
         env_digest=identity.vllm_env_digest(os.environ),
         hardware=identity.describe_device(),
         software=identity.software_versions(),
-        warmups=WARMUPS,
+        warmups=_warmups(),
         world_size=parallel.world_size,
         api_version=INTEGRATION_API_VERSION,
         region=fconfig.region_identity(cfg),
@@ -469,6 +475,13 @@ def record_kv_budget(
 _WARMUP_KINDS = ("kernel_autotune", "jit", "capture")
 
 
+def _warmups() -> str:
+    """The warm-ups this route runs before the captures (archive identity)."""
+    from foundry.integration.vllm import plugin
+
+    return VLLM_WARMUPS if plugin.vllm_has_persistence_interface() else WARMUPS
+
+
 def skip_warmup(kind: str) -> bool:
     """Whether the warm-up pass ``kind`` is skipped: always on SAVE and LOAD."""
     if kind not in _WARMUP_KINDS:
@@ -608,13 +621,17 @@ def capture_scope(
         rt.prepare_graph_outputs(graph_manager, vllm_config)
     if mode == CUDAGraphExtensionMode.LOAD:
         graph_ops.start_graph_builds()
+    global _in_capture_scope
     started = time.perf_counter()
+    _in_capture_scope = True
     try:
         yield
     except BaseException:
         # Leave no region active behind an error (the process is failing).
         fops.stop_allocation_region()
         raise
+    finally:
+        _in_capture_scope = False
     workspace_dir = require_workspace_dir()
     if mode == CUDAGraphExtensionMode.SAVE and not profile_only:
         graph_ops.save_graph_manifest(workspace_dir)
@@ -677,7 +694,9 @@ def lock_workspace_after_capture() -> bool:
 
 
 def capture_one(desc: Any, forward: Callable[[], Any], *, pool: Any):
-    if not active():
+    if not active() or not _in_capture_scope:
+        # Graph sets outside capture_scope (a vLLM-side caller may offer every
+        # FULL graph it captures) are not persisted: vLLM captures them.
         return None
     from foundry.integration.vllm import graph_ops
 
