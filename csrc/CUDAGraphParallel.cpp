@@ -2960,7 +2960,10 @@ GraphLoadResult finish_one_graph_load_impl(std::shared_ptr<PendingGraphLoads> pe
 
   // Replay allocator events (advances VMM cursor)
   const boost::json::object& alloc_events = entry.allocator_events.as_object();
-  foundry::replay_hook_events_from_json(alloc_events);
+  {
+    const std::string replay_error = foundry::replay_hook_events_from_json(alloc_events);
+    FOUNDRY_CHECK(replay_error.empty(), replay_error);
+  }
   entry.graph->verify_native_rng();
 
   // Reconstruct output tensors from extracted metadata

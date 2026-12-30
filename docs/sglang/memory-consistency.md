@@ -4,7 +4,7 @@ LOAD must produce the same output as SAVE. The captured graphs read device addre
 
 ## What is and is not validated
 
-- Each saved graph records the cursor (`start_base_addr`) at which its allocator events begin. On LOAD, replaying a graph's events moves the cursor forward to that value; if LOAD's cursor is already past it, replay aborts with `[HOOK] ERROR: Memory offset mismatch during replay` (current vs expected offset, difference in MB). This catches LOAD having allocated more than SAVE before that graph, up to the first divergence.
+- Each saved graph records the cursor (`start_base_addr`) at which its allocator events begin. On LOAD, replaying a graph's events moves the cursor forward to that value; if LOAD's cursor is already past it, the restore raises a `RuntimeError` ("LOAD's region cursor ... is past SAVE's start ... for this graph", with both offsets and the difference in MB) before mapping anything of that graph. This catches LOAD having allocated more than SAVE before that graph, up to the first divergence.
 - Kernel argument addresses (for example a FlashInfer wrapper's `_int_workspace_buffer.data_ptr()`) are not validated. They point at whatever offset SAVE recorded: if a different buffer lands there on LOAD the kernel reads it, and if nothing lands there it reads the preallocated zero-filled memory.
 
 ## What is made identical

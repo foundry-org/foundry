@@ -81,7 +81,9 @@ void note_saved_hook_events(const boost::json::object& events_obj);
 // SAVE and LOAD alike: a driver allocation made outside any record window at a program point
 // both execute (foundry.graph.reserve_rng_pool) counts as recorded.
 void note_reserved_allocation(uint64_t ptr, size_t size);
-void replay_hook_events_from_json(const boost::json::object& events_obj);
+// LOAD: map a graph's recorded allocations at SAVE's addresses. Returns why it
+// cannot (the region cursor is already past the graph's start), else empty.
+std::string replay_hook_events_from_json(const boost::json::object& events_obj);
 // [addr, addr+len) lies inside one driver allocation that a closed record window
 // recorded in saved graphs' windows (SAVE) or replay_hook_events_from_json made (LOAD), not freed
 // since.
