@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the Foundry project
 """Breakable (PIECEWISE) graphs of the vLLM integration: the eager-step
-encoding of breakable_ops and the pynccl all-reduce routing.
+encoding of breakable_ops and the pynccl collective routing.
 
 CPU only (needs torch, not a GPU). Without vLLM installed, minimal stand-ins
 for the few vLLM names breakable_ops imports are used; with vLLM 0.34 the real
@@ -216,7 +216,7 @@ def test_tensor_from_ptr_round_trip(bops):
 
 
 # ---------------------------------------------------------------------------
-# pynccl all-reduce routing (patches.defaults_only, hooks.eager_all_reduce)
+# pynccl collective routing
 # ---------------------------------------------------------------------------
 
 
@@ -279,3 +279,55 @@ def test_nccl_outside_a_capture_is_vllms_call(monkeypatch):
     monkeypatch.setattr(hooks, "active", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     assert hooks.eager_all_reduce(None, torch.zeros(4), None, eager_ok=False) is None
+
+
+@pytest.mark.parametrize("collective", ["all_gather", "reduce_scatter"])
+def test_nccl_gather_scatter_guard(monkeypatch, collective):
+    from foundry.integration.vllm import hooks, patches, support
+
+    calls = []
+
+    class Communicator:
+        disabled = False
+
+        def all_gather(self, output_tensor, input_tensor, stream=None):
+            calls.append(("all_gather", output_tensor, input_tensor, stream))
+
+        def reduce_scatter(self, output_tensor, input_tensor, op=_ReduceOp.SUM, stream=None):
+            calls.append(("reduce_scatter", output_tensor, input_tensor, stream))
+
+    module = "vllm.distributed.device_communicators.pynccl"
+    assert f"{module}:PyNcclCommunicator.{collective}" in support.PATCHED_SOURCES
+    monkeypatch.setitem(sys.modules, module, SimpleNamespace(PyNcclCommunicator=Communicator))
+    patches.patch_nccl_gather_scatter()
+    comm = Communicator()
+    call = getattr(comm, collective)
+
+    monkeypatch.setattr(hooks, "active", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    rt = SimpleNamespace(is_capture_active=lambda: True)
+    monkeypatch.setattr(sys.modules["foundry.integration.vllm"], "runtime", rt, raising=False)
+
+    # Both FULL graphs and breakable segments capture on the current stream.
+    with pytest.raises(RuntimeError, match=f"NCCL {collective}"):
+        call("out", "in")
+    assert not calls
+
+    # A disabled communicator returns immediately in vLLM.
+    comm.disabled = True
+    call("out", "in")
+    comm.disabled = False
+
+    # Between segments the Foundry scope is still active, but the stream is eager.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    call("out", "in", stream="eager")
+
+    # A native capture outside Foundry must also reach the original method.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    rt.is_capture_active = lambda: False
+    call("out", "in", stream="native")
+    assert calls == [
+        (collective, "out", "in", None),
+        (collective, "out", "in", "eager"),
+        (collective, "out", "in", "native"),
+    ]

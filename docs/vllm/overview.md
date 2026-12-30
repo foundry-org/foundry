@@ -114,7 +114,12 @@ LOAD calls between segments). Load only archives you wrote.
   all-reduce is **disabled** while Foundry is active (it registers each captured buffer with its peers after capture,
   which LOAD does not run). It is disabled on every rank before the per-rank checks, so the communicators are built
   alike; a fallback after the `config` step therefore runs natively with custom all-reduce off. An all-reduce that
-  falls through to NCCL inside a FULL graph fails SAVE with an error.
+  falls through to NCCL inside a FULL graph fails SAVE with an error. On H100 and H200 with TP ≥ 4, large prefill
+  all-reduces can exceed FlashInfer's size limit (2 MB at TP4) and use PyTorch symmetric memory inside the graph.
+  The GB200 TP4 run did not exercise this path.
+- **NCCL all-gather and reduce-scatter.** SAVE fails if either operation would run inside a FULL graph or a
+  breakable segment. LOAD cannot restore the NCCL work descriptors. Both operations can still run in eager steps
+  between segments.
 - **Kernel warm-up.** vLLM's `kernel_warmup` is skipped while Foundry is active, on SAVE and LOAD alike: its JIT
   warm-up registry, DeepGEMM's warm-up, FlashInfer's autotune and attention warm-up, and the Triton and CuTe DSL
   warm-ups. They allocate process-dependent workspaces, which would move every later allocation away from the archived
@@ -164,7 +169,7 @@ Once LOAD has mapped the KV cache, a failure is an error.
 
 ## Interim patches and the hooks that replace them
 
-Seam IDs refer to the vLLM hook spec (draft). Each patch wraps one vLLM 0.34.0 function and calls the API.
+Seam IDs refer to the vLLM hook spec (draft). The patches wrap the following vLLM 0.34.0 functions.
 
 | Patch (`patches.py`) | vLLM 0.34.0 function | API called | Replaced by |
 |---|---|---|---|
@@ -176,6 +181,7 @@ Seam IDs refer to the vLLM hook spec (draft). Each patch wraps one vLLM 0.34.0 f
 | `patch_profile_cudagraph_memory` | `GPUModelRunner.profile_cudagraph_memory` | `replay_graph_memory_estimate`, `record_graph_memory_estimate` (mode none inside) | b4 |
 | `patch_breakable_capture` | `BreakableCUDAGraphWrapper._capture` | `capture_one_breakable` | d1-d3 |
 | `patch_breakable_nccl_all_reduce` | `PyNcclCommunicator.all_reduce` | (`EAGER_OPS`) | d4 |
+| `patch_nccl_gather_scatter` | `PyNcclCommunicator.all_gather`, `PyNcclCommunicator.reduce_scatter` | (refused during capture) | NCCL restore support |
 | `patch_kernel_warmup` | `gpu_worker.kernel_warmup` | (skipped while active) | a2 / L1 config pins |
 | `patch_jit_warmup` (experimental) | `gpu_worker.warmup_kernels` | | L1 config pin |
 | `patch_profile_run` | `GPUModelRunner.profile_run` | `prepare_profile_run` | e0 |

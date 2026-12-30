@@ -75,9 +75,15 @@ PATCHED_SOURCES: dict[str, str] = {
     "vllm.v1.worker.gpu.warmup:warmup_kernels": (
         "552f592ccacc5b15f98f7ac286bdb5d2d9c0bc8dd378006d950961238378eb0e"
     ),
-    # patch_breakable_nccl_all_reduce.
+    # patch_breakable_nccl_all_reduce / patch_nccl_gather_scatter.
     "vllm.distributed.device_communicators.pynccl:PyNcclCommunicator.all_reduce": (
         "21fde373a6946e0071725df65a11d8e5089e59153eba5a4aaa27405d018504f7"
+    ),
+    "vllm.distributed.device_communicators.pynccl:PyNcclCommunicator.all_gather": (
+        "acbe35089650c44001761d4cecabed0ef75a804fa5f0707da71f4c99afc9452d"
+    ),
+    "vllm.distributed.device_communicators.pynccl:PyNcclCommunicator.reduce_scatter": (
+        "da7be2e0ee6ac0f00d03e5e3a5b64a46870d4af6b6882d4b8c556d9764d62414"
     ),
     # patch_profile_run / patch_load_model / patch_profile_cudagraph_memory /
     # patch_capture_model.

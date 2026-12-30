@@ -685,6 +685,27 @@ def capture_one_breakable(
     )
 
 
+def _capturing_stream() -> bool:
+    # The Foundry capture scope also covers eager steps between segments.
+    if not active():
+        return False
+    import torch
+
+    return torch.cuda.is_current_stream_capturing()
+
+
+def reject_captured_nccl(collective: str) -> None:
+    if not _capturing_stream():
+        return
+    from foundry.integration.vllm import runtime as rt
+
+    if rt.is_capture_active():
+        raise RuntimeError(
+            f"[foundry] NCCL {collective} is inside a captured CUDA graph, which Foundry "
+            "cannot restore; start this model without Foundry"
+        )
+
+
 def eager_all_reduce(
     communicator: Any, in_tensor: Any, out_tensor: Any, *, eager_ok: bool = True
 ) -> Any:
@@ -694,11 +715,7 @@ def eager_all_reduce(
     the eager step (a sum on the current stream) is the same call. Any other
     NCCL all-reduce Foundry captures raises: a restored graph cannot replay a
     captured NCCL kernel."""
-    if not active():
-        return None
-    import torch
-
-    if not torch.cuda.is_current_stream_capturing():
+    if not _capturing_stream():
         # Not captured (warmups, and the eager step itself): vLLM's call.
         return None
     from foundry.integration.vllm import breakable_ops

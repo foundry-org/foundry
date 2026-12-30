@@ -41,6 +41,7 @@ def install() -> None:
     patch_capture_model()
     patch_breakable_capture()
     patch_breakable_nccl_all_reduce()
+    patch_nccl_gather_scatter()
     patch_full_capture()
     _INSTALLED = True
     log.info("[foundry] interim vLLM patches installed")
@@ -460,6 +461,28 @@ def patch_breakable_nccl_all_reduce() -> None:
         return orig(self, in_tensor, out_tensor, *args, **kwargs)
 
     PyNcclCommunicator.all_reduce = patched
+
+
+def patch_nccl_gather_scatter() -> None:
+    """Guard FULL graphs and breakable segments until Foundry can restore NCCL.
+
+    Unlike all-reduce, neither collective has an eager step in EAGER_OPS.
+    """
+    from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+
+    from foundry.integration.vllm import hooks
+
+    def guard(orig):
+        @functools.wraps(orig)
+        def patched(self, *args, **kwargs):
+            if not self.disabled:
+                hooks.reject_captured_nccl(orig.__name__)
+            return orig(self, *args, **kwargs)
+
+        return patched
+
+    PyNcclCommunicator.all_gather = guard(PyNcclCommunicator.all_gather)
+    PyNcclCommunicator.reduce_scatter = guard(PyNcclCommunicator.reduce_scatter)
 
 
 def defaults_only(signature, args, kwargs, names=("op", "stream")) -> bool:
