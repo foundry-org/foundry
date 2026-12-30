@@ -108,9 +108,19 @@ def setup_graph_extension(parallel_config: Any) -> None:
         # until this one writes ``archive.json`` last. Nothing is set up yet: a
         # filesystem error is a native start, not a failed engine.
         try:
-            if workspace_dir.exists():
+            # Only explicit SAVE may replace files. AUTO must never delete
+            # another start's archive or the contents of an unrelated directory.
+            if not cfg.auto_mode and workspace_dir.exists():
                 shutil.rmtree(workspace_dir)
-            workspace_dir.mkdir(parents=True, exist_ok=True)
+            workspace_dir.mkdir(parents=True)
+        except FileExistsError as e:
+            # AUTO only: an earlier SAVE did not finish, or another engine is saving now.
+            from foundry.integration.vllm.hooks import AUTO_REPLACE_HINT
+
+            hint = AUTO_REPLACE_HINT.format(root=cfg.workspace_root)
+            raise Unsupported(
+                "archive", f"{workspace_dir} exists without an archive; {hint}"
+            ) from e
         except OSError as e:
             raise Unsupported("archive", f"SAVE cannot write {workspace_dir}: {e}") from e
     elif cfg.mode == CUDAGraphExtensionMode.LOAD:

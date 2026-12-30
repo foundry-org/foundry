@@ -721,6 +721,61 @@ def _activate_load(tmp_path, monkeypatch, archive_identity):
     monkeypatch.setattr(identity, "vllm_env_digest", lambda _env: "e" * 64)
 
 
+def test_auto_saves_then_loads_the_same_default_archive(tmp_path, monkeypatch):
+    from foundry.integration.vllm import runtime
+
+    _activate_load(tmp_path, monkeypatch, _identity())
+    monkeypatch.setattr(hooks, "_vllm_cache_root", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(runtime, "_state", None)
+    loaded = []
+    monkeypatch.setattr(
+        runtime,
+        "fops",
+        SimpleNamespace(
+            set_allocation_region=lambda *args: True,
+            set_skip_fatbin_processing=lambda enabled: None,
+            load_cuda_modules_and_libraries=loaded.append,
+        ),
+    )
+    for rank in range(2):
+        api.activate(mode="auto", config_path=None)
+        api.before_distributed_init(
+            _vllm_config(
+                parallel_config__rank=rank, compilation_config__cuda_graph_persistence="auto"
+            )
+        )
+        assert config.get_graph_extension_mode() == config.CUDAGraphExtensionMode.SAVE
+    assert not loaded
+
+    root = Path(config.get_workspace_root())
+    for rank in range(2):
+        path = root / f"rank_{rank}" / config.ARCHIVE
+        path.write_text(json.dumps({"identity": hooks._identity}))
+    api.activate(mode="auto", config_path=None)
+    api.before_distributed_init(_vllm_config(compilation_config__cuda_graph_persistence="auto"))
+    assert config.get_graph_extension_mode() == config.CUDAGraphExtensionMode.LOAD
+    assert loaded == [str(root / "rank_0")]
+
+
+@pytest.mark.parametrize("archive", ["partial", "mismatched", "unrelated"])
+def test_auto_never_replaces_an_existing_archive(tmp_path, monkeypatch, archive):
+    _activate_load(tmp_path, monkeypatch, _identity(world_size=8))
+    root = tmp_path / "archive"
+    if archive != "mismatched":
+        (root / "rank_0" / config.ARCHIVE).unlink()
+    if archive == "unrelated":
+        (root / "rank_1" / config.ARCHIVE).unlink()
+    keep = root / "rank_0" / "keep"
+    keep.write_text("untouched")
+    api.activate(mode="auto", config_path=str(tmp_path / "foundry.toml"))
+    with pytest.raises(api.Unsupported) as exc:
+        api.before_distributed_init(_vllm_config(compilation_config__cuda_graph_persistence="auto"))
+    assert exc.value.step == "archive"
+    # The refusal says how to replace the archive.
+    assert f"remove {root} or start once with --cuda-graph-persistence save" in exc.value.reason
+    assert keep.read_text() == "untouched"
+
+
 def test_identity_mismatch_falls_back_natively(tmp_path, monkeypatch):
     archived = _identity(software={"vllm": "0.33.0", "foundry-core": "0.1.0"})
     _activate_load(tmp_path, monkeypatch, archived)
@@ -878,6 +933,19 @@ def test_all_ranks_active_continue_after_the_agreement(tmp_path, monkeypatch):
         monkeypatch.setattr(config, "_config", cfg)
         api.after_distributed_init()
     assert skipped == [1, 1] and all(c.mode == config.CUDAGraphExtensionMode.LOAD for c in cfgs)
+
+
+@pytest.mark.parametrize("mode", ["save", "load"])
+def test_auto_falls_back_if_ranks_select_different_modes(monkeypatch, mode):
+    api.activate(mode="auto", config_path=None)
+    config.get_config().mode = config.CUDAGraphExtensionMode(mode)
+    monkeypatch.setattr(support, "hook_preloaded", lambda: False)
+    # Both active, but neither all loading nor all saving.
+    votes = iter([True, False, False])
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: next(votes))
+    api.after_distributed_init()
+    assert not api.is_active()
+    assert hooks._fallback_step == "distributed init"
 
 
 def test_a_configuration_refusal_joins_no_collective(tmp_path, monkeypatch):

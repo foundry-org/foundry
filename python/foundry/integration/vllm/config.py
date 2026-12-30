@@ -26,7 +26,7 @@ import json
 import logging
 import os
 from collections.abc import Iterable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +80,8 @@ class CUDAGraphExtensionConfig:
     workspace_root: str | None = None
     # Set per rank by runtime.setup_graph_extension: <workspace_root>/rank_<N>.
     workspace_dir: str | None = None
+    # Native vLLM can ask the worker to choose the mode once it knows the GPU.
+    auto_mode: bool = field(default=False, init=False)
     # Space reserved for NCCL's process-dependent allocations. After
     # skip_to_scratch_boundary(), allocations start at base_addr + this size.
     scratch_space_size: str = "2GB"
@@ -97,7 +99,8 @@ class CUDAGraphExtensionConfig:
         """Build from parsed TOML keys; ``mode``, when given, replaces the
         TOML's. Unknown keys are an error: a misspelt switch must not silently
         change what SAVE and LOAD do."""
-        known = ({f.name for f in fields(cls)} - {"workspace_dir"}) | set(RETIRED_SWITCHES)
+        settable = {f.name for f in fields(cls) if f.init} - {"workspace_dir"}
+        known = settable | set(RETIRED_SWITCHES)
         unknown = set(data) - known
         if unknown:
             raise ValueError(f"[foundry] unknown keys in {source}: {sorted(unknown)}")

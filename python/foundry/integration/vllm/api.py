@@ -8,11 +8,11 @@ sit) stays here, and vLLM keeps small, generic call sites that pass values.
 
 Two routes reach them:
 
-- **vLLM's own interface** (``--cuda-graph-persistence {save,load}`` and
+- **vLLM's own interface** (``--enable-cuda-graph-persistence`` and
   ``--cuda-graph-persistence-config <toml>``, a vLLM with
   ``vllm.v1.worker.gpu.cudagraph_persistence``): vLLM's thin Foundry adapter
   imports this module, checks :data:`INTEGRATION_API_VERSION` and calls the
-  functions below from its ``CudaGraphPersistenceBackend`` call sites. Nothing
+  functions below from its ``CudaGraphPersistence`` call sites. Nothing
   is patched.
 - **The interim plugin** (vLLM 0.34): :mod:`.patches` installs a guarded
   stand-in for each missing call site that calls the same function; each
@@ -118,7 +118,7 @@ from typing import Any
 logger = logging.getLogger("vllm.foundry.api")
 
 INTEGRATION_API_VERSION = (1, 3)
-MODES = ("save", "load")
+MODES = ("save", "load", "auto")
 # Path of the Foundry TOML of the engine; unset means the integration is off.
 CONFIG_ENV = "FOUNDRY_VLLM_CONFIG"
 # Optional: replaces the TOML's mode, so one TOML serves SAVE and LOAD.
@@ -149,8 +149,8 @@ class Unsupported(Exception):
 def activate(*, mode: str | None, config_path: str | None) -> bool:
     """Load the Foundry TOML at ``config_path`` (None: the defaults) into this
     process; ``mode``, when given, replaces the TOML's. Returns whether
-    persistence is on (mode ``save`` or ``load``). Idempotent for the same
-    arguments."""
+    persistence is on. In ``auto`` mode workers select SAVE or LOAD once
+    the archive location is known, before distributed initialization."""
     from foundry.integration.vllm.config import (
         CUDAGraphExtensionMode,
         load_graph_extension_config,
@@ -160,7 +160,10 @@ def activate(*, mode: str | None, config_path: str | None) -> bool:
         raise ValueError(f"[foundry] mode must be one of {MODES}, got {mode!r}")
     if config_path is not None and not os.path.isfile(config_path):
         raise FileNotFoundError(f"[foundry] Foundry config {config_path!r} does not exist")
-    cfg = load_graph_extension_config(config_path, mode=mode)
+    # The preloaded hook must collect kernel binaries from process start for
+    # a possible SAVE. LOAD turns collection off when it restores the modules.
+    cfg = load_graph_extension_config(config_path, mode="save" if mode == "auto" else mode)
+    cfg.auto_mode = mode == "auto"
     return cfg.mode != CUDAGraphExtensionMode.NONE
 
 

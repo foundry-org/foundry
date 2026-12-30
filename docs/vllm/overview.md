@@ -66,10 +66,15 @@ LOAD calls between segments). Load only archives you wrote.
 
 ### With vLLM's own interface
 
-A vLLM that has `vllm.v1.worker.gpu.cudagraph_persistence` (the `CudaGraphPersistenceBackend` call sites proposed in
+A vLLM that has `vllm.v1.worker.gpu.cudagraph_persistence` (the call sites proposed in
 vllm-project/vllm#74759) drives Foundry itself, and the plugin stands aside (`FOUNDRY_VLLM_CONFIG` is ignored with a
 warning). The mode comes from the flag, the TOML from `--cuda-graph-persistence-config` (optional: without it, the
-defaults of `config.py`, including the keyed archive under `VLLM_CACHE_ROOT`):
+defaults of `config.py`, including the keyed archive under `VLLM_CACHE_ROOT`).
+
+Use `--enable-cuda-graph-persistence` on every start to save into a fresh location and load on later starts.
+Workers resolve the mode after computing the engine identity. Automatic mode leaves incomplete or mismatched
+archives untouched and falls back to native capture. Use explicit `save` to replace an archive or `load` for
+read-only use.
 
 ```bash
 vllm serve Qwen/Qwen3-30B-A3B-FP8 -tp 4 --cuda-graph-persistence save \

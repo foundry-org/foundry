@@ -107,6 +107,10 @@ def child_environment(environ: Mapping[str, str]) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+# Automatic mode never replaces an archive; the log says how to.
+AUTO_REPLACE_HINT = "remove {root} or start once with --cuda-graph-persistence save to replace it"
+
+
 def before_distributed_init(vllm_config: Any) -> None:
     """Refuse what cannot be persisted (raise ``Unsupported``), disable custom
     all-reduce, then set up the region (and, on LOAD, the CUDA modules) before
@@ -123,6 +127,10 @@ def before_distributed_init(vllm_config: Any) -> None:
         return
     _vllm_config = vllm_config
     cfg = get_config()
+    if cfg.auto_mode and not getattr(
+        vllm_config.compilation_config, "cuda_graph_persistence", None
+    ):
+        raise Unsupported("config", "automatic mode requires vLLM's native persistence interface")
     refused = support.config_unsupported_reason(vllm_config)
     if refused is not None:
         reason, quiet = refused
@@ -162,11 +170,24 @@ def before_distributed_init(vllm_config: Any) -> None:
     if cfg.workspace_root is None:
         cfg.workspace_root = fconfig.default_workspace_root(_vllm_cache_root(), _identity)
         log.info("[foundry] archive %s (default under VLLM_CACHE_ROOT)", cfg.workspace_root)
+    if cfg.auto_mode:
+        # A rank publishes archive.json only after all ranks have joined
+        # distributed init. A partial archive must pass the same checks as LOAD.
+        root = Path(cfg.workspace_root)
+        try:
+            if any(
+                (root / f"rank_{r}" / fconfig.ARCHIVE).exists() for r in range(parallel.world_size)
+            ):
+                cfg.mode = CUDAGraphExtensionMode.LOAD
+        except OSError as e:
+            raise Unsupported("archive", f"cannot inspect {root}: {e}") from e
     if cfg.mode == CUDAGraphExtensionMode.LOAD:
         reason = identity.archive_unusable_reason(
             cfg.workspace_root, range(parallel.world_size), _identity
         )
         if reason is not None:
+            if cfg.auto_mode:
+                reason += f"; {AUTO_REPLACE_HINT.format(root=cfg.workspace_root)}"
             raise Unsupported("archive", reason)
 
     from foundry.integration.vllm import runtime as rt
@@ -198,10 +219,12 @@ def _vllm_cache_root() -> str:
 def after_distributed_init() -> None:
     """Every rank, active or not, right after vLLM's distributed init: the
     ranks agree (one CPU-group all-reduce) whether every one of them is still
-    active, before any other Foundry collective. When one fell back, all do.
+    active. Automatic mode also checks that all ranks selected the same mode.
+    When one fell back, all do.
     After a refusal of the configuration (``SHARED_REFUSAL_STEPS``) there is
     nothing to agree on, and no collective runs."""
-    if get_config() is None:
+    cfg = get_config()
+    if cfg is None:
         return
     ok = active()
     if not ok and _fallback_step in SHARED_REFUSAL_STEPS:
@@ -215,6 +238,13 @@ def after_distributed_init() -> None:
                 "distributed init", "another rank of this engine cannot persist its CUDA graphs"
             )
         return
+    if cfg.auto_mode:
+        # Different GPUs or cache mounts can lead ranks to different archives.
+        # Agree before SAVE and LOAD enter different sequences of collectives.
+        loading = cfg.mode == CUDAGraphExtensionMode.LOAD
+        if not _all_ranks_agree(loading) and not _all_ranks_agree(not loading):
+            deactivate("distributed init", "ranks selected different persistence modes")
+            return
     _runtime().skip_to_scratch_boundary()
 
 
