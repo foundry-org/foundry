@@ -9,6 +9,9 @@
   stand in for the vLLM hooks until they exist. SAVE and LOAD size memory from
   a plan that the first SAVE of an engine measures, without vLLM's profiling.
   See `docs/vllm/overview.md`.
+- **vLLM breakable PIECEWISE graphs (integration API 1.1).** The segments are
+  archived and restored, the eager steps between them (attention, the DSA
+  indexer, NCCL all-reduces) are rebuilt on LOAD; validated on GLM-5.3 TP4.
 
 ## Breaking
 

@@ -1,0 +1,442 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the Foundry project
+"""Foundry SAVE/LOAD of vLLM breakable (PIECEWISE) CUDA graphs.
+
+A breakable capture (``vllm/compilation/breakable_cudagraph.py``) is an
+ordered chain of plain CUDA graph segments with eager steps between them:
+every ``@eager_break_during_capture`` op (attention, the DSA indexer, the NCCL
+all-reduce below, ...) ends the current segment, runs once on the capture
+stream, is recorded as ``lambda: fn(*weak_args, **weak_kwargs)`` for replay,
+and a new segment begins.
+
+SAVE  each segment is captured into a Foundry graph (same pool, current
+      stream) and archived as a PIECEWISE graph with the segment index in the
+      piecewise slot, so LOAD's ``start_graph_builds`` picks it up in capture
+      order. Every eager step is described in ``bcg_<descriptor>.json``: the
+      callee (module + qualname), the argument structure with tensors as
+      (ptr, shape, stride, dtype), modules by their qualified name in the
+      model, layer names and scalars by value; the entry's output likewise.
+LOAD  no capture and no forward: the segment graphs are restored in archived
+      order and each eager step is rebuilt from the archive (tensor views at
+      the archived addresses, modules looked up by name in the LOAD model,
+      the callee re-imported).
+
+Under Foundry's VMM region the activation addresses are identical on SAVE and
+LOAD, so a tensor is archived by address. SAVE therefore checks that every
+tensor of an eager step (and of the entry's output) lies in the region; one
+outside it (memory not at a fixed address, such as weights attached over CUDA
+IPC) fails the SAVE with its address, since LOAD would read it at SAVE's
+address. An eager step with an argument that is not a tensor, module, scalar,
+string, None or container of those fails the SAVE too.
+"""
+
+from __future__ import annotations
+
+import functools
+import importlib
+import json
+import logging
+import os
+import time
+from typing import Any
+
+import torch
+from vllm.compilation import breakable_cudagraph as bcg
+from vllm.config import CUDAGraphMode
+from vllm.distributed import parallel_state
+from vllm.utils.torch_utils import LayerName
+
+from foundry.graph import CUDAGraph as FoundryCUDAGraph
+from foundry.integration.vllm import graph_ops
+from foundry.integration.vllm import runtime as rt
+from foundry.integration.vllm.config import (
+    CUDAGraphExtensionMode,
+    get_graph_extension_mode,
+    require_workspace_dir,
+)
+
+log = logging.getLogger("vllm.foundry.breakable_ops")
+
+_STATS = {"saved": 0, "restored": 0, "segments": 0, "breaks": 0, "empty": 0}
+
+
+def stats() -> dict[str, Any]:
+    return dict(_STATS)
+
+
+# ---------------------------------------------------------------------------
+# NCCL all-reduce as an eager step
+# ---------------------------------------------------------------------------
+
+
+def _pynccl_communicator(group_name: str):
+    """The PyNccl communicator of the process group named ``group_name``."""
+    for ref in parallel_state._groups.values():
+        coordinator = ref()
+        communicator = None if coordinator is None else coordinator.device_communicator
+        pynccl = None if communicator is None else communicator.pynccl_comm
+        if pynccl is not None and pynccl.group.group_name == group_name:
+            return pynccl
+    raise LookupError(f"[foundry] no PyNccl communicator for group {group_name!r}")
+
+
+def nccl_all_reduce_into(inp: torch.Tensor, out: torch.Tensor, group_name: str) -> None:
+    """NCCL all-reduce of ``inp`` into ``out``: an eager step of breakable graphs.
+
+    Module-level so the archive can name it and LOAD can call it again.
+    """
+    _pynccl_communicator(group_name).all_reduce(inp, out_tensor=out)
+
+
+_eager_nccl_all_reduce_into = bcg.eager_break_during_capture(nccl_all_reduce_into)
+
+
+def eager_nccl_all_reduce(communicator: Any, in_tensor: torch.Tensor, out_tensor: Any) -> Any:
+    """Inside a breakable capture: run the all-reduce as an eager step.
+
+    A captured NCCL kernel reads work descriptors from device buffers NCCL
+    allocates and fills during the capture. LOAD restores the graph but never
+    runs that capture, so the buffers do not exist there. As an eager step the
+    all-reduce runs with this process's NCCL state; its output is allocated
+    during the capture, so its address is fixed for the segments that read it.
+    Returns None outside a breakable capture (the caller runs NCCL as usual).
+    """
+    if bcg.BreakableCUDAGraphCapture.current() is None:
+        return None
+    if not torch.cuda.is_current_stream_capturing():
+        return None
+    if out_tensor is None:
+        out_tensor = torch.empty_like(in_tensor)
+    _eager_nccl_all_reduce_into(in_tensor, out_tensor, communicator.group.group_name)
+    return out_tensor
+
+
+# ---------------------------------------------------------------------------
+# Archive description of eager steps
+# ---------------------------------------------------------------------------
+
+
+def _desc_key(bd) -> str:
+    reqs = bd.num_reqs if bd.num_reqs is not None else "N"
+    return f"t{bd.num_tokens}_r{reqs}_{'U' if bd.uniform else 'X'}_l{bd.num_active_loras}"
+
+
+def _meta_path(workspace_dir: str, bd) -> str:
+    return os.path.join(workspace_dir, "bcg_{}.json".format(_desc_key(bd)))
+
+
+def _tensor_meta(t: torch.Tensor) -> dict[str, Any]:
+    return dict(
+        ptr=t.data_ptr(),
+        shape=list(t.shape),
+        stride=list(t.stride()),
+        dtype=str(t.dtype).removeprefix("torch."),
+        device=t.device.index or 0,
+        numel=t.numel(),
+    )
+
+
+def tensor_from_ptr(ptr: int, shape, stride, dtype: torch.dtype, device: int) -> torch.Tensor:
+    """Non-owning view of device memory at ``ptr`` (owned by the graph pool /
+    VMM region). Built as a uint8 view through ``__cuda_array_interface__``
+    (which cannot describe bf16/fp8), then reinterpreted with the archived
+    dtype, shape and stride."""
+    itemsize = torch.empty((), dtype=dtype).element_size()
+    if any(s == 0 for s in shape):
+        return torch.empty(shape, dtype=dtype, device=f"cuda:{device}")
+    span = 1 + sum((s - 1) * st for s, st in zip(shape, stride))
+    nbytes = span * itemsize
+
+    class _View:
+        __cuda_array_interface__ = dict(
+            shape=(nbytes,), typestr="|u1", data=(int(ptr), False), version=3, strides=None
+        )
+
+    with torch.cuda.device(device):
+        base = torch.as_tensor(_View(), device=f"cuda:{device}")
+    return base.view(dtype).as_strided(list(shape), list(stride))
+
+
+def region_bounds() -> tuple[int, int]:
+    """[start, end) of Foundry's VMM region in this process."""
+    from foundry.allocation_region import parse_size
+    from foundry.integration.vllm.config import get_config
+
+    cfg = get_config()
+    return cfg.base_addr, cfg.base_addr + parse_size(cfg.region_size)
+
+
+class _Spec:
+    """Archive the argument structure of an eager step. With ``region``
+    (``[start, end)``), every tensor must be a CUDA tensor inside it."""
+
+    def __init__(self, module_names: dict[int, str], region: tuple[int, int] | None = None):
+        self.module_names = module_names
+        self.region = region
+        self.tensors: list[dict[str, Any]] = []
+
+    def _check_address(self, t: torch.Tensor) -> None:
+        if self.region is None or t.numel() == 0:
+            return
+        start, end = self.region
+        first = t.data_ptr()
+        last = first + (1 + sum((s - 1) * st for s, st in zip(t.shape, t.stride()))) * (
+            t.element_size()
+        )
+        if not t.is_cuda or first < start or last > end:
+            raise RuntimeError(
+                f"breakable SAVE: an eager step reads a {t.device} tensor at {first:#x} outside "
+                f"Foundry's region [{start:#x}, {end:#x}); LOAD would read it at SAVE's address. "
+                "Start this model without Foundry, or keep that memory in the region"
+            )
+
+    def walk(self, o: Any) -> Any:
+        if isinstance(o, torch.Tensor):
+            self._check_address(o)
+            self.tensors.append(_tensor_meta(o))
+            return {"t": len(self.tensors) - 1}
+        if o is None or isinstance(o, (bool, int, float, str)):
+            return {"v": o}
+        if isinstance(o, torch.dtype):
+            return {"dtype": str(o).removeprefix("torch.")}
+        if isinstance(o, tuple):
+            return {"tuple": [self.walk(e) for e in o]}
+        if isinstance(o, list):
+            return {"list": [self.walk(e) for e in o]}
+        if isinstance(o, dict):
+            return {"dict": {k: self.walk(v) for k, v in o.items()}}
+        if isinstance(o, LayerName):  # attention ops pass the layer name wrapped
+            return {"layer_name": o.value}
+        if isinstance(o, torch.nn.Module):
+            name = self.module_names.get(id(o))
+            if name is None:
+                raise TypeError(
+                    "breakable SAVE: eager step holds a module that is not part of the "
+                    "model: {}".format(type(o).__qualname__)
+                )
+            return {"module": name}
+        raise TypeError(
+            f"breakable SAVE: eager step holds an unsupported object "
+            f"{type(o).__qualname__} ({repr(o)[:80]})"
+        )
+
+
+def _build(spec: Any, tensors: list[torch.Tensor], root: torch.nn.Module) -> Any:
+    if "t" in spec:
+        return tensors[spec["t"]]
+    if "v" in spec:
+        return spec["v"]
+    if "dtype" in spec:
+        return getattr(torch, spec["dtype"])
+    if "tuple" in spec:
+        return tuple(_build(e, tensors, root) for e in spec["tuple"])
+    if "list" in spec:
+        return [_build(e, tensors, root) for e in spec["list"]]
+    if "dict" in spec:
+        return {k: _build(v, tensors, root) for k, v in spec["dict"].items()}
+    if "module" in spec:
+        return root if spec["module"] == "" else root.get_submodule(spec["module"])
+    if "layer_name" in spec:
+        return LayerName(spec["layer_name"])
+    raise ValueError("bad spec node {!r}".format(spec))
+
+
+def _rebuild_tensors(metas: list[dict[str, Any]]) -> list[torch.Tensor]:
+    """Views at the archived addresses (SAVE checked they are in the region)."""
+    return [
+        tensor_from_ptr(m["ptr"], m["shape"], m["stride"], getattr(torch, m["dtype"]), m["device"])
+        for m in metas
+    ]
+
+
+def _callee_ref(fn) -> dict[str, str]:
+    mod = getattr(fn, "__module__", None)
+    qual = getattr(fn, "__qualname__", None)
+    if not mod or not qual or "<locals>" in qual or "<lambda>" in qual:
+        raise TypeError("breakable SAVE: eager callee {!r} is not importable by name".format(fn))
+    return {"module": mod, "qualname": qual}
+
+
+def _resolve_callee(ref: dict[str, str]):
+    """The importable attribute is the decorated wrapper; outside a capture it
+    calls the op directly."""
+    obj: Any = importlib.import_module(ref["module"])
+    for part in ref["qualname"].split("."):
+        obj = getattr(obj, part)
+    return obj
+
+
+def _closure_parts(fn) -> tuple[Any, tuple, dict]:
+    """``lambda: fn(*weak_args, **weak_kwargs)`` from eager_break_during_capture."""
+    names = fn.__code__.co_freevars
+    cells = dict(zip(names, (c.cell_contents for c in (fn.__closure__ or ()))))
+    if not {"fn", "weak_args", "weak_kwargs"} <= set(cells):
+        raise TypeError("breakable SAVE: unexpected eager step shape, free vars {!r}".format(names))
+    return cells["fn"], cells["weak_args"], cells["weak_kwargs"]
+
+
+def model_root(wrapper) -> torch.nn.Module:
+    root = wrapper.unwrap() if hasattr(wrapper, "unwrap") else wrapper.runnable
+    while not isinstance(root, torch.nn.Module) and hasattr(root, "__self__"):
+        root = root.__self__  # bound forward
+    if not isinstance(root, torch.nn.Module):
+        raise TypeError("breakable: cannot find the model module behind {!r}".format(wrapper))
+    return root
+
+
+# ---------------------------------------------------------------------------
+# SAVE: Foundry-backed segments + eager-step archive
+# ---------------------------------------------------------------------------
+
+
+class _SaveCapture(bcg.BreakableCUDAGraphCapture):
+    """A breakable capture whose segments are Foundry graphs, archived as they
+    end, and whose eager steps are described for LOAD."""
+
+    def __init__(self, pool, bd, workspace_dir: str, module_names: dict[int, str], state):
+        super().__init__(pool=pool)
+        self._bd = bd
+        self._workspace_dir = workspace_dir
+        self._module_names = module_names
+        self._state = state
+        # ["g", seg_index] | ["empty"] | ["e", break_index]
+        self.items: list[list[Any]] = []
+        self.breaks: list[dict[str, Any]] = []
+        self._seg = 0
+        self._region = region_bounds()
+
+    def _begin_segment(self) -> None:
+        g = FoundryCUDAGraph()
+        if self.pool is not None:
+            g.capture_begin(pool=self.pool)
+        else:
+            g.capture_begin()
+        self._current_graph = g
+        self._capturing = True
+
+    def _end_segment(self) -> None:
+        if not self._capturing:
+            return
+        g = self._current_graph
+        g.capture_end()
+        name = graph_ops.build_graph_filename(
+            self._state.capture_index, CUDAGraphMode.PIECEWISE, self._bd, self._seg
+        )
+        try:
+            g.save(os.path.join(self._workspace_dir, name), None)
+        except RuntimeError as e:
+            if "no nodes" not in str(e):
+                raise
+            self.items.append(["empty"])  # nothing captured between two breaks
+            _STATS["empty"] += 1
+        else:
+            self.items.append(["g", self._seg])
+            self._state.capture_index += 1
+            self._seg += 1
+        self.segments.append(g.replay)
+        self._num_graphs += 1
+        self._current_graph = None
+        self._capturing = False
+
+    def add_eager(self, fn):
+        callee, weak_args, weak_kwargs = _closure_parts(fn)
+        spec = _Spec(self._module_names, self._region)
+        rec = dict(
+            callee=_callee_ref(callee),
+            args=spec.walk(tuple(weak_args)),
+            kwargs=spec.walk(dict(weak_kwargs)),
+        )
+        rec["tensors"] = spec.tensors
+        self._end_segment()
+        self.items.append(["e", len(self.breaks)])
+        self.breaks.append(rec)
+        result = fn()
+        self.segments.append(fn)
+        self._num_eager_breaks += 1
+        self._begin_segment()
+        return result
+
+
+def _save(key, capture_fn, pool, model, input_addresses):
+    ws = require_workspace_dir()
+    module_names = {id(m): n for n, m in model.named_modules()}
+    capture = _SaveCapture(pool, key, ws, module_names, rt.get_state())
+    rt.set_capture_active(True)
+    try:
+        output = capture_fn(capture)
+    finally:
+        rt.set_capture_active(False)
+    spec = _Spec({}, capture._region)
+    out_spec = spec.walk(output)
+    meta = dict(
+        schema=1,
+        descriptor=_desc_key(key),
+        items=capture.items,
+        breaks=capture.breaks,
+        output=dict(spec=out_spec, tensors=spec.tensors),
+        input_addresses=input_addresses,
+    )
+    with open(_meta_path(ws, key), "w") as f:
+        json.dump(meta, f)
+    segments = sum(1 for i in capture.items if i[0] == "g")
+    _STATS["saved"] += 1
+    _STATS["segments"] += segments
+    _STATS["breaks"] += len(capture.breaks)
+    log.info(
+        "[foundry] breakable SAVE %s: %d segments, %d breaks",
+        _desc_key(key),
+        segments,
+        len(capture.breaks),
+    )
+    return capture, output
+
+
+def _restore(key, pool, model, input_addresses):
+    t0 = time.perf_counter()
+    ws = require_workspace_dir()
+    state = rt.get_state()
+    with open(_meta_path(ws, key)) as f:
+        meta = json.load(f)
+    if meta.get("input_addresses") and meta["input_addresses"] != input_addresses:
+        raise RuntimeError(f"breakable LOAD {_desc_key(key)}: input addresses differ from SAVE")
+    capture = bcg.BreakableCUDAGraphCapture(pool=pool)
+    for item in meta["items"]:
+        if item[0] == "empty":
+            continue
+        if item[0] == "g":
+            ident = (CUDAGraphMode.PIECEWISE, key, item[1])
+            graph, out = graph_ops.finish_graph_load(ident)
+            state.loaded_graphs[ident] = (graph, out)
+            capture.segments.append(graph.replay)
+            capture._num_graphs += 1
+        else:
+            b = meta["breaks"][item[1]]
+            tensors = _rebuild_tensors(b["tensors"])
+            callee = _resolve_callee(b["callee"])
+            a = _build(b["args"], tensors, model)
+            kw = _build(b["kwargs"], tensors, model)
+            capture.segments.append(functools.partial(callee, *a, **kw))
+            capture._num_eager_breaks += 1
+    outs = _rebuild_tensors(meta["output"]["tensors"])
+    output = _build(meta["output"]["spec"], outs, model)
+    state.loaded_graphs[("breakable-output", key)] = (None, output)
+    _STATS["restored"] += 1
+    log.info(
+        "[foundry] breakable LOAD %s: %r in %.3f s",
+        _desc_key(key),
+        capture,
+        time.perf_counter() - t0,
+    )
+    return capture, output
+
+
+def capture_one_breakable(key, capture_fn, *, pool, model, input_addresses):
+    """``api.capture_one_breakable``: SAVE runs ``capture_fn`` under a capture
+    whose segments are Foundry graphs and archives the segments and the eager
+    steps; LOAD restores them without calling it. Returns ``(capture, output)``."""
+    mode = get_graph_extension_mode()
+    if mode == CUDAGraphExtensionMode.SAVE:
+        return _save(key, capture_fn, pool, model, input_addresses)
+    if mode == CUDAGraphExtensionMode.LOAD:
+        return _restore(key, pool, model, input_addresses)
+    raise RuntimeError(f"[foundry] capture_one_breakable called with mode {mode}")
