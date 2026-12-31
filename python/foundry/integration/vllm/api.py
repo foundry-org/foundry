@@ -347,7 +347,7 @@ def capture_scope(
     graph_manager: Any = None,
 ):
     """Context manager around a capture set of ``GPUModelRunner.capture_model``;
-    1.0 persists ``kind="decoder"`` (vLLM 0.34 captures every graph in one set).
+    1.0 persists ``kind="decoder"`` (vLLM captures every graph in one set).
     ``model_state``: the runner's; one that captures graphs of its own
     (``ModelState.capture_inner_cudagraphs``) makes every rank start natively.
     Before: the buffers that need the capture's objects (``prepare.ENTRIES``:

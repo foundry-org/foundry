@@ -7,7 +7,7 @@ Foundry ships two inference-engine integrations that wrap an unmodified serving 
 | vLLM | `foundry/python/foundry/integration/vllm/` | [`vllm/overview.md`](vllm/overview.md) |
 | SGLang | `foundry/python/foundry/integration/sglang/` | [`sglang/overview.md`](sglang/overview.md) |
 
-vLLM (V2 model runner, stock vLLM 0.34.x, experimental): a `vllm.general_plugins` entry point activates the integration when `FOUNDRY_VLLM_CONFIG` names a Foundry TOML; until vLLM has call sites for `foundry.integration.vllm.api`, source-pinned monkey-patches stand in for them, one per hook. SGLang: SGLang declares Foundry as an optional dependency and calls `foundry.integration.sglang.api` from its own call sites through `sglang.srt.utils.foundry_adapter` (`--cuda-graph-persistence {save,load}`); no shim, no monkey-patches. Everything substantive — VMM region setup, graph save/load, warmup skipping — lives in the foundry package.
+vLLM (V2 model runner, stock vLLM 0.34.x and 0.36.x, experimental): a `vllm.general_plugins` entry point activates the integration when `FOUNDRY_VLLM_CONFIG` names a Foundry TOML; until vLLM has call sites for `foundry.integration.vllm.api`, source-pinned monkey-patches stand in for them, one per hook. SGLang: SGLang declares Foundry as an optional dependency and calls `foundry.integration.sglang.api` from its own call sites through `sglang.srt.utils.foundry_adapter` (`--cuda-graph-persistence {save,load}`); no shim, no monkey-patches. Everything substantive — VMM region setup, graph save/load, warmup skipping — lives in the foundry package.
 
 For the checks an integration needs before reusing one rank's capture across a world, see [Shared rank-bound archives](shared-archive.md).
 
@@ -16,7 +16,7 @@ For the checks an integration needs before reusing one rank's capture across a w
 ```mermaid
 flowchart BT
     subgraph engine["Host engine (call sites only; vLLM: none yet)"]
-        VLLM["vLLM 0.34 (stock)<br/>no edits"]
+        VLLM["vLLM 0.34, 0.36 (stock)<br/>no edits"]
         SGL["SGLang core<br/>call sites in 10 files"]
     end
 

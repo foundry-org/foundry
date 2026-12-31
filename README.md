@@ -93,7 +93,7 @@ windows). Every SGLang configuration is validated with the full decode-graph set
 (batch sizes 1..256) for restore time, per-token latency and greedy-output
 equality against unmodified SGLang; see [`docs/sglang/validated-configs.md`](docs/sglang/validated-configs.md).
 
-The vLLM integration targets vLLM's V2 model runner on stock vLLM 0.34.x (a
+The vLLM integration targets vLLM's V2 model runner on stock vLLM 0.34.x and 0.36.x (a
 `vllm.general_plugins` entry point; the V1-runner integration that needed a vLLM
 fork is gone). It is experimental: validated with 1 GPU, TP2 and TP4
 (Qwen3-30B-A3B, FULL decode graphs) and with TP4 and expert parallelism (GLM-5.3,

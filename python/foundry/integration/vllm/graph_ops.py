@@ -44,7 +44,7 @@ log = logging.getLogger("vllm.foundry.graph_ops")
 # (runtime_mode, batch_descriptor, piecewise or breakable segment index)
 @dataclass(frozen=True)
 class FullGraphKey:
-    """The archive key of a FULL graph: vLLM 0.34's ``BatchDescriptor`` fields
+    """The archive key of a FULL graph: vLLM's ``BatchDescriptor`` fields
     plus ``max_query_len``, which the V2 runner also keys FULL graphs by
     (``BatchExecutionDescriptor``). Breakable entries keep vLLM's
     ``BatchDescriptor`` (their key has no ``max_query_len``)."""
@@ -66,7 +66,7 @@ GraphIdentifier = tuple[CUDAGraphMode, "FullGraphKey | BatchDescriptor", "int | 
 
 def graph_identifier_of(desc: Any) -> FullGraphKey:
     """The archive key of a V2 runner capture descriptor
-    (``cudagraph_utils.BatchExecutionDescriptor``): every field vLLM 0.34 keys
+    (``cudagraph_utils.BatchExecutionDescriptor``): every field vLLM keys
     FULL graphs by except ``num_ubatches`` (DBO, refused before capture), so
     two captured graphs never share an archive name."""
     return FullGraphKey(

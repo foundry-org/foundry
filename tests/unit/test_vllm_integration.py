@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the Foundry project
 """vLLM V2 integration without a GPU: config and activation, the API version,
 the source guards, configuration refusals and the archive identity check.
-Plain namespaces stand in for vLLM's config; the cases that need vLLM 0.34
+Plain namespaces stand in for vLLM's config; the cases that need vLLM
 itself skip without it.
 
     pytest tests/unit/test_vllm_integration.py -v
@@ -350,19 +350,42 @@ def test_capture_one_persists_only_inside_a_capture_scope(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _all_pinned():
-    return {**support.PATCHED_SOURCES, **support.CAPTURE_HOOK_SOURCES}
+def _all_pinned(version="0.34.0"):
+    pinned = support.pinned_sources(
+        version, {**support.PATCHED_SOURCES, **support.CAPTURE_HOOK_SOURCES}
+    )
+    return {**pinned, **support.ADDED_IN_036}
 
 
-def test_guard_accepts_the_pinned_source():
-    pinned = _all_pinned()
+@pytest.mark.parametrize("version", ["0.34.0", "0.36.0"])
+def test_guard_accepts_the_pinned_source(version):
+    pinned = _all_pinned(version)
     assert (
-        support.source_unsupported_reason("0.34.0", has_capture_hook=False, digest=pinned.get)
+        support.source_unsupported_reason(version, has_capture_hook=False, digest=pinned.get)
         is None
     )
 
 
-@pytest.mark.parametrize("version", ["0.35.0", "0.33.2", "1.34.0", "not-a-version"])
+@pytest.mark.parametrize(("version", "other"), [("0.34.0", "0.36.0"), ("0.36.0", "0.34.0")])
+def test_guard_refuses_the_source_of_the_other_release(version, other):
+    reason = support.source_unsupported_reason(
+        version, has_capture_hook=False, digest=_all_pinned(other).get
+    )
+    assert f"differs from the vLLM {version} source" in reason
+    assert "CudaGraphManager.capture" in reason
+
+
+def test_every_changed_pin_names_a_pinned_function():
+    tables = {
+        **support.PATCHED_SOURCES,
+        **support.SPAWN_SOURCES,
+        **support.CAPTURE_HOOK_SOURCES,
+    }
+    for target, digest in support.CHANGED_IN_036.items():
+        assert digest != tables[target]
+
+
+@pytest.mark.parametrize("version", ["0.35.0", "0.33.2", "0.37.0", "1.34.0", "not-a-version"])
 def test_guard_refuses_another_series(version):
     reason = support.source_unsupported_reason(
         version, has_capture_hook=False, digest=_all_pinned().get
@@ -370,10 +393,10 @@ def test_guard_refuses_another_series(version):
     assert reason is not None and version in reason
 
 
-@pytest.mark.parametrize("version", ["0.34.0", "0.34.1", "0.34.2rc1", "0.34.1.dev3+gabc"])
+@pytest.mark.parametrize("version", ["0.34.1", "0.34.2rc1", "0.34.1.dev3+gabc", "0.36.1"])
 def test_guard_accepts_patch_releases_with_matching_source(version):
     reason = support.source_unsupported_reason(
-        version, has_capture_hook=False, digest=_all_pinned().get
+        version, has_capture_hook=False, digest=_all_pinned(version).get
     )
     assert reason is None
 
@@ -423,6 +446,9 @@ def test_private_functions_called_directly_are_pinned():
 def test_spawn_guard():
     pinned = dict(support.SPAWN_SOURCES)
     assert support.spawn_unsupported_reason("0.34.1", digest=pinned.get) is None
+    changed = support.pinned_sources("0.36.0", pinned)
+    assert support.spawn_unsupported_reason("0.36.0", digest=changed.get) is None
+    assert support.spawn_unsupported_reason("0.36.0", digest=pinned.get) is not None
     assert "0.35.0" in support.spawn_unsupported_reason("0.35.0", digest=pinned.get)
     target = "vllm.utils.numa_utils:configure_subprocess"
     reason = support.spawn_unsupported_reason(

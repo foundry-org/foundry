@@ -20,6 +20,9 @@
   Models that need a warm-up start natively (any layer that runs a Marlin
   kernel; Kimi K3's KV-balanced MLA). A SAVE whose breakable captures leave a buffer
   behind names it and writes no archive.
+- **vLLM 0.36.** The plugin runs on stock vLLM 0.34.x and 0.36.x. On 0.36 the
+  Qwen3.5 and Qwen3.6 hybrid models no longer compile their prefill kernels at
+  the first request of every LOAD (FlashInfer 0.7.6 keeps them on disk).
 
 ## Breaking
 

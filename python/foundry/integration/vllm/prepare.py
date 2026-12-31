@@ -115,6 +115,19 @@ def _init_inductor(ctx: Context) -> None:
     lazy_init(ctx.device)
 
 
+def _probe_norm_cluster_size(_ctx: Context) -> None:
+    """The driver probe of FlashInfer's CuTe norm kernels (FlashInfer 0.7.6:
+    ``_probe_max_cluster_n``, cached per device). The first norm of a process
+    loads a small CUDA module to ask for the largest cluster a kernel may launch
+    with; inside a capture that invalidates the capture. A no-op with an older
+    FlashInfer."""
+    try:
+        from flashinfer.norm.utils import _probe_max_cluster_n
+    except ImportError:
+        return
+    _probe_max_cluster_n(torch.cuda.current_device())
+
+
 # ---------------------------------------------------------------------------
 # Attention
 # ---------------------------------------------------------------------------
@@ -268,6 +281,25 @@ def _make_all_reduce_workspace(ctx: Context) -> None:
     fused._can_use_flashinfer(probe, ctx.selection.tp_size)
 
 
+_FUSED_NORM = "vllm.models.common.ops.fused_allreduce_rms_norm"
+
+
+def _make_zero_residual(ctx: Context) -> None:
+    """The zeros vLLM 0.36 passes to the fused all-reduce + RMSNorm for a layer
+    without a residual (Hunyuan V4 Flash), one all-reduce limit large (at most
+    64 MiB). vLLM refuses to make them inside a capture. vLLM 0.34 has none."""
+    from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import _can_use_flashinfer
+    from vllm.models.common.ops import fused_allreduce_rms_norm as fused
+
+    if not hasattr(fused, "_zero_residual"):
+        return
+    model = ctx.vllm_config.model_config
+    probe = torch.empty((1, model.get_hidden_size()), dtype=model.dtype, device=_device())
+    ok, max_tokens = _can_use_flashinfer(probe, ctx.selection.tp_size)
+    if ok:
+        fused._zero_residual(probe, max_tokens)
+
+
 # ---------------------------------------------------------------------------
 # MoE, graph outputs, cuBLAS
 # ---------------------------------------------------------------------------
@@ -330,6 +362,7 @@ def _make_cublas_workspaces(_ctx: Context) -> None:
 # In the order they run. The order is part of the memory layout.
 ENTRIES: tuple[Entry, ...] = (
     Entry("DeepGEMM", SIZING, _always, _init_deep_gemm),
+    Entry("FlashInfer norm probe", SIZING, _always, _probe_norm_cluster_size),
     Entry(
         "FlashInfer attention workspace",
         SIZING,
@@ -366,6 +399,13 @@ ENTRIES: tuple[Entry, ...] = (
         _module_global(
             "vllm.distributed.device_communicators.flashinfer_all_reduce", "_fi_ar_workspace"
         ),
+    ),
+    Entry(
+        "zero residual of the fused norm",
+        SIZING,
+        lambda s: s.tp_size > 1 and "fused_allreduce_rms_norm" in s.functions,
+        _make_zero_residual,
+        lambda: bool(getattr(sys.modules.get(_FUSED_NORM), "_zero_residuals", None)),
     ),
     Entry(
         "DSA indexer unit scales",

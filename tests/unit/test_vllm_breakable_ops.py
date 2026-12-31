@@ -4,7 +4,7 @@
 encoding of breakable_ops and the pynccl collective routing.
 
 CPU only (needs torch, not a GPU). Without vLLM installed, minimal stand-ins
-for the few vLLM names breakable_ops imports are used; with vLLM 0.34 the real
+for the few vLLM names breakable_ops imports are used; with vLLM the real
 ones. GPU parity is covered by the SAVE/LOAD runs in docs/vllm/overview.md.
 
     pytest tests/unit/test_vllm_breakable_ops.py -v

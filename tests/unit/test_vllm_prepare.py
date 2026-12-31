@@ -274,6 +274,43 @@ def test_deep_gemm_is_initialized_before_the_first_capture(monkeypatch, supporte
     prepare._init_deep_gemm(CTX)  # absent: no error
 
 
+def test_the_norm_cluster_probe_runs_before_the_first_capture(monkeypatch):
+    """FlashInfer 0.7.6 loads a CUDA module at a process's first norm, which
+    invalidates a capture; an older FlashInfer has no probe."""
+    calls = []
+    norm_utils = _modules(
+        monkeypatch,
+        flashinfer__norm__utils=dict(_probe_max_cluster_n=lambda device: calls.append(device)),
+    )
+    monkeypatch.setattr(prepare.torch.cuda, "current_device", lambda: 3)
+    prepare._probe_norm_cluster_size(CTX)
+    assert calls == [3]
+    del norm_utils._probe_max_cluster_n
+    prepare._probe_norm_cluster_size(CTX)  # FlashInfer 0.7.3: no error
+    assert calls == [3]
+
+
+@pytest.mark.parametrize("release, ok", [("0.36", True), ("0.36", False), ("0.34", True)])
+def test_the_zero_residual_is_as_large_as_the_largest_fused_all_reduce(monkeypatch, release, ok):
+    monkeypatch.setattr(prepare, "_device", lambda: "cpu")
+    made = []
+    _modules(
+        monkeypatch,
+        vllm__model_executor__layers__fused_allreduce_gemma_rms_norm=dict(
+            _can_use_flashinfer=lambda probe, tp: (ok, 4096 if ok else 0)
+        ),
+        vllm__models__common__ops__fused_allreduce_rms_norm=(
+            dict(_zero_residual=lambda probe, n: made.append((tuple(probe.shape), n)))
+            if release == "0.36"
+            else {}
+        ),
+    )
+    selected = selection.Selection(tp_size=2, functions=frozenset({"fused_allreduce_rms_norm"}))
+    assert _applies("zero residual of the fused norm", selected)
+    prepare._make_zero_residual(prepare.Context(selected, _config(tp=2)))
+    assert made == ([((1, 64), 4096)] if ok and release == "0.36" else [])
+
+
 def _fake_unit_scales(monkeypatch, use_mx=True):
     dg = ModuleType("vllm.utils.deep_gemm")
     dg._unit_mx_scales = {}
