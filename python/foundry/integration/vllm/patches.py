@@ -464,25 +464,38 @@ def patch_breakable_nccl_all_reduce() -> None:
 
 
 def patch_nccl_gather_scatter() -> None:
-    """Guard FULL graphs and breakable segments until Foundry can restore NCCL.
+    """Replaced by: seam d4, as :func:`patch_breakable_nccl_all_reduce`.
 
-    Unlike all-reduce, neither collective has an eager step in EAGER_OPS.
-    """
+    Wraps ``PyNcclCommunicator.all_gather`` and ``.reduce_scatter``: an eager
+    step inside a breakable capture, an error inside a FULL graph, vLLM's call
+    everywhere else (``hooks.eager_gather_scatter``)."""
+    import inspect
+
     from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 
     from foundry.integration.vllm import hooks
 
-    def guard(orig):
+    def wrap(orig):
+        signature = inspect.signature(orig)
+
         @functools.wraps(orig)
-        def patched(self, *args, **kwargs):
-            if not self.disabled:
-                hooks.reject_captured_nccl(orig.__name__)
-            return orig(self, *args, **kwargs)
+        def patched(self, output_tensor, input_tensor, *args, **kwargs):
+            if not self.disabled and hooks.eager_gather_scatter(
+                orig.__name__,
+                self,
+                input_tensor,
+                output_tensor,
+                eager_ok=defaults_only(
+                    signature, (self, output_tensor, input_tensor, *args), kwargs
+                ),
+            ):
+                return None
+            return orig(self, output_tensor, input_tensor, *args, **kwargs)
 
         return patched
 
-    PyNcclCommunicator.all_gather = guard(PyNcclCommunicator.all_gather)
-    PyNcclCommunicator.reduce_scatter = guard(PyNcclCommunicator.reduce_scatter)
+    PyNcclCommunicator.all_gather = wrap(PyNcclCommunicator.all_gather)
+    PyNcclCommunicator.reduce_scatter = wrap(PyNcclCommunicator.reduce_scatter)
 
 
 def defaults_only(signature, args, kwargs, names=("op", "stream")) -> bool:

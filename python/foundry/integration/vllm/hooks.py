@@ -784,16 +784,28 @@ def _capturing_stream() -> bool:
     return torch.cuda.is_current_stream_capturing()
 
 
-def reject_captured_nccl(collective: str) -> None:
+def eager_gather_scatter(
+    collective: str, communicator: Any, in_tensor: Any, out_tensor: Any, *, eager_ok: bool = True
+) -> bool:
+    """Interim d4: the NCCL ``all_gather`` or ``reduce_scatter`` as an eager
+    step inside a breakable capture. Returns whether it ran; when it did not,
+    the caller makes vLLM's call. ``eager_ok`` as in :func:`eager_all_reduce`.
+    Any other one Foundry captures raises."""
     if not _capturing_stream():
-        return
+        return False
+    from foundry.integration.vllm import breakable_ops
     from foundry.integration.vllm import runtime as rt
 
+    if eager_ok and breakable_ops.eager_nccl_gather_scatter(
+        collective, communicator, in_tensor, out_tensor
+    ):
+        return True
     if rt.is_capture_active():
         raise RuntimeError(
             f"[foundry] NCCL {collective} is inside a captured CUDA graph, which Foundry "
             "cannot restore; start this model without Foundry"
         )
+    return False
 
 
 def eager_all_reduce(

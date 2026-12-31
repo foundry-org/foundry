@@ -23,6 +23,8 @@
 - **vLLM 0.36.** The plugin runs on stock vLLM 0.34.x and 0.36.x. On 0.36 the
   Qwen3.5 and Qwen3.6 hybrid models no longer compile their prefill kernels at
   the first request of every LOAD (FlashInfer 0.7.6 keeps them on disk).
+  NCCL all-gathers and reduce-scatters in breakable graphs run as eager steps,
+  which 0.36 needs for GLM-5.x and DeepSeek V3.2 at TP > 1.
 
 ## Breaking
 

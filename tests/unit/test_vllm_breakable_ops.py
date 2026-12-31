@@ -282,7 +282,7 @@ def test_nccl_outside_a_capture_is_vllms_call(monkeypatch):
 
 
 @pytest.mark.parametrize("collective", ["all_gather", "reduce_scatter"])
-def test_nccl_gather_scatter_guard(monkeypatch, collective):
+def test_nccl_gather_scatter_routing(monkeypatch, collective, bops):
     from foundry.integration.vllm import hooks, patches, support
 
     calls = []
@@ -308,9 +308,22 @@ def test_nccl_gather_scatter_guard(monkeypatch, collective):
     rt = SimpleNamespace(is_capture_active=lambda: True)
     monkeypatch.setattr(sys.modules["foundry.integration.vllm"], "runtime", rt, raising=False)
 
-    # Both FULL graphs and breakable segments capture on the current stream.
+    # Inside a FULL graph (no breakable capture) it raises.
     with pytest.raises(RuntimeError, match=f"NCCL {collective}"):
         call("out", "in")
+    assert not calls
+
+    # Inside a breakable segment it runs as an eager step on (input, output,
+    # group), unless op= or stream= is not the default.
+    steps = []
+    comm.group = SimpleNamespace(group_name="tp")
+    with monkeypatch.context() as m:
+        m.setattr(bops.bcg.BreakableCUDAGraphCapture, "current", staticmethod(lambda: object()))
+        m.setitem(bops._EAGER_GATHER_SCATTER, collective, lambda *a: steps.append(a))
+        call("out", "in")
+        with pytest.raises(RuntimeError, match=f"NCCL {collective}"):
+            call("out", "in", stream="s")
+    assert steps == [("in", "out", "tp")]
     assert not calls
 
     # A disabled communicator returns immediately in vLLM.
@@ -331,6 +344,20 @@ def test_nccl_gather_scatter_guard(monkeypatch, collective):
         (collective, "out", "in", "eager"),
         (collective, "out", "in", "native"),
     ]
+
+
+def test_gather_scatter_steps_call_the_groups_communicator(monkeypatch, bops):
+    # LOAD calls these by name with (input, output, group); pynccl takes the
+    # output first.
+    calls = []
+    comm = SimpleNamespace(
+        all_gather=lambda out, inp: calls.append(("all_gather", out, inp)),
+        reduce_scatter=lambda out, inp: calls.append(("reduce_scatter", out, inp)),
+    )
+    monkeypatch.setattr(bops, "_pynccl_communicator", {"tp": comm}.__getitem__)
+    bops.nccl_all_gather_into("in", "out", "tp")
+    bops.nccl_reduce_scatter_into("in", "out", "tp")
+    assert calls == [("all_gather", "out", "in"), ("reduce_scatter", "out", "in")]
 
 
 # ---------------------------------------------------------------------------

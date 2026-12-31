@@ -65,8 +65,9 @@ function(s), the seam ID of the vLLM hook spec, and today's interim stand-in:
   ``set_graph_capture_backend``)
 - ``BreakableCUDAGraphWrapper._capture``: :func:`capture_one_breakable`
   (d1-d3; ``patches.patch_breakable_capture``)
-- pynccl all-reduce inside a breakable capture: :data:`EAGER_OPS` (d4;
-  ``patches.patch_breakable_nccl_all_reduce``)
+- pynccl all-reduce, all-gather and reduce-scatter inside a breakable capture:
+  :data:`EAGER_OPS` (d4; ``patches.patch_breakable_nccl_all_reduce``,
+  ``patches.patch_nccl_gather_scatter``)
 
 Fallback. Outside the configurations Foundry persists, a detection point raises
 :class:`Unsupported` before anything is set up; the caller catches exactly that
@@ -125,7 +126,7 @@ CONFIG_ENV = "FOUNDRY_VLLM_CONFIG"
 MODE_ENV = "FOUNDRY_VLLM_MODE"
 # Ops a breakable capture runs as eager steps, never captured (seam d4): a
 # captured NCCL kernel reads work descriptors that only its capture fills.
-EAGER_OPS = frozenset({"nccl_all_reduce"})
+EAGER_OPS = frozenset({"nccl_all_reduce", "nccl_all_gather", "nccl_reduce_scatter"})
 
 
 class Unsupported(Exception):

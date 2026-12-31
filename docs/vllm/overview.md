@@ -157,9 +157,11 @@ the address per process, and SAVE and LOAD start natively (step `weights_loaded`
 - **Captured NCCL kernels.** After capture, SAVE checks the saved graphs for NCCL kernels, whichever code launched
   them. If any rank has one, SAVE writes no archive, logs the kernel and the graph, and serves with the graphs it
   captured. This covers vLLM's own interface, where the guard below is not installed.
-- **NCCL all-gather and reduce-scatter.** With the plugin, SAVE fails if either operation would run inside a FULL graph or a
-  breakable segment. LOAD cannot restore the NCCL work descriptors. Both operations can still run in eager steps
-  between segments. Until Foundry can restore NCCL work, these models do not run with Foundry at TP > 1, because they
+- **NCCL all-gather and reduce-scatter.** LOAD cannot restore the NCCL work descriptors of a captured collective. In a
+  breakable graph both therefore run as eager steps between segments, as the all-reduce does. vLLM 0.36 needs this for
+  GLM-5.x and DeepSeek V3.2: at TP > 1 it shards prefill batches of 1,024 tokens or more across the ranks
+  (`VLLM_RESIDUAL_SP_MIN_TOKENS`), with these collectives around every layer. Inside a FULL graph either one fails
+  SAVE. Until Foundry can restore NCCL work, these models do not run with Foundry at TP > 1, because they
   all-gather inside the decode forward: InternLM2, OLMo Hybrid, Zamba2, Gemma3n, and Gemma4 with per-layer embeddings
   (`hidden_size_per_layer_input` > 0). SAVE of such a model fails with the error above (checked with Gemma4 E2B at
   TP2); start it without Foundry.
@@ -292,7 +294,7 @@ Seam IDs refer to the vLLM hook spec (draft). The patches wrap the following vLL
 | `patch_profile_cudagraph_memory` | `GPUModelRunner.profile_cudagraph_memory` | `replay_graph_memory_estimate`, `record_graph_memory_estimate` (mode none inside) | b4 |
 | `patch_breakable_capture` | `BreakableCUDAGraphWrapper._capture` | `capture_one_breakable` | d1-d3 |
 | `patch_breakable_nccl_all_reduce` | `PyNcclCommunicator.all_reduce` | (`EAGER_OPS`) | d4 |
-| `patch_nccl_gather_scatter` | `PyNcclCommunicator.all_gather`, `PyNcclCommunicator.reduce_scatter` | (refused during capture) | NCCL restore support |
+| `patch_nccl_gather_scatter` | `PyNcclCommunicator.all_gather`, `PyNcclCommunicator.reduce_scatter` | (`EAGER_OPS`; refused in FULL graphs) | d4 |
 | `patch_kernel_warmup` | `gpu_worker.kernel_warmup` | (skipped while active) | a2 / L1 config pins |
 | `patch_jit_warmup` | `gpu_worker.warmup_kernels` | (skipped while active) | L1 config pin |
 | `patch_profile_run` | `GPUModelRunner.profile_run` | `prepare_profile_run` | e0 |

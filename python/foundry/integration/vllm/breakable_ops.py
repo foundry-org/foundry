@@ -65,7 +65,7 @@ def stats() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# NCCL all-reduce as an eager step
+# NCCL collectives as eager steps
 # ---------------------------------------------------------------------------
 
 
@@ -88,7 +88,28 @@ def nccl_all_reduce_into(inp: torch.Tensor, out: torch.Tensor, group_name: str) 
     _pynccl_communicator(group_name).all_reduce(inp, out_tensor=out)
 
 
+def nccl_all_gather_into(inp: torch.Tensor, out: torch.Tensor, group_name: str) -> None:
+    """NCCL all-gather of ``inp`` into ``out``: an eager step, as above."""
+    _pynccl_communicator(group_name).all_gather(out, inp)
+
+
+def nccl_reduce_scatter_into(inp: torch.Tensor, out: torch.Tensor, group_name: str) -> None:
+    """NCCL reduce-scatter (sum) of ``inp`` into ``out``: an eager step, as above."""
+    _pynccl_communicator(group_name).reduce_scatter(out, inp)
+
+
 _eager_nccl_all_reduce_into = bcg.eager_break_during_capture(nccl_all_reduce_into)
+_EAGER_GATHER_SCATTER = {
+    "all_gather": bcg.eager_break_during_capture(nccl_all_gather_into),
+    "reduce_scatter": bcg.eager_break_during_capture(nccl_reduce_scatter_into),
+}
+
+
+def _in_breakable_segment() -> bool:
+    return (
+        bcg.BreakableCUDAGraphCapture.current() is not None
+        and torch.cuda.is_current_stream_capturing()
+    )
 
 
 def eager_nccl_all_reduce(communicator: Any, in_tensor: torch.Tensor, out_tensor: Any) -> Any:
@@ -101,14 +122,23 @@ def eager_nccl_all_reduce(communicator: Any, in_tensor: torch.Tensor, out_tensor
     during the capture, so its address is fixed for the segments that read it.
     Returns None outside a breakable capture (the caller runs NCCL as usual).
     """
-    if bcg.BreakableCUDAGraphCapture.current() is None:
-        return None
-    if not torch.cuda.is_current_stream_capturing():
+    if not _in_breakable_segment():
         return None
     if out_tensor is None:
         out_tensor = torch.empty_like(in_tensor)
     _eager_nccl_all_reduce_into(in_tensor, out_tensor, communicator.group.group_name)
     return out_tensor
+
+
+def eager_nccl_gather_scatter(
+    collective: str, communicator: Any, in_tensor: torch.Tensor, out_tensor: torch.Tensor
+) -> bool:
+    """:func:`eager_nccl_all_reduce` for ``all_gather`` and ``reduce_scatter``,
+    whose callers always pass the output. False outside a breakable capture."""
+    if not _in_breakable_segment():
+        return False
+    _EAGER_GATHER_SCATTER[collective](in_tensor, out_tensor, communicator.group.group_name)
+    return True
 
 
 # ---------------------------------------------------------------------------
