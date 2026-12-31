@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <limits>
 #include <mutex>
@@ -13,6 +14,7 @@
 #include <unordered_set>
 #include <cuda.h>
 #include <fstream>
+#include <boost/crc.hpp>
 #include <boost/json.hpp>
 #include <iomanip>
 #include <sstream>
@@ -21,7 +23,6 @@
 #include "BinaryGraphFormat.h"
 #include "ParamPatch.h"
 #include "GraphDependencies.h"
-#include "EdgeDigest.h"
 #include "ExecShare.h"
 
 // #define FOUNDRY_DEBUG  // Verbose logging (see README "Debugging"); same flag as hook.cpp
@@ -1827,13 +1828,21 @@ void CUDAGraph::save(const std::string& json_path, const OutputTensors& output_t
         }
       }
     }
-    std::vector<EdgeRow> edges;
+    std::vector<std::array<uint32_t, 5>> edges;
     edges.reserve(graph_dependencies.size());
     for (const auto& dep : graph_dependencies) {
       edges.push_back({static_cast<uint32_t>(dep.from_index), static_cast<uint32_t>(dep.to_index),
                        dep.from_port, dep.to_port, dep.edge_type});
     }
-    topology_key += "|E" + edge_digest(std::move(edges));
+    std::sort(edges.begin(), edges.end());
+    // CRC-64/XZ, the hash the hook uses for module binaries (hook.cpp compute_hash).
+    boost::crc_optimal<64, 0x42F0E1EBA9EA3693ULL, 0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL,
+                       true, true>
+        crc;
+    crc.process_bytes(edges.data(), edges.size() * sizeof(edges[0]));
+    char digest[19];  // "|E" + 16 hex digits
+    snprintf(digest, sizeof(digest), "|E%016llx", static_cast<unsigned long long>(crc.checksum()));
+    topology_key += digest;
     root["topology_key"] = topology_key;
   }
 

@@ -368,8 +368,8 @@ def test_event_flags_archived(saved, workload):
 
 
 def _edge_digest(dependencies):
-    """include/EdgeDigest.h: CRC-64 (include/Crc64.h; polynomial 0x42F0E1EBA9EA3693
-    reflected, initial value and final xor all ones) over the sorted edge rows."""
+    """The digest CUDAGraph::save appends to topology_key: CRC-64/XZ over the sorted
+    edge rows."""
     import struct
 
     keys = ("from", "to", "from_port", "to_port", "edge_type")
