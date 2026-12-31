@@ -22,8 +22,10 @@ import hashlib
 import importlib
 import inspect
 import os
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
+
+from foundry.integration.vllm.selection import Selection
 
 # The release series the interim patches are written for. Any release of the
 # series (0.34.0, 0.34.1, ...) is accepted when the source of every pinned
@@ -103,8 +105,8 @@ PATCHED_SOURCES: dict[str, str] = {
     "vllm.distributed.utils:all_reduce_int": (
         "54e55f52d6a615c038a6f48ff7dd351f3e2dc1018b71fa58491eee89705d6a98"
     ),
-    # Private functions called directly. runtime.prepare_graph_capture creates
-    # these workspaces at a fixed point before capture.
+    # prepare.ENTRIES: vLLM functions that make a buffer on first use, called
+    # directly at a fixed point before the captures.
     "vllm.model_executor.layers.fused_allreduce_gemma_rms_norm:_can_use_flashinfer": (
         "6d67e761593e357bacd684f03f957667dbc94a754b74a4e3dd7f04ae363cc8fc"
     ),
@@ -114,18 +116,24 @@ PATCHED_SOURCES: dict[str, str] = {
     "vllm.v1.attention.backends.flashinfer:FlashInferMetadataBuilder._get_workspace_buffer": (
         "5b664c14514556a77cc2eb41d018378e59e62780c33a15bfe71a4f68cb9aed7e"
     ),
-    # runtime.prepare_profiling_state: the sparse-MLA workspace.
+    "vllm.v1.attention.backends.mla.flashinfer_mla:_get_workspace_buffer": (
+        "8a1d3c9a3268893ca278ed8262c7e85b395aa7aa7e7d04774b807c9714e2cb9b"
+    ),
+    "vllm.v1.attention.backends.mla.flashinfer_mla:_get_multi_ctas_kv_counter_buffer": (
+        "165594abf5a6f20e92cbed3070ec59df538b350101c7297677342a8d6d9b3c78"
+    ),
+    "vllm.v1.attention.backends.mla.flashinfer_mla:_select_mla_decode_backend": (
+        "26c2d838af1c282695cc2941e7e06f0673c2894a292753cbd44686be53bd6f45"
+    ),
     "vllm.v1.attention.backends.mla.flashinfer_mla_sparse:_get_workspace_buffer": (
         "c17379650877b03909f1af4a27ced609c51d7c182da9b4314b86eb38435b7eda"
     ),
-    # runtime.prepare_profiling_state creates vLLM's FlashInfer all-reduce
-    # workspace at the start of the profile run, as its first all-reduce would.
     (
         "vllm.distributed.device_communicators.flashinfer_all_reduce:"
         "FlashInferAllReduce._ensure_workspace"
     ): "6f6fc04b276808e3dbf2bb7c79c1161105087a428bd2221a4c547b8673454042",
-    # runtime._reserve_moe_permute_scratch sizes vLLM's MoE permute scratch
-    # through the experts' own getter, as their first call would.
+    # prepare: vLLM's MoE permute scratch, sized through the experts' own
+    # getter, as their first call would.
     "vllm.model_executor.layers.fused_moe.moe_permute_unpermute:MoEPermuteScratch.reserve": (
         "75c0901e4b2573d9de1753c4c5de5bfea6858f52f2e3a519fc6af507a6a1045e"
     ),
@@ -289,71 +297,31 @@ def model_state_unsupported_reason(model_state: Any, base: type | None = None) -
     return None
 
 
-# Defines ``Base``, the base class of every model of vLLM's Transformers backend.
-TRANSFORMERS_BACKEND = "vllm.model_executor.models.transformers.base"
-
-
-def _marlin_kernel(module: Any) -> str | None:
-    """The Marlin kernel class ``module`` runs, or None. vLLM keeps the kernel
-    it selected on the layer's quantization method (or scheme), MoE experts
-    below a modular kernel; a fallback wrapper counts with both its halves. An
-    object that holds a ``kernel`` is judged by it and not by its own name:
-    vLLM's ``AutoAWQMarlinLinearMethod`` runs whichever kernel vLLM selected."""
-    seen: set[int] = set()
-    pending = [
-        value
-        for name in ("quant_method", "scheme", "kernel", "moe_kernel")
-        if (value := getattr(module, name, None)) is not None
-    ]
-    while pending:
-        obj = pending.pop()
-        cls = type(obj)
-        if id(obj) in seen or not cls.__module__.startswith("vllm.model"):
-            continue
-        seen.add(id(obj))
-        attrs = getattr(obj, "__dict__", {})
-        if attrs.get("kernel") is None and any("Marlin" in b.__name__ for b in cls.__mro__):
-            return cls.__qualname__
-        pending += list(attrs.values())
-    return None
-
-
-def model_unsupported_reason(
-    model: Any, backends: Collection[str] = (), tp_size: int = 1
-) -> str | None:
-    """After the model load: why Foundry cannot persist ``model`` with what vLLM
-    selected for it, or None. ``backends``: the attention backends its layers use;
-    ``tp_size``: the tensor-parallel size.
-
-    vLLM selects a layer's kernel while it builds the model, from the layer's
-    quantization and the GPU: a GPTQ model runs Machete on SM90 when Machete
-    serves its group size, and Marlin otherwise. So the configuration alone does
-    not tell.
+def model_unsupported_reason(selection: Selection) -> str | None:
+    """After the model load: why Foundry cannot persist the model with what
+    vLLM selected for it, or None.
 
     Marlin's lock buffer is created by the first call on each stream, which only
     a warm-up makes before vLLM locks its workspace. vLLM's Transformers backend
     gives its tensors a batch dimension; vLLM's FlashInfer all-reduce takes 2-D
     tensors only, so its all-reduces run on NCCL, inside the FULL graphs."""
-    unsupported = WARMUP_ATTENTION_BACKENDS.intersection(backends)
+    unsupported = WARMUP_ATTENTION_BACKENDS & selection.attention_backends
     if unsupported:
         return (
             f"attention backend {min(unsupported)} needs vLLM's warm-up forward, which "
             "SAVE and LOAD skip"
         )
-    for name, module in model.named_modules():
-        kernel = _marlin_kernel(module)
-        if kernel is not None:
+    for kernel in selection.kernels:
+        if any("Marlin" in base for base in kernel.bases):
             return (
-                f"{name} runs a Marlin kernel ({kernel}), whose lock buffer only a warm-up creates"
+                f"{kernel.layer} runs a Marlin kernel ({kernel.name}), whose lock buffer only "
+                "a warm-up creates"
             )
-        if tp_size > 1 and any(
-            base.__module__ == TRANSFORMERS_BACKEND and base.__name__ == "Base"
-            for base in type(module).__mro__
-        ):
-            return (
-                "the model runs in vLLM's Transformers backend with tensor parallelism, whose "
-                "all-reduces run on NCCL inside the FULL CUDA graphs, which cannot be restored"
-            )
+    if selection.transformers_backend and selection.tp_size > 1:
+        return (
+            "the model runs in vLLM's Transformers backend with tensor parallelism, whose "
+            "all-reduces run on NCCL inside the FULL CUDA graphs, which cannot be restored"
+        )
     return None
 
 

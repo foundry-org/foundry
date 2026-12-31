@@ -306,11 +306,10 @@ def record_kv_budget(
 
 def prepare_profile_run(vllm_config: Any) -> None:
     """Start of ``GPUModelRunner.profile_run`` (every rank, SAVE and LOAD alike):
-    creates what vLLM creates lazily inside its graph-memory estimate
-    (FlashInfer's TRT-LLM attention workspace, vLLM's FlashInfer all-reduce
-    workspace), so that the estimate leaves nothing behind. The memory counts
-    in the profile run's peak instead of the estimate, so the KV budget is
-    unchanged. :func:`replay_kv_budget` calls it at the same point when vLLM
+    makes the buffers the model's backends would create on first use
+    (``prepare.ENTRIES``), so that vLLM's graph-memory estimate leaves nothing
+    behind. The memory counts in the profile run's peak instead of the estimate,
+    so the KV budget is unchanged. :func:`replay_kv_budget` calls it at the same point when vLLM
     does not profile."""
     from foundry.integration.vllm import hooks
 
@@ -351,12 +350,12 @@ def capture_scope(
     1.0 persists ``kind="decoder"`` (vLLM 0.34 captures every graph in one set).
     ``model_state``: the runner's; one that captures graphs of its own
     (``ModelState.capture_inner_cudagraphs``) makes every rank start natively.
-    Before: the cuBLAS, attention and FlashInfer all-reduce workspaces at fixed
-    offsets and, with ``graph_manager`` (the runner's
-    ``ModelCudaGraphManager``, 1.2), the persistent buffers its graphs write
-    their output to, which vLLM would make in the first warm-up (LOAD also
-    starts the graph builds). After: SAVE writes the
-    manifest, kernel images, live ranges and identity and marks the rank
+    Before: the buffers that need the capture's objects (``prepare.ENTRIES``:
+    the cuBLAS and attention metadata workspaces) at fixed offsets and, with
+    ``graph_manager`` (the runner's ``ModelCudaGraphManager``, 1.2), the
+    persistent buffers its graphs write their output to, which vLLM would make
+    in the first warm-up (LOAD also starts the graph builds). After: SAVE writes
+    the manifest, kernel images, live ranges and identity and marks the rank
     complete; LOAD releases the allocator cache; both stop the region."""
     from foundry.integration.vllm import hooks
 

@@ -167,13 +167,8 @@ the address per process, and SAVE and LOAD start natively (step `weights_loaded`
   not `kernel_warmup` (its JIT warm-up registry, DeepGEMM's warm-up, FlashInfer's autotune and attention warm-up,
   the Triton and CuTe DSL warm-ups), not the runner's `warmup_kernels` forwards, and not the eager forward before each
   capture. The archive identity records this (`warmups: "none"`), so an archive saved with warm-ups (integration API
-  1.0 or 1.1) is not loaded. What the warm-ups would create on first use, Foundry creates first, at the same point on
-  SAVE and LOAD: the profile run's workspaces (FlashInfer's TRT-LLM attention and sparse-MLA workspaces, the tensor
-  maps of FlashInfer's GDN prefill kernel on SM90 and SM120, the FlashInfer all-reduce workspace, the MoE permute
-  scratch), then before the first capture the cuBLAS workspaces, the attention metadata workspaces, the fused
-  all-reduce + RMSNorm workspace, DeepGEMM's initialization, the DSA indexer's unit MX scales, and the persistent
-  buffer the FULL graphs write their output to. The attention and GDN buffers are made only when a layer of the model
-  selected that backend. The first capture of each capture mode starts from an emptied allocator cache. Five
+  1.0 or 1.1) is not loaded. What the warm-ups would create on first use, Foundry creates first (see "Buffers made
+  before the captures" below). The first capture of each capture mode starts from an emptied allocator cache. Five
   consequences:
     - SAVE captures FlashInfer's default tactics. The SGLang integration instead captures with the tactics a plain
       start tuned (API 2.5); the vLLM route does not replay vLLM's autotune cache yet. Measured cost on GLM-5.3: about
@@ -195,12 +190,44 @@ the address per process, and SAVE and LOAD start natively (step `weights_loaded`
       has no compiled code yet (`runtime.capture_active`), and LOAD replays them. Called outside a graph, for example
       by a prompt longer than the largest graph, it compiles at that first call.
     - A model that needs a buffer Foundry does not make is refused, not loaded wrongly. Marlin kernels and Kimi K3's
-      `KIMI_K3_KV_BALANCED_MLA` attention backend are refused by name (step `weights_loaded`). For any
+      `KIMI_K3_KV_BALANCED_MLA` attention backend are refused by name (step `weights_loaded`), from the same walk
+      over the model that chooses the buffers. A kernel counts, not the class that holds it: vLLM's
+      `AutoAWQMarlinLinearMethod` often runs Machete, which is supported. For any
       other buffer, SAVE compares the live blocks of torch's default pool before and after the body of each breakable
       capture, which LOAD never runs. If a capture left a block behind, SAVE logs its size and, when FlashInfer's
       cache or vLLM's workspace manager holds it, its name; then no rank writes an archive. The engine keeps serving
       with the graphs it captured. One known case: FlashInfer's context-parallel GDN prefill kernels, which vLLM
       reaches inside a capture only with a very small `--max-num-seqs`.
+- **Buffers made before the captures.** Many backends make a buffer in their first call and keep it. A LOAD never
+  makes that call, so Foundry makes the buffer itself, with vLLM's own function, at full size.
+    - *Which ones.* After the weights are loaded, Foundry walks the model once and notes what vLLM selected: attention
+      backends, the GDN prefill backend, linear and MoE kernels, the FlashInfer all-reduce, and the few vLLM functions
+      that keep state (`selection.select`; the log line starts with `vLLM selected:`). Each entry of the registry
+      (`prepare.ENTRIES`) applies or not from that result alone. Installed libraries do not count.
+    - *When.* In a fixed order, at the same two points on a recording start, SAVE and LOAD. Everything that needs only
+      the model is made where vLLM's profile run starts, before the KV cache, so the KV cache leaves room for it. What
+      needs an object that exists later (the attention metadata builders, the graph manager, the capture streams) is
+      made right before the first capture. The recording start captures natively, so it stops after the first point.
+    - *How large.* Each entry's size is measured, logged with its name (`prepared at sizing: ...`) and kept in the memory
+      plan (`buffers`).
+
+  | Entry | Made for | Point |
+  |---|---|---|
+  | DeepGEMM | every model (initialization only, no buffer) | sizing |
+  | FlashInfer attention workspace | `FLASHINFER` attention | sizing |
+  | FlashInfer MLA workspace and KV counters | `FLASHINFER_MLA` attention (vLLM's default for dense MLA models on SM100) | sizing |
+  | FlashInfer sparse MLA workspace | the `FLASHINFER_MLA_SPARSE` backends | sizing |
+  | FlashInfer GDN prefill tensor maps | Gated DeltaNet layers with FlashInfer's prefill kernel (kept on SM90 and SM120 only) | sizing |
+  | FlashInfer all-reduce workspace | TP > 1 with vLLM's FlashInfer all-reduce or a fused all-reduce + RMSNorm | sizing |
+  | DSA indexer unit scales | models whose code uses the MQA logits kernel (kept on SM100 only) | sizing |
+  | MoE permute scratch | MoE experts that permute tokens (CUTLASS FP8 and W4A8, Humming) | sizing |
+  | torch.compile constants | every model (initialization only) | capture |
+  | cuBLAS workspaces | every model | capture |
+  | FlashInfer attention metadata workspaces | `FLASHINFER` attention | capture |
+  | graph outputs | every model | capture |
+
+  To support a backend that keeps state from its first call, add one entry. At the end of a SAVE, a buffer whose entry
+  did not apply but which now exists also stops the archive, and the log names it.
 - **Logging.** Loggers are named `vllm.foundry.*` (not `__name__`) so that vLLM's logging configuration covers them.
 - **Archive metadata.** SAVE writes one file per rank as its last step, `archive.json`: the identity, the KV cache
   budget and the memory layout. A rank directory without it holds no archive (an interrupted SAVE), and SAVE recreates

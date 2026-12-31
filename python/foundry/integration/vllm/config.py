@@ -385,6 +385,7 @@ def memory_plan(
     graph_estimate: int,
     workspace_bytes: list[int] | tuple[int, ...] = (),
     kv_cache_bytes: int | None = None,
+    buffers: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """What a recording start keeps of vLLM's profiling: the KV cache budget
     it measured, the transient peak above the memory allocated before the KV
@@ -394,7 +395,9 @@ def memory_plan(
     identity it was measured for. ``kv_cache_bytes``: what vLLM allocates for
     the KV cache when it is less than the budget (``--num-gpu-blocks-override``
     caps the block count; vLLM 0.34's budget on the GMS read-only path also
-    leaves out the mapped weights)."""
+    leaves out the mapped weights). ``buffers``: name and size of each buffer
+    made at the profile run's start (``prepare.ENTRIES``). They are part of
+    ``peak_activation``; the list is for the reader, nothing is sized from it."""
     return {
         "schema": MEMORY_PLAN_SCHEMA,
         "identity": identity,
@@ -403,6 +406,7 @@ def memory_plan(
         "graph_estimate": int(graph_estimate),
         "workspace_bytes": [int(b) for b in workspace_bytes],
         "kv_cache_bytes": int(kv_budget if kv_cache_bytes is None else kv_cache_bytes),
+        "buffers": dict(buffers or {}),
     }
 
 

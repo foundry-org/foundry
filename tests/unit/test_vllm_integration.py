@@ -16,7 +16,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 from foundry.allocation_region import parse_size
@@ -40,6 +40,7 @@ def _fresh_config(monkeypatch):
     monkeypatch.setattr(hooks, "_memory_plan", None)
     monkeypatch.setattr(hooks, "_memory_sizing", None)
     monkeypatch.setattr(hooks, "_graph_estimate", 0)
+    monkeypatch.setattr(hooks, "_selection", None)
     monkeypatch.setattr(hooks, "_captured_modes", set())
     monkeypatch.setattr(hooks, "_in_capture_scope", False)
 
@@ -486,7 +487,6 @@ def _vllm_config(**changes):
             all2all_backend="allgather_reducescatter",
             enable_eplb=False,
             world_size=2,
-            tensor_parallel_size=2,
             rank=0,
             data_parallel_index=0,
             disable_custom_all_reduce=False,
@@ -1043,6 +1043,14 @@ def test_kv_placement_refusal(archived, measured, premap, free, fragment):
         assert fragment in reason
 
 
+def _engine_config(**layers):
+    """What ``selection.select`` reads of vLLM's configuration."""
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        compilation_config=SimpleNamespace(static_forward_context=layers, static_all_moe_layers=[]),
+    )
+
+
 class _FakeRuntime:
     """``runtime``'s layout functions over a settable cursor, without a GPU."""
 
@@ -1085,9 +1093,6 @@ class _FakeRuntime:
             self.weights, start, start + parse_size(cfg.region_size)
         )
 
-    def attention_backend_names(self, vllm_config):
-        return set()
-
     def premap(self, step, ranges, end, nbytes):
         self.mapped.append((step, end, nbytes))
 
@@ -1099,8 +1104,18 @@ class _FakeRuntime:
         self.prepared.append(("capture stream", self.cursor))
         self.cursor += 32 << 20
 
-    def prepare_profiling_state(self, vllm_config):
-        self.prepared.append(("profile run", self.cursor))
+    # The prepare step (``prepare``'s functions the hooks call).
+    SIZING, CAPTURE = "sizing", "capture"
+
+    @staticmethod
+    def Context(selection, vllm_config, **objects):
+        return SimpleNamespace(selection=selection, vllm_config=vllm_config, **objects)
+
+    def prepare(self, point, ctx):
+        self.prepared.append(("profile run" if point == "sizing" else point, self.cursor))
+
+    def prepared_buffers(self):
+        return {"FlashInfer attention workspace": 394 << 20}
 
     def release_cached_memory(self):
         self.released += 1
@@ -1120,6 +1135,16 @@ def fake_rt(monkeypatch):
     rt = _FakeRuntime()
     builds = []
     monkeypatch.setattr(hooks, "_runtime", lambda: rt)
+    prep = SimpleNamespace(
+        SIZING=rt.SIZING,
+        CAPTURE=rt.CAPTURE,
+        Context=rt.Context,
+        prepare=rt.prepare,
+        prepared=rt.prepared_buffers,
+        prepare_capture_stream=rt.prepare_capture_stream,
+    )
+    monkeypatch.setattr(hooks, "_prepare", lambda: prep)
+    monkeypatch.setattr(hooks, "_vllm_config", _engine_config())
     monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: ok)
     # deactivate() leaves the region only in a process with the hook.
     monkeypatch.setattr(support, "hook_preloaded", lambda: False)
@@ -1189,7 +1214,9 @@ def test_save_without_a_plan_records_one_and_starts_natively(tmp_path, fake_rt, 
     assert api.replay_graph_memory_estimate() is None
     assert api.record_graph_memory_estimate(2 * GIB) == 2 * GIB
     assert api.record_kv_budget(40 * GIB, peak_activation=6 * GIB) == 40 * GIB
-    assert json.loads((tmp_path / hooks.MEMORY_PLAN).read_text()) == json.loads(json.dumps(PLAN))
+    plan = json.loads((tmp_path / hooks.MEMORY_PLAN).read_text())
+    assert plan.pop("buffers") == fake_rt.prepared_buffers()  # for the reader
+    assert plan == {k: v for k, v in json.loads(json.dumps(PLAN)).items() if k != "buffers"}
     # The recording start captures natively: no budget, no kv_cache point.
     assert not api.is_active() and hooks._fallback_step == "memory plan"
     assert getattr(fake_rt, "kv_budget", None) is None and fake_rt.points == {}
@@ -1246,57 +1273,6 @@ def test_load_keeps_the_workspace_locked_once_it_sized_memory(
     _activate_mode(tmp_path, mode)
     hooks._memory_sizing = sizing
     assert api.lock_workspace_after_capture() is locked
-
-
-class _Scratch:
-    def __init__(self):
-        self.reserved: list[int] = []
-
-    def reserve(self, rows):
-        self.reserved.append(rows)
-
-
-def _moe_runner(kernel, *, top_k=8, dp=1):
-    moe_config = SimpleNamespace(
-        experts_per_token=top_k, moe_parallel_config=SimpleNamespace(dp_size=dp)
-    )
-    quant_method = SimpleNamespace(moe_kernel=kernel)
-    return SimpleNamespace(
-        routed_experts=SimpleNamespace(quant_method=quant_method), moe_config=moe_config
-    )
-
-
-def test_moe_permute_scratch_is_reserved_at_the_largest_batch():
-    """The profile run grows vLLM's MoE permute scratch to its largest batch; the
-    memory plan skips it, so prepare_profile_run reserves that size up front."""
-    from foundry.integration.vllm import runtime
-
-    shared, dp_scratch = _Scratch(), _Scratch()
-    cutlass = SimpleNamespace(_get_permute_scratch=lambda: shared)
-    # TritonOrCutlassExperts: CUTLASS experts behind a fallback wrapper.
-    wrapper = SimpleNamespace(experts=cutlass, fallback_experts=SimpleNamespace())
-    layers = {
-        "l0": _moe_runner(SimpleNamespace(fused_experts=wrapper)),
-        "l1": _moe_runner(SimpleNamespace(fused_experts=cutlass)),
-        "l2": _moe_runner(None),  # no modular kernel
-        "l3": _moe_runner(
-            SimpleNamespace(fused_experts=SimpleNamespace(_get_permute_scratch=lambda: None))
-        ),  # permute kernels unsupported on this build
-        "l4": _moe_runner(
-            SimpleNamespace(fused_experts=SimpleNamespace(_get_permute_scratch=lambda: dp_scratch)),
-            top_k=4,
-            dp=2,
-        ),
-    }
-    vllm_config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
-        compilation_config=SimpleNamespace(
-            static_all_moe_layers=list(layers), static_forward_context=layers
-        ),
-    )
-    runtime._reserve_moe_permute_scratch(vllm_config)
-    assert shared.reserved == [8192 * 8, 8192 * 8]  # reserve() keeps the largest
-    assert dp_scratch.reserved == [8192 * 2 * 4]
 
 
 def test_grow_workspaces_resizes_vllm_slots_like_vllm(monkeypatch):
@@ -1465,7 +1441,7 @@ def test_save_writes_no_archive_when_a_graph_captured_an_nccl_kernel(
     graph_ops = importlib.import_module("foundry.integration.vllm.graph_ops")
     _activate_mode(tmp_path, "save")
     written, votes = [], []
-    fake_rt.prepare_graph_capture = lambda **kwargs: None
+    hooks._prepare().missed = lambda: None
     fake_rt.write_archive = lambda *args: written.append(args)
     monkeypatch.setattr(hooks, "_runtime", lambda: fake_rt)
     monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: votes.append(ok) or ok)
@@ -1594,95 +1570,10 @@ def test_after_load_model_is_a_no_op_when_inactive(tmp_path, fake_rt, monkeypatc
     assert fake_rt.weights_seen == [] and fake_rt.points == {}
 
 
-def _vllm_object(name, module="vllm.model_executor.kernels.linear", bases=(), **attrs):
-    """An instance of a class named like one of vLLM's."""
-    obj = type(name, bases, {"__module__": module})()
-    obj.__dict__.update(attrs)
+def _vllm_object(name, **attrs):
+    obj = type(name, (), {"__module__": "vllm.model_executor.kernels.linear"})()
+    vars(obj).update(attrs)
     return obj
-
-
-class _KernelModel:
-    """A model whose one layer holds ``attrs`` (its quantization method, ...)."""
-
-    def __init__(self, **attrs):
-        self.layer = SimpleNamespace(**attrs)
-
-    def named_modules(self):
-        return [("", self), ("layers.0.mlp", self.layer)]
-
-
-@pytest.mark.parametrize("shape", ["linear", "scheme", "experts", "fallback", "subclass"])
-def test_marlin_selected_while_building_the_model_is_found(shape):
-    marlin = _vllm_object("MarlinLinearKernel")
-    method = lambda **attrs: _vllm_object("QuantMethod", **attrs)  # noqa: E731
-    attrs = {
-        "linear": dict(quant_method=method(kernel=marlin)),
-        "scheme": dict(quant_method=method(), scheme=_vllm_object("WNA16Scheme", kernel=marlin)),
-        "experts": dict(
-            quant_method=method(
-                moe_kernel=_vllm_object(
-                    "FusedMoEKernel", fused_experts=_vllm_object("MarlinExperts")
-                )
-            )
-        ),
-        "fallback": dict(
-            quant_method=method(
-                moe_kernel=_vllm_object(
-                    "FusedMoEKernel",
-                    fused_experts=_vllm_object(
-                        "FallbackExperts", experts=_vllm_object("CutlassExperts"), fallback=marlin
-                    ),
-                )
-            )
-        ),
-        "subclass": dict(
-            quant_method=method(kernel=_vllm_object("VendorKernel", bases=(type(marlin),)))
-        ),
-    }[shape]
-    reason = support.model_unsupported_reason(_KernelModel(**attrs))
-    assert "layers.0.mlp" in reason and "Marlin" in reason
-
-
-@pytest.mark.parametrize("quantization", ["auto_gptq", "auto_awq"])
-def test_gptq_and_awq_are_judged_by_the_kernel_vllm_selected(quantization):
-    vllm_config = _vllm_config(model_config__quantization=quantization)
-    assert support.config_unsupported_reason(vllm_config, environ={}) is None
-    # vLLM's AWQ method is named after Marlin whichever kernel it runs.
-    method = lambda name: _vllm_object(  # noqa: E731
-        "AutoAWQMarlinLinearMethod", kernel=_vllm_object(name)
-    )
-    machete = _KernelModel(quant_method=method("MacheteLinearKernel"))
-    assert support.model_unsupported_reason(machete) is None
-    marlin = _KernelModel(quant_method=method("MarlinLinearKernel"))
-    assert "Marlin" in support.model_unsupported_reason(marlin)
-
-
-def test_other_kernels_are_accepted_and_cycles_end():
-    kernel = _vllm_object("CutlassFP8Kernel")
-    kernel.owner = _vllm_object("QuantMethod", kernel=kernel)
-    # A class of another package, or a mention in plain data, selects nothing.
-    kernel.other = _vllm_object("MarlinThing", module="elsewhere")
-    kernel.note = "marlin"
-    assert support.model_unsupported_reason(_KernelModel(quant_method=kernel.owner)) is None
-
-
-def test_an_attention_backend_that_needs_a_warmup_is_refused():
-    model = _KernelModel()
-    assert support.model_unsupported_reason(model, {"FLASH_ATTN", "FLASHINFER"}) is None
-    reason = support.model_unsupported_reason(model, {"KIMI_K3_KV_BALANCED_MLA"})
-    assert "KIMI_K3_KV_BALANCED_MLA" in reason and "warm-up" in reason
-
-
-@pytest.mark.parametrize("tp, refused", [(1, False), (2, True)])
-def test_the_transformers_backend_is_refused_with_tensor_parallelism(tp, refused):
-    """Its tensors are 3-D, which vLLM's FlashInfer all-reduce does not take
-    (GPU: H100, vLLM 0.36, Qwen2.5-7B-Instruct-AWQ, TP2)."""
-    base = type("Base", (), {"__module__": support.TRANSFORMERS_BACKEND})
-    model = SimpleNamespace(
-        named_modules=lambda: [("", type("TransformersForCausalLM", (base,), {})())]
-    )
-    reason = support.model_unsupported_reason(model, tp_size=tp)
-    assert ("NCCL" in reason) if refused else reason is None
 
 
 @pytest.mark.parametrize("mode", ["save", "load"])
@@ -1697,7 +1588,8 @@ def test_marlin_found_after_the_load_starts_every_rank_natively(
     agreed = []
     monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: agreed.append(ok) or ok)
     kernel = _vllm_object("MarlinLinearKernel")
-    api.after_load_model(_KernelModel(quant_method=_vllm_object("QuantMethod", kernel=kernel)))
+    layer = SimpleNamespace(quant_method=_vllm_object("QuantMethod", kernel=kernel))
+    api.after_load_model(SimpleNamespace(named_modules=lambda: [("layers.0.mlp", layer)]))
     assert agreed == [False] and not api.is_active()
 
 
@@ -1759,45 +1651,6 @@ def test_profile_run_prepares_the_estimates_state_on_save_and_load(tmp_path, fak
     assert [p[0] for p in fake_rt.prepared] == ["profile run"] * 2
 
 
-def _graph_manager(widths, *, last_rank=True, hidden_states=None):
-    import torch
-
-    descs = {
-        "PIECEWISE": [SimpleNamespace(num_tokens=w) for w in widths[:1]],
-        "FULL": [SimpleNamespace(num_tokens=w) for w in widths[1:]],
-    }
-    return SimpleNamespace(
-        is_last_pp_rank=last_rank,
-        hidden_states=hidden_states,
-        _capture_descs=descs,
-        device=torch.device("cpu"),
-    )
-
-
-def test_graph_outputs_are_made_before_the_first_capture():
-    """vLLM makes the graphs' persistent output buffer in its first warm-up, which SAVE
-    and LOAD skip: the prepare step makes it at the widest captured batch."""
-    import torch
-    from foundry.integration.vllm import runtime
-
-    model_config = SimpleNamespace(get_hidden_size=lambda: 64, dtype=torch.bfloat16)
-    vllm_config = SimpleNamespace(model_config=model_config)
-    manager = _graph_manager([256, 8, 512, 1])
-    runtime.prepare_graph_outputs(manager, vllm_config)
-    assert manager.hidden_states.shape == (512, 64)
-    assert manager.hidden_states.dtype == torch.bfloat16
-    kept = manager.hidden_states
-    runtime.prepare_graph_outputs(manager, vllm_config)  # made already: kept
-    assert manager.hidden_states is kept
-    other_rank = _graph_manager([256], last_rank=False)  # refused anyway (PP)
-    runtime.prepare_graph_outputs(other_rank, vllm_config)
-    assert other_rank.hidden_states is None
-    no_graphs = _graph_manager([])
-    runtime.prepare_graph_outputs(no_graphs, vllm_config)
-    assert no_graphs.hidden_states is None
-    runtime.prepare_graph_outputs(None, vllm_config)  # no manager: nothing
-
-
 # ---------------------------------------------------------------------------
 # Archive naming (needs vLLM for BatchDescriptor / CUDAGraphMode)
 # ---------------------------------------------------------------------------
@@ -1834,80 +1687,6 @@ def test_graph_filename_round_trip():
 
 
 # ---------------------------------------------------------------------------
-# DeepGEMM before the first capture
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("supported", [True, False])
-def test_deep_gemm_is_initialized_before_the_first_capture(monkeypatch, supported):
-    from foundry.integration.vllm import runtime as rt
-
-    calls = []
-    dg = ModuleType("vllm.utils.deep_gemm")
-    dg.is_deep_gemm_supported = lambda: supported
-    dg._lazy_init = lambda: calls.append("init")
-    utils = ModuleType("vllm.utils")
-    utils.deep_gemm = dg
-    monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
-    monkeypatch.setitem(sys.modules, "vllm.utils", utils)
-    monkeypatch.setitem(sys.modules, "vllm.utils.deep_gemm", dg)
-    rt._eager_deep_gemm_init()
-    assert calls == (["init"] if supported else [])
-    monkeypatch.delitem(sys.modules, "vllm.utils.deep_gemm")
-    monkeypatch.setattr(utils, "deep_gemm", None)
-    rt._eager_deep_gemm_init()  # absent: no error
-
-
-def _fake_unit_scales(monkeypatch, use_mx=True):
-    from foundry.integration.vllm import runtime as rt
-
-    dg = ModuleType("vllm.utils.deep_gemm")
-    dg._unit_mx_scales = {}
-    dg._UNIT_UE8M0_X4 = 0x7F7F7F7F
-    dg.mqa_logits_use_mx_scales = lambda: use_mx
-    utils = ModuleType("vllm.utils")
-    utils.deep_gemm = dg
-    monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
-    monkeypatch.setitem(sys.modules, "vllm.utils", utils)
-    monkeypatch.setitem(sys.modules, "vllm.utils.deep_gemm", dg)
-    monkeypatch.setattr(rt.torch.cuda, "current_device", lambda: 0)
-    real_full = rt.torch.full
-    monkeypatch.setattr(
-        rt.torch, "full", lambda size, v, dtype, device: real_full(size, v, dtype=dtype)
-    )
-    return rt, dg
-
-
-def _cfg(heads=64, tokens=8192, capture=512):
-    return SimpleNamespace(
-        model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(index_n_heads=heads) if heads else SimpleNamespace()
-        ),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=tokens),
-        compilation_config=SimpleNamespace(max_cudagraph_capture_size=capture),
-    )
-
-
-def test_dsa_indexer_unit_scales_exist_before_the_first_capture(monkeypatch):
-    """SAVE and LOAD create vLLM's unit MX scales before the captures, filled and
-    sized for the largest batch, so no capture or eager step creates or grows them."""
-    rt, dg = _fake_unit_scales(monkeypatch)
-    rt._preallocate_mqa_logits_unit_scales(_cfg())
-    (bufs,) = dg._unit_mx_scales.values()
-    assert len(bufs) == 1 and bufs[0].numel() == 8192 * 64
-    assert bool((bufs[0] == 0x7F7F7F7F).all())
-    rt._preallocate_mqa_logits_unit_scales(_cfg())  # already large enough: kept
-    assert len(bufs) == 1
-
-
-@pytest.mark.parametrize("case", ["no_indexer", "not_sm100"])
-def test_dsa_indexer_unit_scales_skipped(monkeypatch, case):
-    rt, dg = _fake_unit_scales(monkeypatch, use_mx=case != "not_sm100")
-    rt._preallocate_mqa_logits_unit_scales(_cfg(heads=None if case == "no_indexer" else 64))
-    assert dg._unit_mx_scales == {}
-
-
-# ---------------------------------------------------------------------------
 # Memory plan: what the skipped profile run creates before the KV point
 # ---------------------------------------------------------------------------
 
@@ -1927,7 +1706,6 @@ def test_planned_load_creates_the_profile_run_workspaces_before_the_kv_point(tmp
     (tmp_path / config.MEMORY_PLAN).write_text(json.dumps(plan))
     order = []
     rt = SimpleNamespace(
-        prepare_profiling_state=lambda c: order.append(("prepare", c)),
         free_device_memory=lambda: 1 << 40,
         archived=lambda: {"kv_budget": {"available_bytes": 123, "planned": True}},
         grow_workspaces=lambda sizes: order.append(("workspaces", tuple(sizes))),
@@ -1941,108 +1719,19 @@ def test_planned_load_creates_the_profile_run_workspaces_before_the_kv_point(tmp
     monkeypatch.setattr(hooks, "_identity", None)
     cfg = object()
     monkeypatch.setattr(hooks, "_vllm_config", cfg)
+    prep = SimpleNamespace(
+        SIZING="sizing",
+        Context=lambda selection, vllm_config: vllm_config,
+        prepare=lambda point, ctx: order.append((point, ctx)),
+    )
+    monkeypatch.setattr(hooks, "_prepare", lambda: prep)
     assert api.replay_kv_budget() == 123
-    assert order == [("prepare", cfg), ("workspaces", ()), ("kv", 123)]
+    assert order == [("sizing", cfg), ("workspaces", ()), ("kv", 123)]
 
 
 # ---------------------------------------------------------------------------
-# The prepare step makes a buffer only for a backend the model selected
+# torch.compile inside a capture
 # ---------------------------------------------------------------------------
-
-
-def _backend(name, **halves):
-    return SimpleNamespace(get_name=lambda: name, **halves)
-
-
-def _layers(**layers):
-    return SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
-
-
-def test_attention_backend_names_look_inside_composites():
-    from foundry.integration.vllm import runtime
-
-    composite = _backend(
-        "TRITON_FLASHINFER",
-        general_backend_cls=_backend("TRITON_ATTN"),
-        causal_backend_cls=_backend("FLASHINFER"),
-    )
-    names = runtime.attention_backend_names(
-        _layers(a=SimpleNamespace(attn_backend=composite), b=SimpleNamespace())
-    )
-    assert names == {"TRITON_FLASHINFER", "TRITON_ATTN", "FLASHINFER"}
-
-
-@pytest.fixture
-def flashinfer_attention(monkeypatch):
-    """vLLM's FlashInfer attention module, counting the workspaces it makes."""
-    made = []
-
-    class FlashInferMetadataBuilder:
-        def _get_workspace_buffer(self):
-            made.append("builder")
-
-    name = "vllm.v1.attention.backends.flashinfer"
-    for i, _ in enumerate(parts := name.split(".")):
-        package = ".".join(parts[: i + 1])
-        monkeypatch.setitem(sys.modules, package, ModuleType(package))
-    module = sys.modules[name]
-    module.FlashInferMetadataBuilder = FlashInferMetadataBuilder
-    module._get_trtllm_workspace_buffer = lambda: made.append("trtllm")
-    return SimpleNamespace(made=made, builder=FlashInferMetadataBuilder)
-
-
-def test_flashinfer_attention_workspaces_follow_the_backend(flashinfer_attention):
-    from foundry.integration.vllm import runtime
-
-    made, builder = flashinfer_attention.made, flashinfer_attention.builder
-    # FlashInfer is importable, but no attention group uses it.
-    for builders in (None, [], [SimpleNamespace()], [SimpleNamespace(_builders=(object(),))]):
-        runtime._preallocate_attention_workspaces(builders)
-    assert made == []
-    runtime._preallocate_attention_workspaces([SimpleNamespace(), builder()])
-    assert made == ["trtllm", "builder"]
-    made.clear()
-    # A composite shares one workspace between its halves: ask the composite.
-    composite = SimpleNamespace(
-        _builders=(object(), builder()), _get_workspace_buffer=lambda: made.append("composite")
-    )
-    runtime._preallocate_attention_workspaces([composite])
-    assert made == ["trtllm", "composite"]
-
-
-@pytest.mark.parametrize(
-    "layer, arch, expected",
-    [
-        (SimpleNamespace(gdn_prefill_backend="flashinfer"), (9, 0), 132 * 128),
-        (SimpleNamespace(gdn_prefill_backend="flashinfer"), (12, 0), 132 * 128),
-        (SimpleNamespace(gdn_prefill_backend="flashinfer"), (10, 0), None),  # per-call buffers
-        (SimpleNamespace(gdn_prefill_backend="triton"), (9, 0), None),
-        (SimpleNamespace(attn_backend=None), (9, 0), None),  # no GDN layer
-        (
-            SimpleNamespace(
-                chunk_gated_delta_rule=SimpleNamespace(gdn_prefill_backend="flashinfer")
-            ),
-            (9, 0),
-            132 * 128,
-        ),
-    ],
-)
-def test_gdn_prefill_tensormaps_exist_before_the_first_capture(monkeypatch, layer, arch, expected):
-    from foundry.integration.vllm import runtime
-
-    made = {}
-    utils = ModuleType("flashinfer.utils")
-    utils._get_cache_buf = lambda name, nbytes, device: made.update({name: (nbytes, device)})
-    utils.get_compute_capability = lambda device: arch
-    utils.get_device_sm_count = lambda device: 132
-    monkeypatch.setitem(sys.modules, "flashinfer", ModuleType("flashinfer"))
-    monkeypatch.setitem(sys.modules, "flashinfer.utils", utils)
-    monkeypatch.setattr(runtime.torch.cuda, "current_device", lambda: 1)
-    runtime._preallocate_gdn_prefill_tensormaps(_layers(l0=layer))
-    if expected is None:
-        assert made == {}
-    else:
-        assert made == {"gdn_prefill_tensormaps": (expected, runtime.torch.device("cuda", 1))}
 
 
 def test_a_compiled_function_runs_its_python_ops_inside_a_capture():

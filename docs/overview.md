@@ -54,7 +54,7 @@ flowchart BT
   3. Allocations made inside a capture need nothing extra: Foundry's allocation recorder replays them when the graph is restored. It restores addresses, not contents, so a buffer that is filled once and then only read belongs in the prepare step.
   4. A missing buffer is added to the prepare step. The integration never falls back to running a warm-up.
 
-  The SGLang integration builds its lazy state before the first capture; the vLLM integration's prepare step is `runtime.prepare_profiling_state` (workspaces the profile run would grow), `runtime.prepare_graph_capture` (cuBLAS, attention, all-reduce, DeepGEMM) and `runtime.prepare_graph_outputs` (the graphs' persistent output buffer). Comparing SAVE and LOAD outputs with a native start, with a prompt longer than the largest graph, catches a buffer the prepare step misses.
+  The SGLang integration builds its lazy state before the first capture; the vLLM integration declares its buffers in one registry (`prepare.ENTRIES`), and one walk over the loaded model decides which apply (`selection.select`). Comparing SAVE and LOAD outputs with a native start, with a prompt longer than the largest graph, catches a buffer the prepare step misses.
 - **Spawn-time `LD_PRELOAD`.** `libcuda_hook.so` must be in `LD_PRELOAD` before any CUDA call so its `cuMemAlloc_v2` / `cuModuleLoad*` interposers run in every process. The integrations set the env var before child spawn (SGLang: `api.configure_subprocess` around each scheduler spawn; the SGLang scripts export nothing); vLLM: the API server wraps the engine-core spawn (`patches.patch_engine_core_spawn`), and the workers inherit it from the engine core.
 
 ## What differs between the two

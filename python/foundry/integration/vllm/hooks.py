@@ -30,6 +30,7 @@ from foundry.integration.vllm.config import (
     get_graph_extension_mode,
     require_workspace_dir,
 )
+from foundry.integration.vllm.selection import Selection, select
 
 log = logging.getLogger("vllm.foundry.hooks")
 
@@ -48,9 +49,8 @@ _captured_modes: set[Any] = set()
 # The warm-ups SAVE and LOAD run before the captures (archive identity): none.
 # vLLM's profiling passes, its JIT and kernel warm-ups and the eager forward
 # before each capture are skipped; what they would create on first use is
-# created at a fixed point instead (runtime.prepare_profiling_state,
-# runtime.prepare_graph_capture, runtime.prepare_graph_outputs). Only a
-# recording start (native) runs them.
+# created at a fixed point instead (``prepare.ENTRIES``). Only a recording
+# start (native) runs them.
 WARMUPS = "none"
 # On vLLM's own interface (--cuda-graph-persistence) vLLM runs its warm-ups on
 # SAVE and LOAD alike: it has no call site for Foundry to skip them yet.
@@ -62,6 +62,8 @@ _fallback_step: str | None = None
 # The worker's VllmConfig, from before_distributed_init (``replay_kv_budget``
 # creates the profile run's workspaces with it).
 _vllm_config: Any = None
+# What vLLM selected for the loaded model, from after_load_model.
+_selection: Selection | None = None
 
 # Steps whose refusal follows only from the engine configuration, which every
 # rank of an engine shares: they refuse on every rank alike, so the ranks need
@@ -144,7 +146,7 @@ def before_distributed_init(vllm_config: Any) -> None:
     # vLLM's custom all-reduce registers each captured input's IPC handle with
     # its peers after capture, and LOAD captures nothing: off while Foundry is
     # active. Decode all-reduces run in FlashInfer (its workspace is created at
-    # a fixed point, runtime.prepare_graph_capture); larger ones fall through
+    # a fixed point, prepare.ENTRIES); larger ones fall through
     # to torch symmetric memory or NCCL (an eager step in breakable graphs).
     # A later fallback keeps it off: the communicators exist by then.
     if not parallel.disable_custom_all_reduce:
@@ -264,6 +266,12 @@ def _runtime():
     return rt
 
 
+def _prepare():
+    from foundry.integration.vllm import prepare
+
+    return prepare
+
+
 def _all_ranks_agree(ok: bool) -> bool:
     """True when ``ok`` holds on every rank of the engine (over vLLM's world
     CPU group; vLLM's own init steps run on every rank in the same order)."""
@@ -306,6 +314,7 @@ def before_load_model() -> None:
 
 
 def after_load_model(model: Any = None) -> None:
+    global _selection
     mode = get_graph_extension_mode()
     if mode == CUDAGraphExtensionMode.NONE:
         return
@@ -319,12 +328,10 @@ def after_load_model(model: Any = None) -> None:
     else:
         reason = rt.weights_refusal(model)
     if reason is None:
-        # Kernels vLLM selects only when it builds the model.
-        backends, tp_size = (), 1
-        if _vllm_config is not None:
-            backends = rt.attention_backend_names(_vllm_config)
-            tp_size = _vllm_config.parallel_config.tensor_parallel_size
-        reason = support.model_unsupported_reason(model, backends, tp_size)
+        # What vLLM selects only when it builds the model.
+        _selection = select(model, _vllm_config)
+        log.info("[foundry] vLLM selected: %s", _selection.summary())
+        reason = support.model_unsupported_reason(_selection)
     if reason is None and mode == CUDAGraphExtensionMode.LOAD:
         reason = rt.layout_mismatch("weights_loaded")
     _keeps_layout("weights_loaded", reason)
@@ -428,8 +435,7 @@ def replay_kv_budget() -> int | None:
     # after profiling, and an emptied allocator cache.
     gc.collect()
     torch.accelerator.empty_cache()
-    if _vllm_config is not None:
-        prepare_profile_run(_vllm_config)
+    prepare_profile_run(_vllm_config)
     # The shared workspace the profile run would have grown (vLLM locks it
     # after capture, and the captured graphs read it).
     rt.grow_workspaces(_memory_plan.get("workspace_bytes", []))
@@ -477,6 +483,7 @@ def record_kv_budget(
                     graph_estimate=_graph_estimate,
                     workspace_bytes=_runtime().workspace_sizes(),
                     kv_cache_bytes=kv_cache_bytes,
+                    buffers=_prepare().prepared(),
                 )
             )
             log.warning(
@@ -520,12 +527,15 @@ def skip_warmup(kind: str) -> bool:
 
 
 def prepare_profile_run(vllm_config: Any) -> None:
-    """Start of vLLM's profile run (every rank, SAVE and LOAD): create what
-    vLLM's throwaway graph-memory estimate would create lazily
-    (``runtime.prepare_profiling_state``)."""
+    """Start of vLLM's profile run, or with a memory plan where it would start
+    (every rank; a recording start, SAVE and LOAD alike): make the buffers this
+    model's backends would create on first use (``prepare.ENTRIES``). Made here,
+    they count in the profile run's peak, and vLLM's graph-memory estimate
+    leaves nothing behind."""
     if not active():
         return
-    _runtime().prepare_profiling_state(vllm_config)
+    prep = _prepare()
+    prep.prepare(prep.SIZING, prep.Context(_selection, vllm_config))
 
 
 def capture_warmup(warmup: Callable[[], Any], mode: Any = None) -> None:
@@ -537,7 +547,7 @@ def capture_warmup(warmup: Callable[[], Any], mode: Any = None) -> None:
     if not active():
         warmup()
         return
-    _runtime().prepare_capture_stream()
+    _prepare().prepare_capture_stream()
     if mode not in _captured_modes:
         _captured_modes.add(mode)
         _runtime().release_cached_memory()
@@ -644,11 +654,17 @@ def capture_scope(
     from foundry import ops as fops
     from foundry.integration.vllm import graph_ops
 
-    rt.prepare_graph_capture(
-        metadata_builders=metadata_builders, device=device, vllm_config=vllm_config
+    prep = _prepare()
+    prep.prepare(
+        prep.CAPTURE,
+        prep.Context(
+            _selection,
+            vllm_config,
+            device=device,
+            metadata_builders=tuple(metadata_builders or ()),
+            graph_manager=graph_manager,
+        ),
     )
-    if graph_manager is not None:
-        rt.prepare_graph_outputs(graph_manager, vllm_config)
     if mode == CUDAGraphExtensionMode.LOAD:
         graph_ops.start_graph_builds()
     global _in_capture_scope
@@ -676,7 +692,10 @@ def capture_scope(
     if mode == CUDAGraphExtensionMode.SAVE and not profile_only:
         from foundry.integration.vllm import breakable_ops
 
-        reason = breakable_ops.leftover_reason() or graph_ops.captured_nccl_reason(workspace_dir)
+        reason = breakable_ops.leftover_reason()
+        if reason is None and _warmups() == WARMUPS:
+            reason = prep.missed()
+        reason = reason or graph_ops.captured_nccl_reason(workspace_dir)
         if _all_ranks_agree(reason is None):
             # After stopping the region, so the watermark covers only the graphs.
             rt.write_archive(workspace_dir, _identity, time.perf_counter() - started)
