@@ -495,8 +495,6 @@ def test_a_config_field_this_vllm_lacks_is_a_refusal(section, field):
     [
         ({"model_config__enforce_eager": True}, "enforce_eager", True),
         ({"compilation_config__mode": 3}, "torch.compile", False),
-        ({"model_config__quantization": "auto_gptq"}, "Marlin", False),
-        ({"model_config__quantization": "auto_awq"}, "Marlin", False),
         ({"cache_config__enable_extensible_kv_cache": True}, "extensible KV", False),
         ({"parallel_config__data_parallel_size": 2}, "data parallelism", False),
         ({"parallel_config__all2all_backend": "deepep_low_latency"}, "all2all", False),
@@ -1443,6 +1441,20 @@ def test_marlin_selected_while_building_the_model_is_found(shape):
     }[shape]
     reason = support.model_unsupported_reason(_KernelModel(**attrs))
     assert "layers.0.mlp" in reason and "Marlin" in reason
+
+
+@pytest.mark.parametrize("quantization", ["auto_gptq", "auto_awq"])
+def test_gptq_and_awq_are_judged_by_the_kernel_vllm_selected(quantization):
+    vllm_config = _vllm_config(model_config__quantization=quantization)
+    assert support.config_unsupported_reason(vllm_config, environ={}) is None
+    # vLLM's AWQ method is named after Marlin whichever kernel it runs.
+    method = lambda name: _vllm_object(  # noqa: E731
+        "AutoAWQMarlinLinearMethod", kernel=_vllm_object(name)
+    )
+    machete = _KernelModel(quant_method=method("MacheteLinearKernel"))
+    assert support.model_unsupported_reason(machete) is None
+    marlin = _KernelModel(quant_method=method("MarlinLinearKernel"))
+    assert "Marlin" in support.model_unsupported_reason(marlin)
 
 
 def test_other_kernels_are_accepted_and_cycles_end():

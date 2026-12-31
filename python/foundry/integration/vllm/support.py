@@ -193,13 +193,6 @@ CAPTURE_HOOK_SOURCES: dict[str, str] = {
 # all2all backends whose buffers Foundry does not yet keep at fixed addresses.
 UNSUPPORTED_ALL2ALL = frozenset({"deepep_low_latency", "deepep_high_throughput", "nixl_ep"})
 
-# Quantization methods (as vLLM resolves them, and their older names) that run
-# Marlin kernels. Marlin's lock buffer is created by the first call on each
-# stream, which only a warm-up makes before vLLM locks its workspace.
-MARLIN_QUANTIZATION = frozenset(
-    {"auto_gptq", "gptq", "gptq_marlin", "auto_awq", "awq", "awq_marlin"}
-)
-
 # Attention backends that need vLLM's warm-up forward: KIMI_K3_KV_BALANCED_MLA
 # raises when a decode shape first runs inside a capture.
 WARMUP_ATTENTION_BACKENDS = frozenset({"KIMI_K3_KV_BALANCED_MLA"})
@@ -299,7 +292,9 @@ def model_state_unsupported_reason(model_state: Any, base: type | None = None) -
 def _marlin_kernel(module: Any) -> str | None:
     """The Marlin kernel class ``module`` runs, or None. vLLM keeps the kernel
     it selected on the layer's quantization method (or scheme), MoE experts
-    below a modular kernel; a fallback wrapper counts with both its halves."""
+    below a modular kernel; a fallback wrapper counts with both its halves. An
+    object that holds a ``kernel`` is judged by it and not by its own name:
+    vLLM's ``AutoAWQMarlinLinearMethod`` runs whichever kernel vLLM selected."""
     seen: set[int] = set()
     pending = [
         value
@@ -312,9 +307,10 @@ def _marlin_kernel(module: Any) -> str | None:
         if id(obj) in seen or not cls.__module__.startswith("vllm.model"):
             continue
         seen.add(id(obj))
-        if any("Marlin" in base.__name__ for base in cls.__mro__):
+        attrs = getattr(obj, "__dict__", {})
+        if attrs.get("kernel") is None and any("Marlin" in b.__name__ for b in cls.__mro__):
             return cls.__qualname__
-        pending += list(getattr(obj, "__dict__", {}).values())
+        pending += list(attrs.values())
     return None
 
 
@@ -322,9 +318,13 @@ def model_unsupported_reason(model: Any, backends: Collection[str] = ()) -> str 
     """After the model load: why the kernels vLLM selected for ``model`` need a
     warm-up, or None. ``backends``: the attention backends its layers use.
 
-    vLLM often selects Marlin only while it builds the model (compressed-tensors
-    W4A16, or an FP8 or FP4 layer no other kernel serves), so the configuration
-    check (``MARLIN_QUANTIZATION``) cannot see it."""
+    vLLM selects a layer's kernel while it builds the model, from the layer's
+    quantization and the GPU: a GPTQ model runs Machete on SM90 when Machete
+    serves its group size, and Marlin otherwise. So the configuration alone does
+    not tell.
+
+    Marlin's lock buffer is created by the first call on each stream, which only
+    a warm-up makes before vLLM locks its workspace."""
     unsupported = WARMUP_ATTENTION_BACKENDS.intersection(backends)
     if unsupported:
         return (
@@ -441,10 +441,6 @@ def _config_unsupported_reason(
 
     if model.enforce_eager:
         return "enforce_eager captures no CUDA graphs", True
-    if model.quantization in MARLIN_QUANTIZATION:
-        return (
-            f"{model.quantization} models run Marlin kernels, which are not supported yet"
-        ), False
     mode = compilation.mode
     if int(mode) != 0:
         return (

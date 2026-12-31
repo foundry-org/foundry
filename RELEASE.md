@@ -17,8 +17,8 @@
   capture); a prepare step creates the buffers those passes would have created,
   at full size and at the same point on both sides. The archive identity
   records `warmups: "none"`, so 1.0 and 1.1 archives are not loaded.
-  Models that need a warm-up start natively (Marlin kernels, so GPTQ and AWQ;
-  Kimi K3's KV-balanced MLA). A SAVE whose breakable captures leave a buffer
+  Models that need a warm-up start natively (any layer that runs a Marlin
+  kernel; Kimi K3's KV-balanced MLA). A SAVE whose breakable captures leave a buffer
   behind names it and writes no archive.
 
 ## Breaking

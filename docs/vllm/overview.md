@@ -155,7 +155,7 @@ LOAD calls between segments). Load only archives you wrote.
       has no compiled code yet (`runtime.capture_active`), and LOAD replays them. Called outside a graph, for example
       by a prompt longer than the largest graph, it compiles at that first call.
     - A model that needs a buffer Foundry does not make is refused, not loaded wrongly. Marlin kernels and Kimi K3's
-      `KIMI_K3_KV_BALANCED_MLA` attention backend are refused by name (steps `config` and `weights_loaded`). For any
+      `KIMI_K3_KV_BALANCED_MLA` attention backend are refused by name (step `weights_loaded`). For any
       other buffer, SAVE compares the live blocks of torch's default pool before and after the body of each breakable
       capture, which LOAD never runs. If a capture left a block behind, SAVE logs its size and, when FlashInfer's
       cache or vLLM's workspace manager holds it, its name; then no rank writes an archive. The engine keeps serving
@@ -183,7 +183,7 @@ too the ranks agree and all start natively together.
 |---|---|
 | `vllm source` | vLLM is not a 0.34.x release, or a pinned function's source differs from 0.34.0's |
 | `process` | the worker started without Foundry's hook (for example `VLLM_ENABLE_V1_MULTIPROCESSING=0`) |
-| `config` | torch.compile on (pass `--compilation-config '{"mode": 0}'`), extensible KV cache, sleep mode, DP > 1, multi-node, pipeline parallelism, prefill or decode context parallelism, DeepEP / NIXL EP all-to-all, EPLB, elastic EP, DBO / microbatching, weight offloading to CPU, KV cache offloading, multimodal encoder CUDA graphs, speculative decoding, LoRA, KV transfer, GPTQ and AWQ models (Marlin kernels), a non-`mp`/`uni` executor, `PYTORCH_CUDA_ALLOC_CONF` (or `PYTORCH_ALLOC_CONF`) with `expandable_segments:True` or a backend other than `native`; `enforce_eager` is a quiet no-op |
+| `config` | torch.compile on (pass `--compilation-config '{"mode": 0}'`), extensible KV cache, sleep mode, DP > 1, multi-node, pipeline parallelism, prefill or decode context parallelism, DeepEP / NIXL EP all-to-all, EPLB, elastic EP, DBO / microbatching, weight offloading to CPU, KV cache offloading, multimodal encoder CUDA graphs, speculative decoding, LoRA, KV transfer, a non-`mp`/`uni` executor, `PYTORCH_CUDA_ALLOC_CONF` (or `PYTORCH_ALLOC_CONF`) with `expandable_segments:True` or a backend other than `native`; `enforce_eager` is a quiet no-op |
 | `archive` | LOAD: a rank has no finished SAVE (no `archive.json`), its identity differs from this engine's, or the archive cannot be read. SAVE: the rank directory cannot be recreated |
 | `region` | Foundry's allocation region cannot be reserved at `base_addr` (another mapping overlaps it) |
 | `distributed init` | another rank of the engine fell back at one of the steps above |
@@ -258,8 +258,9 @@ those passes. A TOML that sets them still loads, with a warning, and they do not
 
 ## Not supported yet
 
-Models that run Marlin kernels (GPTQ, AWQ, and any other layer vLLM serves with Marlin): the lock buffer Marlin
-creates on first use needs a warm-up. Custom all-reduce restore (not planned: FlashInfer all-reduce is vLLM 0.34's
+Models with a layer that runs a Marlin kernel: the lock buffer Marlin creates on first use needs a warm-up. vLLM picks
+the kernel per layer when it builds the model, so a GPTQ or AWQ model starts natively when it gets Marlin and is
+persisted when it gets another kernel (for example Machete on SM90). Custom all-reduce restore (not planned: FlashInfer all-reduce is vLLM 0.34's
 default), EP with DeepEP / NIXL EP, EPLB, DP, multi-node, pipeline and context parallelism, elastic EP, DBO, CPU
 offloading, multimodal encoder graphs, model states with graphs of their own, speculative decoding, LoRA,
 torch.compile archives, the extensible KV cache, weights from vLLM's weight-cache daemon (`--load-format ipc_cache`;
