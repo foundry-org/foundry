@@ -41,10 +41,11 @@ SAVE for the target width. On a mismatch, skip shared replay and capture nativel
 |---|---|---|
 | input | every `rank_<r>` of one SAVE | one rank's directory |
 | rank arguments | declared kernels; the parameter is found on the captures when not given | declared kernels with their parameter index |
-| other differing words | capture noise (positions from `controls` or a noise file) is reused as captured; anything else refuses | not seen |
+| other differing words | capture noise (sites from `controls` or a noise file) is reused as captured; anything else refuses | not seen |
 | `method` | `derived` | `declared` |
 
-Each rank directory must contain at least one `.cugraph` file.
+Each rank directory must contain at least one `.cugraph` file, and its `.cugraph` files must
+be at the top of the directory (patches are matched to a graph by file name when it is read).
 `derive` also requires every byte outside kernel parameters, and every other file except
 JSON twins and `ignore_files`, to be identical across ranks. Any refusal raises
 `shared_archive.Refused` and writes nothing.
@@ -72,31 +73,37 @@ the index open, and `derive` finds it per SAVE.
 
 ## Capture noise and live pointers
 
+Capture noise is matched by site: the file, node, parameter and byte offset of a
+word that differs between two SAVEs of one rank. Noise at one node of a kernel
+does not explain a difference at another node of the same kernel, which can be
+a pointer that is stable per rank and differs between ranks.
+
 Use at least two independent control SAVEs in addition to the primary SAVE,
 with the same builds, world width and configuration. Uninitialized bytes can
 coincidentally match between two captures of one rank but differ across ranks.
 A single control can therefore miss noise and cause an intermittent refusal.
 
-For repeated runs, collect positions across several SAVEs and reuse the reviewed
-noise file with `derive(..., noise=read_noise(path))` or `--noise`. Rebuild it
-when the kernels or configuration change.
+For repeated runs, collect sites across several SAVEs and reuse the reviewed
+noise file (`foundry-noise/2`) with `derive(..., noise=read_noise(path))` or
+`--noise`. Rebuild it when the kernels or configuration change; noise files of
+the earlier format name kernels, not sites, and are refused.
 
 ```python
 from foundry import shared_archive
 
-positions = set()
+sites = set()
 for control in controls:
     other = shared_archive.rank_dirs(control)
     for rank, directory in shared_archive.rank_dirs(workspace).items():
-        positions.update(shared_archive.noise_positions(directory, other[rank]))
-shared_archive.write_noise("noise.json", positions)
+        sites.update(shared_archive.noise_positions(directory, other[rank]))
+shared_archive.write_noise("noise.json", sites)
 ```
 
 **A varying word can be a live pointer.** Noise classification only shows that
 the word changed between SAVEs. For example, NIXL can allocate communication
 buffers outside Foundry's region at different addresses in each process.
 `derive` can accept the archive while replay still dereferences an invalid
-address. Audit noise positions and identify any external pointers. Relocate
+address. Audit noise sites and identify any external pointers. Relocate
 them on LOAD by combining the integration's checked relocation patches with
 the rank patches in a single `shared_archive.apply([*patches, *relocations])`
 call. Each call replaces the previous patch set. If the integration cannot
@@ -107,14 +114,18 @@ establish a valid address for every live pointer, start natively.
 ```python
 from foundry import shared_archive
 
-patches = shared_archive.plan(binding_path, canonical_rank_dir, rank, pin=pin, builds=builds)
+patches = shared_archive.plan(
+    binding_path, canonical_rank_dir, rank, pin=pin, builds=builds, world_size=world_size
+)
 shared_archive.apply(patches)   # before the graph loads and the exec-pool prewarm start
 ```
 
 `plan` raises `Refused` unless the binding has the pinned sha256, names `rank`, was made
 with the same `builds`, and the directory holds exactly the bound files (size and sha256;
-`verify="size"` checks sizes only) with every site holding the canonical value. Call it
-where the integration can still start natively.
+`verify="size"` checks sizes only) with every site holding the canonical value, and, when
+`world_size` is given, the binding is for this world width (pass it: a binding does not
+serve another width). Every failure, including an unreadable binding or archive file, is a
+`Refused`. Call it where the integration can still start natively.
 
 `apply` installs the patches with `foundry.ops.set_param_patches`. While they are set,
 `read_binary_graph_file` checks and writes them in every `.cugraph` it reads, and throws

@@ -20,9 +20,10 @@ Producing a binding (both write the same format, :data:`FORMAT`):
   rank argument (a kernel the integration names in its :class:`RankArgument`
   list, holding the rank on every rank; with ``param=None`` the parameter is
   found on these captures, so the index of a library build need not be known),
-  capture noise (its position also differs between two SAVEs of one rank:
-  ``controls`` or a noise file, reused as captured), or unexplained: any
-  unexplained word refuses (:class:`Refused`), and nothing is written.
+  capture noise (the same site, file, node, parameter and offset, also differs
+  between two SAVEs of one rank: ``controls`` or a noise file, reused as
+  captured), or unexplained: any unexplained word refuses (:class:`Refused`),
+  and nothing is written.
 - :func:`bind_declared` reads one rank's directory only (no second rank, e.g.
   a single-rank SAVE): every node a declaration names gets a site at the
   declared parameter, which must hold the canonical rank's value. It cannot see
@@ -57,7 +58,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 FORMAT = "foundry-rank-binding/1"
-NOISE_FORMAT = "foundry-noise/1"
+NOISE_FORMAT = "foundry-noise/2"
 BINDING_FILE = "rank_binding.json"
 
 
@@ -257,6 +258,10 @@ def archive_files(rank_dir: str) -> list[str]:
     names = set(out)
     if not any(f.endswith(".cugraph") for f in names):
         raise Refused(f"{rank_dir}: no .cugraph files")
+    nested = sorted(f for f in names if f.endswith(".cugraph") and os.sep in f)
+    if nested:
+        # The patches are matched to a .cugraph by file name when it is read.
+        raise Refused(f"{rank_dir}: .cugraph files in subdirectories: {nested[:3]}")
     return sorted(f for f in out if not (f.endswith(".json") and f[:-5] + ".cugraph" in names))
 
 
@@ -280,13 +285,15 @@ def _read(path: str) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-def noise_positions(rank_dir: str, control_dir: str) -> set[tuple[str, int, int]]:
-    """(kernel name, param, byte offset) of every parameter word that differs between two
-    SAVEs of the same rank; Refused when they differ outside kernel parameters."""
+def noise_positions(rank_dir: str, control_dir: str) -> set[tuple[str, int, int, int]]:
+    """The site (file, node, param, byte offset) of every parameter word that differs
+    between two SAVEs of the same rank; Refused when they differ outside kernel
+    parameters. A site, not a kernel: another node of the same kernel can hold a
+    pointer that is stable per rank and differs between ranks."""
     files = archive_files(rank_dir)
     if archive_files(control_dir) != files:
         raise Refused(f"{control_dir}: other files than {rank_dir}")
-    out: set[tuple[str, int, int]] = set()
+    out: set[tuple[str, int, int, int]] = set()
     for f in (f for f in files if f.endswith(".cugraph")):  # other files: compared across ranks
         a, b = _read(os.path.join(rank_dir, f)), _read(os.path.join(control_dir, f))
         if len(a) != len(b):
@@ -296,19 +303,24 @@ def noise_positions(rank_dir: str, control_dir: str) -> set[tuple[str, int, int]
             w = g.word_at(at)
             if w is None:
                 raise Refused(f"{control_dir}/{f}: differs outside kernel parameters at {at}")
-            out.add((g.names[w[0]], w[1], w[2]))
+            out.add((f, w[0], w[1], w[2]))
     return out
 
 
-def read_noise(path: str) -> set[tuple[str, int, int]]:
+def read_noise(path: str) -> set[tuple[str, int, int, int]]:
     with open(path) as f:
         doc = json.load(f)
     if doc.get("format") != NOISE_FORMAT:
-        raise Refused(f"{path}: not a {NOISE_FORMAT} file")
-    return {(k, int(p), int(o)) for k, p, o in doc["positions"]}
+        raise Refused(
+            f"{path}: not a {NOISE_FORMAT} file (noise files of earlier formats name kernels, "
+            "not sites; collect it again)"
+        )
+    return {(str(f), int(n), int(p), int(o)) for f, n, p, o in doc["positions"]}
 
 
-def write_noise(path: str, positions: Iterable[tuple[str, int, int]], source: str = "") -> None:
+def write_noise(
+    path: str, positions: Iterable[tuple[str, int, int, int]], source: str = ""
+) -> None:
     _write_json(
         path,
         {"format": NOISE_FORMAT, "source": source, "positions": sorted(map(list, positions))},
@@ -361,14 +373,14 @@ def derive(
     declarations: Sequence[RankArgument] = KNOWN_RANK_ARGUMENTS,
     canonical: int = 0,
     controls: Sequence[str] = (),
-    noise: Iterable[tuple[str, int, int]] = (),
+    noise: Iterable[tuple[str, int, int, int]] = (),
     builds: Mapping[str, str] | None = None,
     ignore_files: Sequence[str] = (),
 ) -> dict[str, Any]:
     """The binding of a SAVE workspace (every ``rank_<r>``), or Refused.
 
     ``controls``: other SAVE workspaces of the same world (their ``rank_<r>``
-    give noise positions); ``noise``: positions from a noise file;
+    give noise sites); ``noise``: sites from a noise file;
     ``builds``: library builds of this SAVE (recorded, checked at LOAD);
     ``ignore_files``: files the integration checks itself (e.g. a per-rank config)."""
     dirs = rank_dirs(workspace)
@@ -400,7 +412,7 @@ def derive(
 
     def classify(f: str, n: int, name: str, j: int, o: int, vals: Mapping[int, int]) -> None:
         nonlocal noise_words
-        if (name, j, o) in noise:
+        if (f, n, j, o) in noise:
             noise_words += 1
         else:
             unexplained.append(f"{f} node {n} ({name[:80]}) param {j} +{o}: {dict(vals)}")
@@ -627,12 +639,15 @@ def plan(
     ``verify``: ``"sha256"`` (every file's hash) or ``"size"`` (sizes; the sites are
     checked either way). Only set ``allow_declared=True`` if the integration has
     verified that the single capture is safe to reuse on every rank."""
-    raw = _read(binding_path)
+    try:
+        raw = _read(binding_path)
+    except OSError as e:
+        raise Refused(f"{binding_path}: cannot read the binding ({e})") from None
     if pin is not None and hashlib.sha256(raw).hexdigest() != pin:
         raise Refused(f"{binding_path}: sha256 is not the pinned {pin}")
     try:
         b = json.loads(raw)
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise Refused(f"{binding_path}: not JSON ({e})") from None
     if not isinstance(b, dict) or b.get("format") != FORMAT:
         raise Refused(f"{binding_path}: not a {FORMAT} binding")
@@ -643,7 +658,9 @@ def plan(
         raise Refused(f"{binding_path}: unknown binding method {b.get('method')!r}")
     try:
         return _plan(b, rank_dir, rank, builds, world_size, verify)
-    except (KeyError, TypeError, ValueError, IndexError) as e:
+    except OSError as e:
+        raise Refused(f"{rank_dir}: cannot read the archive ({e})") from None
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as e:
         raise Refused(f"{binding_path}: malformed binding ({type(e).__name__}: {e})") from None
 
 
@@ -666,6 +683,9 @@ def _plan(b, rank_dir, rank, builds, world_size, verify) -> list[tuple]:
     by_file: dict[str, list[dict]] = {}
     for s in b["sites"]:
         by_file.setdefault(s["file"], []).append(s)
+    unbound = sorted(set(by_file) - set(b["files"]))
+    if unbound:
+        raise Refused(f"the binding has sites in files it does not bind: {unbound[:3]}")
     rules = b["rules"]
     patches = []
     for f, meta in b["files"].items():
@@ -782,6 +802,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     k.add_argument("--rank", type=int, required=True)
     k.add_argument("--pin")
     k.add_argument("--allow-declared", action="store_true", help="accept a single-rank binding")
+    k.add_argument("--world-size", type=int, help="this world's width (checked)")
     n = sub.add_parser("noise", help="noise positions of two SAVEs of one world")
     n.add_argument("workspace")
     n.add_argument("control")
@@ -814,7 +835,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"[foundry] {_summary(b)}\n[foundry] wrote {a.out}, sha256 {pin}")
         elif a.cmd == "check":
             patches = plan(
-                a.binding, a.rank_dir, a.rank, pin=a.pin, allow_declared=a.allow_declared
+                a.binding,
+                a.rank_dir,
+                a.rank,
+                pin=a.pin,
+                world_size=a.world_size,
+                allow_declared=a.allow_declared,
             )
             print(f"[foundry] rank {a.rank}: {len(patches)} patches")
         else:
