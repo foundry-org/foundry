@@ -418,6 +418,39 @@ def model_unsupported_reason(selection: Selection) -> str | None:
     return None
 
 
+def _largest_full_graph(compilation: Any) -> int:
+    """Tokens of the largest FULL graph vLLM 0.36 captures (0: none). When
+    prefill has a mode of its own, only decode batches are FULL: one token per
+    request."""
+    mode = compilation.cudagraph_mode
+    if mode is None or not mode.has_full_cudagraphs():
+        return 0
+    if mode.separate_routine():
+        sizes = compilation.decode_cudagraph_capture_request_sizes
+    else:
+        sizes = compilation.prefill_cudagraph_capture_token_sizes
+    return max(sizes or [], default=0)
+
+
+def sharded_graph_unsupported_reason(selection: Selection, vllm_config: Any) -> str | None:
+    """After the model load: why a FULL graph of the model would hold an NCCL
+    collective, or None. vLLM 0.36 shards batches of ``residual_sp_min_tokens``
+    or more across the TP ranks (GLM-5.x, DeepSeek V3.2). In a breakable graph
+    its collectives are eager steps; a FULL graph has none."""
+    threshold = selection.residual_sp_min_tokens
+    if threshold is None:
+        return None
+    largest = _largest_full_graph(vllm_config.compilation_config)
+    if largest < threshold:
+        return None
+    return (
+        f"the largest FULL graph ({largest} tokens) would run NCCL collectives, which "
+        f"cannot be restored: the model shards batches of {threshold} tokens or more; set "
+        "max_decode_cudagraph_capture_requests in --compilation-config below that, or raise "
+        "VLLM_RESIDUAL_SP_MIN_TOKENS"
+    )
+
+
 def source_unsupported_reason(
     version: str | None = None,
     *,

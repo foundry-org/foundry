@@ -71,6 +71,9 @@ class Selection:
     flashinfer_all_reduce: Any = None
     # The model runs in vLLM's Transformers backend.
     transformers_backend: bool = False
+    # vLLM 0.36 shards batches of this many tokens or more across the
+    # tensor-parallel ranks (GLM-5.x, DeepSeek V3.2); None: never.
+    residual_sp_min_tokens: int | None = None
 
     def summary(self) -> str:
         parts = {
@@ -92,6 +95,7 @@ def select(model: Any, vllm_config: Any) -> Selection:
     functions: set[str] = set()
     seen_classes: set[type] = set()
     transformers_backend = False
+    sharded_from: list[int] = []
     for name, module in model.named_modules():
         cls = type(module)
         if cls not in seen_classes:
@@ -101,6 +105,8 @@ def select(model: Any, vllm_config: Any) -> Selection:
                 base.__module__ == TRANSFORMERS_BACKEND and base.__name__ == "Base"
                 for base in cls.__mro__
             )
+        if getattr(module, "use_residual_sequence_parallel", False):
+            sharded_from.append(module.residual_sp_min_tokens)
         for kernel in _selected_kernels(module):
             kcls = type(kernel)
             bases = tuple(base.__name__ for base in kcls.__mro__)
@@ -119,6 +125,7 @@ def select(model: Any, vllm_config: Any) -> Selection:
         tp_size=tp_size,
         flashinfer_all_reduce=_flashinfer_all_reduce() if tp_size > 1 else None,
         transformers_backend=transformers_backend,
+        residual_sp_min_tokens=min(sharded_from, default=None),
     )
 
 

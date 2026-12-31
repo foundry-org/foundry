@@ -332,6 +332,8 @@ def after_load_model(model: Any = None) -> None:
         _selection = select(model, _vllm_config)
         log.info("[foundry] vLLM selected: %s", _selection.summary())
         reason = support.model_unsupported_reason(_selection)
+    if reason is None:
+        reason = support.sharded_graph_unsupported_reason(_selection, _vllm_config)
     if reason is None and mode == CUDAGraphExtensionMode.LOAD:
         reason = rt.layout_mismatch("weights_loaded")
     _keeps_layout("weights_loaded", reason)

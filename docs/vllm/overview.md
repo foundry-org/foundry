@@ -160,7 +160,10 @@ the address per process, and SAVE and LOAD start natively (step `weights_loaded`
 - **NCCL all-gather and reduce-scatter.** LOAD cannot restore the NCCL work descriptors of a captured collective. In a
   breakable graph both therefore run as eager steps between segments, as the all-reduce does. vLLM 0.36 needs this for
   GLM-5.x and DeepSeek V3.2: at TP > 1 it shards prefill batches of 1,024 tokens or more across the ranks
-  (`VLLM_RESIDUAL_SP_MIN_TOKENS`), with these collectives around every layer. Inside a FULL graph either one fails
+  (`VLLM_RESIDUAL_SP_MIN_TOKENS`), with these collectives around every layer. A FULL graph has no eager steps, so
+  a start with a FULL decode graph of that size runs natively (step `weights_loaded`). On Blackwell the default
+  `--max-num-seqs` of 1,024 captures one: set `max_decode_cudagraph_capture_requests` in `--compilation-config` below
+  1,024, or raise `VLLM_RESIDUAL_SP_MIN_TOKENS`. Any other gather or scatter inside a FULL graph fails
   SAVE. Until Foundry can restore NCCL work, these models do not run with Foundry at TP > 1, because they
   all-gather inside the decode forward: InternLM2, OLMo Hybrid, Zamba2, Gemma3n, and Gemma4 with per-layer embeddings
   (`hidden_size_per_layer_input` > 0). SAVE of such a model fails with the error above (checked with Gemma4 E2B at
@@ -272,7 +275,7 @@ too the ranks agree and all start natively together.
 | `region` | Foundry's allocation region cannot be reserved at `base_addr` (another mapping overlaps it) |
 | `distributed init` | another rank of the engine fell back at one of the steps above |
 | `weights_loaded` | SAVE and LOAD: a model weight lies outside Foundry's region, so its address can change between starts. This rules out vLLM's weight-cache daemon (`vllm preload`, `--load-format ipc_cache`) on vLLM 0.34, whose weights are attached over CUDA IPC at an address the driver picks per process |
-| `weights_loaded` | SAVE and LOAD: vLLM selected a Marlin kernel for a layer while it built the model, or an attention backend that needs the warm-up forward (`KIMI_K3_KV_BALANCED_MLA`), or the model runs in vLLM's Transformers backend with tensor parallelism |
+| `weights_loaded` | SAVE and LOAD: vLLM selected a Marlin kernel for a layer while it built the model, or an attention backend that needs the warm-up forward (`KIMI_K3_KV_BALANCED_MLA`), or the model runs in vLLM's Transformers backend with tensor parallelism; on vLLM 0.36, a FULL graph would run NCCL collectives (above) |
 | `load_model`, `weights_loaded` | LOAD only: the region cursor is not where SAVE's was |
 | `kv_cache` | LOAD only: the cursor differs, SAVE's KV budget exceeds what this start measured, or the free memory cannot hold SAVE's KV cache and graph memory |
 | `model state` | SAVE only, at capture: the runner's model state captures CUDA graphs of its own (`capture_inner_cudagraphs`; for example DeepSeek V4.1) |

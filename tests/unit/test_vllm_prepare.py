@@ -161,6 +161,42 @@ def test_the_transformers_backend_is_refused_with_tensor_parallelism(monkeypatch
     assert ("NCCL" in reason) if refused else reason is None
 
 
+@pytest.mark.parametrize(
+    "mode, largest_decode, threshold, refused",
+    [
+        ("FULL_AND_PIECEWISE", 1024, 1024, True),
+        ("FULL_AND_PIECEWISE", 512, 1024, False),  # only the prefill graphs shard
+        ("FULL_DECODE_ONLY", 1024, 1024, True),
+        ("FULL", 512, 1024, True),  # prefill graphs are FULL too
+        ("PIECEWISE", 1024, 1024, False),
+        ("FULL_AND_PIECEWISE", 512, 16, True),
+    ],
+)
+def test_a_full_graph_that_shards_across_the_ranks_is_refused(
+    mode, largest_decode, threshold, refused
+):
+    cfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=SimpleNamespace(
+                separate_routine=lambda: "_" in mode, has_full_cudagraphs=lambda: "FULL" in mode
+            ),
+            prefill_cudagraph_capture_token_sizes=[1, 16, 1024, 8192],
+            decode_cudagraph_capture_request_sizes=[1, 16, largest_decode],
+        )
+    )
+
+    def refusal(model):
+        return support.sharded_graph_unsupported_reason(selection.select(model, _config()), cfg)
+
+    model = _KernelModel(use_residual_sequence_parallel=True, residual_sp_min_tokens=threshold)
+    reason = refusal(model)
+    assert (reason is not None) == refused
+    assert not refused or "max_decode_cudagraph_capture_requests" in reason
+    model.layer.use_residual_sequence_parallel = False
+    assert refusal(model) is None
+    assert refusal(_KernelModel()) is None
+
+
 # ---------------------------------------------------------------------------
 # MoE permute scratch, graph outputs
 # ---------------------------------------------------------------------------
