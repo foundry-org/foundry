@@ -1,4 +1,4 @@
-# Foundry 0.2.0 (unreleased)
+# Foundry 0.1.1 (unreleased)
 
 ## Highlights
 

@@ -19,7 +19,7 @@ pip install vllm==0.34.0
 pip install -e . --no-build-isolation   # from this repository
 ```
 
-foundry-core 0.1.x on PyPI does not have this integration (it arrives with 0.2.0); install Foundry from this
+foundry-core 0.1.0 on PyPI does not have this integration (it arrives with 0.1.1); install Foundry from this
 repository until then. Installing it registers the `vllm.general_plugins` entry point `foundry`, which does nothing
 unless `FOUNDRY_VLLM_CONFIG` names a Foundry TOML.
 
