@@ -358,5 +358,10 @@ torch.compile archives, the extensible KV cache, weights from vLLM's weight-cach
 on newer vLLM the daemon's `--weight-cache-backend vmm_ipc` maps them inside Foundry's region, with the vLLM hooks),
 and vLLM releases outside the 0.34 and 0.36 series until vLLM has the hooks.
 
-GPU runs so far: GB200 (aarch64) for the measurements on this page, and H100 (x86) at TP2 for
-Qwen3-30B-A3B-FP8 (FULL graphs) and Qwen3.6-35B-A3B-FP8 (breakable graphs).
+GPU runs so far:
+
+- vLLM 0.34: GB200 (aarch64) for the measurements on this page, and H100 (x86) at TP2 for Qwen3-30B-A3B-FP8 (FULL
+  graphs) and Qwen3.6-35B-A3B-FP8 (breakable graphs).
+- vLLM 0.36: GB200 at TP4 for Qwen3-30B-A3B-FP8, gemma-4-31B-it, Qwen3.6-35B-A3B-FP8 and GLM-5.3-NVFP4 (expert
+  parallel, with the prefill batches sharded across the ranks), and H100 at TP2 for Qwen3-30B-A3B-FP8, Qwen3-32B and
+  Qwen3.6-35B-A3B-FP8.
