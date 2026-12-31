@@ -2587,8 +2587,9 @@ std::shared_ptr<PendingGraphLoads> start_graph_builds_impl(
       };
 
       if (share_mode) {
-        // The saved topology key omits edges, and cuGraphExecUpdate needs the member's DAG
-        // to equal the template's. Refine each group by its ordered node types and full
+        // cuGraphExecUpdate needs the member's DAG to equal the template's, and the saved
+        // topology key holds the edges only as a digest (not at all in archives saved
+        // without it). Refine each group by its ordered node types and full
         // dependency table (from the .cugraph binaries; stripped member
         // JSON is not needed). Eager mode keeps the saved groups.
         auto dag = [&](size_t idx) {

@@ -22,9 +22,10 @@ Graphs captured for different batch sizes of the same model almost always have
 the same structure: the same kernels in the same order with the same
 dependency DAG and the same cluster dimensions, differing only in kernel
 parameters (grid sizes, pointers, scalars). SAVE groups graphs by a topology
-key (node types, and for cluster launches the cluster dims and the cluster
-count = grid / cluster dims, `save_graph_manifest`; prefill and decode
-graphs are kept in separate groups) and records one **template** per group
+key (node types, for cluster launches the cluster dims and the cluster
+count = grid / cluster dims, and a digest of the dependency edges,
+`save_graph_manifest`; prefill and decode graphs are kept in separate
+groups) and records one **template** per group
 plus the per-node parameter sets of every other **member**. A 256-graph
 capture typically yields 12-37 groups.
 

@@ -77,7 +77,7 @@ A refusal Foundry raises as `foundry capture: unsupported:` / `foundry save: uns
 | instantiate flags | no | template exec: `AutoFreeOnLaunch`; member exec: 0 | n/a; device launch, node priority and upload are never used |
 | common kernel attributes | only when all kernel nodes carry identical attributes | JT and BT apply them, SER merges them under the node's own; JT's common block has no access-policy window or device-updatable | no |
 | edges (ports, type; `cuGraphAddDependencies_v2`) | yes, binary v2 | SER, JT, BT, PW | `add_graph_dependencies` fails loudly (`tests/core/test_graph_dependencies.py`) |
-| topology key (member grouping) | node-type sequence, plus per kernel node the cluster dims and the cluster count per axis | n/a | no: it excludes edges and ports, function identity, access-policy window, device-updatable, and whether priority / cooperative / carveout are set; member dependencies are dropped without comparison |
+| topology key (member grouping) | node-type sequence, plus per kernel node the cluster dims and the cluster count per axis, and a digest of the edges with their ports and types | n/a | no: it excludes function identity, access-policy window, device-updatable, and whether priority / cooperative / carveout are set |
 | node order and ids | yes | `ordered_nodes`, `updates.size() == num_nodes` | checked |
 | RNG | the default generator's seed/offset buffer addresses and offset increment, in Foundry's RNG pool (`reserve_rng_pool`) | each replay takes (seed, offset) from torch's default generator ([../rng.md](../rng.md)) | SAVE refuses RNG it cannot persist (`CaptureUnsupported`) |
 | output tensors | metadata and raw `data_ptr` | `from_blob` at the recorded address | through the address checks |

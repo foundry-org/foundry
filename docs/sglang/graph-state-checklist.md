@@ -68,7 +68,7 @@ Rec = recorded at SAVE, App = applied at LOAD, Det = detected when missing or wr
 | access-policy window, device-updatable node | recorded (JSON); applied per node, not for graph-wide common attributes or template members |
 | graph-wide common attributes | extracted only when all kernel nodes agree; the JSON and binary template builders apply them, minus access-policy window and device-updatable |
 | newer node attributes (not queried) | rebuilt without them, silently |
-| topology key (template grouping) | node types, cluster dims and cluster counts; edges, ports, function identity, access-policy window and device-updatable are not in it, and member dependencies are dropped without comparison |
+| topology key (template grouping) | node types, cluster dims and cluster counts, and a digest of the edges with their ports and types; function identity, access-policy window and device-updatable are not in it |
 | RNG | the default generator's seed/offset buffers are archived; each replay takes (seed, offset) from torch's default generator, see [../rng.md](../rng.md); any other RNG state is refused at SAVE (`CaptureUnsupported`) |
 | output tensors, node order | recorded and checked |
 
