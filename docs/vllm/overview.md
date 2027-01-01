@@ -154,7 +154,10 @@ the address per process, and SAVE and LOAD start natively (step `weights_loaded`
   falls through to NCCL inside a FULL graph fails SAVE with an error. On H100 and H200 with TP ≥ 4, large prefill
   all-reduces can exceed FlashInfer's size limit (2 MB at TP4) and use PyTorch symmetric memory inside the graph.
   The GB200 TP4 run did not exercise this path.
-- **NCCL all-gather and reduce-scatter.** SAVE fails if either operation would run inside a FULL graph or a
+- **Captured NCCL kernels.** After capture, SAVE checks the saved graphs for NCCL kernels, whichever code launched
+  them. If any rank has one, SAVE writes no archive, logs the kernel and the graph, and serves with the graphs it
+  captured. This covers vLLM's own interface, where the guard below is not installed.
+- **NCCL all-gather and reduce-scatter.** With the plugin, SAVE fails if either operation would run inside a FULL graph or a
   breakable segment. LOAD cannot restore the NCCL work descriptors. Both operations can still run in eager steps
   between segments. Until Foundry can restore NCCL work, these models do not run with Foundry at TP > 1, because they
   all-gather inside the decode forward: InternLM2, OLMo Hybrid, Zamba2, Gemma3n, and Gemma4 with per-layer embeddings

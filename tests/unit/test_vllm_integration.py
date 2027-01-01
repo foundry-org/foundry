@@ -9,6 +9,7 @@ itself skip without it.
 """
 
 import contextlib
+import importlib
 import json
 import os
 import subprocess
@@ -1446,6 +1447,45 @@ def test_save_falls_back_when_the_model_state_captures_its_own_graphs(
         pass
     assert config.get_config().mode == config.CUDAGraphExtensionMode.NONE
     assert fake_rt.points == {}
+
+
+@pytest.mark.parametrize(
+    "kernel", [None, "ncclDevKernel_AllGather_RING_LL", "ncclDevKernel_ReduceScatter_Sum_bf16"]
+)
+def test_save_writes_no_archive_when_a_graph_captured_an_nccl_kernel(
+    tmp_path, fake_rt, monkeypatch, caplog, kernel
+):
+    pytest.importorskip("vllm")
+    # fake_rt replaced graph_ops; this test scans with the real one.
+    monkeypatch.delitem(sys.modules, "foundry.integration.vllm.graph_ops")
+    import foundry.integration.vllm as vllm_pkg
+    from foundry import ops as fops
+    from foundry.integration.vllm import breakable_ops
+
+    graph_ops = importlib.import_module("foundry.integration.vllm.graph_ops")
+    _activate_mode(tmp_path, "save")
+    written, votes = [], []
+    fake_rt.prepare_graph_capture = lambda **kwargs: None
+    fake_rt.write_archive = lambda *args: written.append(args)
+    monkeypatch.setattr(hooks, "_runtime", lambda: fake_rt)
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: votes.append(ok) or ok)
+    monkeypatch.setattr(vllm_pkg, "graph_ops", graph_ops, raising=False)
+    monkeypatch.setattr(graph_ops, "save_graph_manifest", lambda workspace: None)
+    monkeypatch.setattr(graph_ops, "pack_fatbins", lambda workspace: None)
+    monkeypatch.setattr(breakable_ops, "_leftovers", [])
+    monkeypatch.setattr(fops, "stop_allocation_region", lambda: None)
+
+    def graph(name):
+        return json.dumps({"nodes": [{"params": {"function_name": name}}]})
+
+    with caplog.at_level("WARNING"), api.capture_scope(vllm_config=None, device=None):
+        (tmp_path / "graph_0_FULL_t8.json").write_text(graph("_Z6kernelPf"))
+        (tmp_path / "graph_1_PIECEWISE_t8.json").write_text(graph(kernel or "_Z6kernelPf"))
+    assert votes == [kernel is None] and len(written) == (kernel is None)
+    if kernel is not None:
+        assert "1 CUDA graphs captured an NCCL kernel" in caplog.text
+        assert kernel in caplog.text
+        assert "graph_1_PIECEWISE_t8.json" in caplog.text
 
 
 def test_load_maps_weights_first_and_kv_after_profiling(tmp_path, fake_rt):

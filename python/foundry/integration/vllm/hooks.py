@@ -676,7 +676,7 @@ def capture_scope(
     if mode == CUDAGraphExtensionMode.SAVE and not profile_only:
         from foundry.integration.vllm import breakable_ops
 
-        reason = breakable_ops.leftover_reason()
+        reason = breakable_ops.leftover_reason() or graph_ops.captured_nccl_reason(workspace_dir)
         if _all_ranks_agree(reason is None):
             # After stopping the region, so the watermark covers only the graphs.
             rt.write_archive(workspace_dir, _identity, time.perf_counter() - started)

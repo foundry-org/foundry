@@ -17,6 +17,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from vllm.config import CUDAGraphMode
@@ -255,6 +256,26 @@ def finish_graph_load(identifier: GraphIdentifier) -> tuple[Any, Any]:
 
 def save_graph_manifest(workspace_dir: str) -> None:
     foundry_pkg.save_graph_manifest(workspace_dir)
+
+
+def captured_nccl_reason(workspace_dir: str) -> str | None:
+    """Why this SAVE's archive could not be loaded: its graphs hold NCCL
+    kernels, or None.
+
+    A captured NCCL kernel reads work descriptors that only its capture fills,
+    so a restored graph would read unmapped memory. The guards on vLLM's
+    collectives cover the plugin route only; the saved graphs show a captured
+    kernel whichever code launched it.
+    """
+    count, first = 0, ""
+    for path in sorted(Path(workspace_dir).glob("graph_[0-9]*.json")):
+        found = re.search(rb"ncclDevKernel\w+", path.read_bytes())
+        if found:
+            count += 1
+            first = first or f"{found[0].decode()} in {path.name}"
+    if not count:
+        return None
+    return f"{count} CUDA graphs captured an NCCL kernel, which cannot be restored ({first})"
 
 
 def pack_fatbins(workspace_dir: str) -> None:
