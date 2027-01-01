@@ -441,6 +441,7 @@ def _vllm_config(**changes):
             all2all_backend="allgather_reducescatter",
             enable_eplb=False,
             world_size=2,
+            tensor_parallel_size=2,
             rank=0,
             data_parallel_index=0,
             disable_custom_all_reduce=False,
@@ -1471,6 +1472,18 @@ def test_an_attention_backend_that_needs_a_warmup_is_refused():
     assert support.model_unsupported_reason(model, {"FLASH_ATTN", "FLASHINFER"}) is None
     reason = support.model_unsupported_reason(model, {"KIMI_K3_KV_BALANCED_MLA"})
     assert "KIMI_K3_KV_BALANCED_MLA" in reason and "warm-up" in reason
+
+
+@pytest.mark.parametrize("tp, refused", [(1, False), (2, True)])
+def test_the_transformers_backend_is_refused_with_tensor_parallelism(tp, refused):
+    """Its tensors are 3-D, which vLLM's FlashInfer all-reduce does not take
+    (GPU: H100, vLLM 0.36, Qwen2.5-7B-Instruct-AWQ, TP2)."""
+    base = type("Base", (), {"__module__": support.TRANSFORMERS_BACKEND})
+    model = SimpleNamespace(
+        named_modules=lambda: [("", type("TransformersForCausalLM", (base,), {})())]
+    )
+    reason = support.model_unsupported_reason(model, tp_size=tp)
+    assert ("NCCL" in reason) if refused else reason is None
 
 
 @pytest.mark.parametrize("mode", ["save", "load"])

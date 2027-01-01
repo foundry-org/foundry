@@ -284,8 +284,11 @@ def after_load_model(model: Any = None) -> None:
         reason = rt.weights_refusal(model)
     if reason is None:
         # Kernels vLLM selects only when it builds the model.
-        backends = rt.attention_backend_names(_vllm_config) if _vllm_config is not None else ()
-        reason = support.model_unsupported_reason(model, backends)
+        backends, tp_size = (), 1
+        if _vllm_config is not None:
+            backends = rt.attention_backend_names(_vllm_config)
+            tp_size = _vllm_config.parallel_config.tensor_parallel_size
+        reason = support.model_unsupported_reason(model, backends, tp_size)
     if reason is None and mode == CUDAGraphExtensionMode.LOAD:
         reason = rt.layout_mismatch("weights_loaded")
     _keeps_layout("weights_loaded", reason)

@@ -188,7 +188,7 @@ too the ranks agree and all start natively together.
 | `region` | Foundry's allocation region cannot be reserved at `base_addr` (another mapping overlaps it) |
 | `distributed init` | another rank of the engine fell back at one of the steps above |
 | `weights_loaded` | SAVE and LOAD: a model weight lies outside Foundry's region, so its address can change between starts. This rules out vLLM's weight-cache daemon (`vllm preload`, `--load-format ipc_cache`) on vLLM 0.34, whose weights are attached over CUDA IPC at an address the driver picks per process |
-| `weights_loaded` | SAVE and LOAD: vLLM selected a Marlin kernel for a layer while it built the model, or an attention backend that needs the warm-up forward (`KIMI_K3_KV_BALANCED_MLA`) |
+| `weights_loaded` | SAVE and LOAD: vLLM selected a Marlin kernel for a layer while it built the model, or an attention backend that needs the warm-up forward (`KIMI_K3_KV_BALANCED_MLA`), or the model runs in vLLM's Transformers backend with tensor parallelism |
 | `load_model`, `weights_loaded` | LOAD only: the region cursor is not where SAVE's was |
 | `kv_cache` | LOAD only: the cursor differs, SAVE's KV budget exceeds what this start measured, or the free memory cannot hold SAVE's KV cache and graph memory |
 | `model state` | SAVE only, at capture: the runner's model state captures CUDA graphs of its own (`capture_inner_cudagraphs`; vLLM 0.34: DeepSeek V4.1) |
@@ -260,7 +260,9 @@ those passes. A TOML that sets them still loads, with a warning, and they do not
 
 Models with a layer that runs a Marlin kernel: the lock buffer Marlin creates on first use needs a warm-up. vLLM picks
 the kernel per layer when it builds the model, so a GPTQ or AWQ model starts natively when it gets Marlin and is
-persisted when it gets another kernel (for example Machete on SM90). Custom all-reduce restore (not planned: FlashInfer all-reduce is vLLM 0.34's
+persisted when it gets another kernel (for example Machete on SM90). Models that vLLM runs in its Transformers
+backend, with tensor parallelism: their tensors have a batch dimension, which vLLM's FlashInfer all-reduce does not
+take, so the all-reduces run on NCCL inside the FULL graphs. Custom all-reduce restore (not planned: FlashInfer all-reduce is vLLM 0.34's
 default), EP with DeepEP / NIXL EP, EPLB, DP, multi-node, pipeline and context parallelism, elastic EP, DBO, CPU
 offloading, multimodal encoder graphs, model states with graphs of their own, speculative decoding, LoRA,
 torch.compile archives, the extensible KV cache, weights from vLLM's weight-cache daemon (`--load-format ipc_cache`;

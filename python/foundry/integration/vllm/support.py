@@ -289,6 +289,10 @@ def model_state_unsupported_reason(model_state: Any, base: type | None = None) -
     return None
 
 
+# Defines ``Base``, the base class of every model of vLLM's Transformers backend.
+TRANSFORMERS_BACKEND = "vllm.model_executor.models.transformers.base"
+
+
 def _marlin_kernel(module: Any) -> str | None:
     """The Marlin kernel class ``module`` runs, or None. vLLM keeps the kernel
     it selected on the layer's quantization method (or scheme), MoE experts
@@ -314,9 +318,12 @@ def _marlin_kernel(module: Any) -> str | None:
     return None
 
 
-def model_unsupported_reason(model: Any, backends: Collection[str] = ()) -> str | None:
-    """After the model load: why the kernels vLLM selected for ``model`` need a
-    warm-up, or None. ``backends``: the attention backends its layers use.
+def model_unsupported_reason(
+    model: Any, backends: Collection[str] = (), tp_size: int = 1
+) -> str | None:
+    """After the model load: why Foundry cannot persist ``model`` with what vLLM
+    selected for it, or None. ``backends``: the attention backends its layers use;
+    ``tp_size``: the tensor-parallel size.
 
     vLLM selects a layer's kernel while it builds the model, from the layer's
     quantization and the GPU: a GPTQ model runs Machete on SM90 when Machete
@@ -324,7 +331,9 @@ def model_unsupported_reason(model: Any, backends: Collection[str] = ()) -> str 
     not tell.
 
     Marlin's lock buffer is created by the first call on each stream, which only
-    a warm-up makes before vLLM locks its workspace."""
+    a warm-up makes before vLLM locks its workspace. vLLM's Transformers backend
+    gives its tensors a batch dimension; vLLM's FlashInfer all-reduce takes 2-D
+    tensors only, so its all-reduces run on NCCL, inside the FULL graphs."""
     unsupported = WARMUP_ATTENTION_BACKENDS.intersection(backends)
     if unsupported:
         return (
@@ -336,6 +345,14 @@ def model_unsupported_reason(model: Any, backends: Collection[str] = ()) -> str 
         if kernel is not None:
             return (
                 f"{name} runs a Marlin kernel ({kernel}), whose lock buffer only a warm-up creates"
+            )
+        if tp_size > 1 and any(
+            base.__module__ == TRANSFORMERS_BACKEND and base.__name__ == "Base"
+            for base in type(module).__mro__
+        ):
+            return (
+                "the model runs in vLLM's Transformers backend with tensor parallelism, whose "
+                "all-reduces run on NCCL inside the FULL CUDA graphs, which cannot be restored"
             )
     return None
 
