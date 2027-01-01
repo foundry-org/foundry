@@ -65,7 +65,7 @@ Rec = recorded at SAVE, App = applied at LOAD, Det = detected when missing or wr
 | item | status |
 |---|---|
 | cluster dims (an explicit 1x1x1 included), preferred cluster dims, scheduling policy, cooperative, priority, memory-sync domain and map, carveout | recorded and applied on every load path |
-| shared memory mode (launch) | recorded per node and restored at node creation |
+| shared memory mode (launch) | recorded per node and restored before setting the requested shared memory size |
 | PDL | captured as programmatic edge data and replayed by the dependency rebuild; the node attribute is launch-only and is not queried |
 | access-policy window, device-updatable node | recorded (JSON); applied per node, not for graph-wide common attributes or template members |
 | graph-wide common attributes | extracted only when all kernel nodes agree; the JSON and binary template builders apply them, minus access-policy window and device-updatable |

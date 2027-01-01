@@ -12,8 +12,8 @@ Columns: **Rec** = SAVE writes it to the archive; **App** = LOAD applies it befo
 Load paths: **SER** is the serial JSON path (`CUDAGraph::load`); **JT** the JSON template builder
 (`build_graph_from_parsed`); **BT** the binary template builder (`build_template_graph_binary`); **MEM** the
 member rewrite (`prepare_on_demand_graph[_binary]`, applied by `apply_on_demand_updates` before the member's
-own instantiate, or at each switch in exec-share mode); **PW** the exec-pool prewarm graph, which sets no node
-attributes on purpose. See [../graph-templates.md](../graph-templates.md).
+own instantiate, or at each switch in exec-share mode); **PW** the exec-pool prewarm graph, which restores only the
+launch mode needed for the shared memory size. See [../graph-templates.md](../graph-templates.md).
 
 ## 0. Root cause of the function-level class
 
@@ -50,7 +50,7 @@ are counted in one `[foundry] <json>:` line per graph.
 | attribute | Rec | applied SER / JT / BT / MEM |
 |---|---|---|
 | `CLUSTER_DIMENSION` (an explicit 1x1x1 included) | yes | yes on all four; MEM first resets to 1x1x1. In the topology key with the cluster count per axis (`FOUNDRY_TOPOLOGY_KEY_CLUSTER_VALUES=0` keys only whether a cluster is used) |
-| `SHARED_MEMORY_MODE` (launch) | `kernel_node_attrs.sharedMemoryMode` in JSON and a separate byte in binary | capture one `cuLaunchKernelEx` into the graph because the driver rejects setting the mode after node creation. Members share the template's mode through the topology key |
+| `SHARED_MEMORY_MODE` (launch) | `kernel_node_attrs.sharedMemoryMode` in JSON and a separate byte in binary | set the mode before restoring the byte count and other attributes. If the driver rejects an oversized mode with `INVALID_VALUE`, copy it from a single captured node per context and mode. Members share the template's mode through the topology key |
 | `PREFERRED_CLUSTER_DIMENSION`, `CLUSTER_SCHEDULING_POLICY_PREFERENCE`, `COOPERATIVE`, `PRIORITY`, `MEM_SYNC_DOMAIN`, `MEM_SYNC_DOMAIN_MAP`, `PREFERRED_SHARED_MEMORY_CARVEOUT` (node) | yes (JSON and binary) | yes on all four; MEM only for values the member has (sentinel -1 keeps the template's). `PRIORITY` takes effect only with an instantiate flag no path uses **[doc]** |
 | `ACCESS_POLICY_WINDOW` | JSON, per node with the raw base pointer; the binary form cannot carry it (clears the complete-attributes flag, so the graph goes through JT) | per node: SER, JT; not common, not MEM |
 | `DEVICE_UPDATABLE_KERNEL_NODE` | flag in JSON and binary extension | per node: SER, JT, BT; not common, not MEM; the `CUgraphDeviceNode` handle of the capturing process is not restored |

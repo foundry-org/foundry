@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <map>
 #include <mutex>
 #include "CUDAGraph.h"
 #include "CUDAGraphInternal.h"
@@ -34,9 +35,13 @@ static bool _cuda_graphs_debug = false;
 #if CUDA_VERSION >= 13040
 constexpr auto kFuncSmemMode = CU_FUNC_ATTRIBUTE_SHARED_MEMORY_MODE;
 constexpr auto kLaunchSmemMode = CU_LAUNCH_ATTRIBUTE_SHARED_MEMORY_MODE;
+constexpr int kAllowOversized = CU_SHARED_MEMORY_MODE_ALLOW_OVERSIZED_SHARED_MEMORY;
+constexpr int kPreferOversized = CU_SHARED_MEMORY_MODE_PREFER_OVERSIZED_SHARED_MEMORY;
 #else
 constexpr auto kFuncSmemMode = static_cast<CUfunction_attribute>(17);
 constexpr auto kLaunchSmemMode = static_cast<CUlaunchAttributeID>(18);
+constexpr int kAllowOversized = 3;
+constexpr int kPreferOversized = 4;
 #endif
 
 // A captured node can expose both handles. A mode set on the per-context
@@ -2837,51 +2842,65 @@ void raise_dynamic_smem_cap(CUkernel kern, CUfunction func, CUdevice dev, int ne
   }
 }
 
-// The driver can read a node's shared memory mode, but rejects setting it
-// after cuGraphAddKernelNode. Capture one launch into the destination graph
-// to pass the override at creation without changing the other launches of f.
-CUresult capture_kernel_with_smem_mode(CUgraphNode* node, CUgraph graph,
-                                       const CUDA_KERNEL_NODE_PARAMS& p, int mode, unsigned cx,
-                                       unsigned cy, unsigned cz) {
+// Some drivers accept oversized modes at launch but reject them on a graph node.
+// Capture one launch per mode in a scratch graph. It is never instantiated.
+struct SmemModeDonor {
+  CUgraph graph = nullptr;
+  CUgraphNode node = nullptr;
+
+  ~SmemModeDonor() {
+    if (graph)
+      cuGraphDestroy(graph);
+  }
+};
+
+CUresult capture_smem_mode(SmemModeDonor& donor, const CUDA_KERNEL_NODE_PARAMS& p, int mode) {
   CUfunction f = p.func;
   if (p.kern) {
     CUresult r = cuKernelGetFunction(&f, p.kern);
     if (r != CUDA_SUCCESS)
       return r;
   }
-  CUlaunchAttribute attrs[2]{};
-  attrs[0].id = kLaunchSmemMode;
-  std::memcpy(&attrs[0].value, &mode, sizeof(mode));
-  CUlaunchConfig config{
-      p.gridDimX,  p.gridDimY,       p.gridDimZ,           p.blockDimX, p.blockDimY,
-      p.blockDimZ, p.sharedMemBytes, CU_STREAM_PER_THREAD, attrs,       1};
-  if (cx && cy && cz) {
-    attrs[1].id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
-    attrs[1].value.clusterDim = {cx, cy, cz};
-    config.numAttrs++;
-  }
-
-  CUresult r = cuStreamBeginCaptureToGraph(config.hStream, graph, nullptr, nullptr, 0,
-                                           CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+  CUlaunchAttribute attr{};
+  attr.id = kLaunchSmemMode;
+  std::memcpy(&attr.value, &mode, sizeof(mode));
+  CUlaunchConfig config{p.gridDimX,  p.gridDimY, p.gridDimZ,           p.blockDimX, p.blockDimY,
+                        p.blockDimZ, 0,          CU_STREAM_PER_THREAD, &attr,       1};
+  CUresult r = cuStreamBeginCapture(config.hStream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
   if (r != CUDA_SUCCESS)
     return r;
   r = cuLaunchKernelEx(&config, f, p.kernelParams, p.extra);
-  if (r == CUDA_SUCCESS) {
-    // The capture frontier contains just this launch and is valid until EndCapture.
-    CUstreamCaptureStatus status;
-    const CUgraphNode* deps = nullptr;
-    size_t count = 0;
-    r = cuStreamGetCaptureInfo(config.hStream, &status, nullptr, nullptr, &deps, nullptr, &count);
-    if (r == CUDA_SUCCESS) {
-      if (count == 1)
-        *node = deps[0];
-      else
-        r = CUDA_ERROR_INVALID_VALUE;
+  CUresult end = cuStreamEndCapture(config.hStream, &donor.graph);
+  if (r != CUDA_SUCCESS)
+    return r;
+  if (end != CUDA_SUCCESS)
+    return end;
+  size_t count = 1;
+  r = cuGraphGetNodes(donor.graph, &donor.node, &count);
+  if (r != CUDA_SUCCESS)
+    return r;
+  return count == 1 ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult copy_smem_mode(CUgraphNode node, const CUDA_KERNEL_NODE_PARAMS& p, int mode) {
+  // CopyAttributes requires the same context. Parallel builders must also
+  // serialize reads of the same donor graph.
+  unsigned long long ctx_id;
+  CUresult r = cuCtxGetId(p.ctx, &ctx_id);
+  if (r != CUDA_SUCCESS)
+    return r;
+  static std::mutex mutex;
+  static std::map<std::pair<unsigned long long, int>, SmemModeDonor> donors;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto [it, inserted] = donors.try_emplace(std::make_pair(ctx_id, mode));
+  if (inserted) {
+    r = capture_smem_mode(it->second, p, mode);
+    if (r != CUDA_SUCCESS) {
+      donors.erase(it);
+      return r;
     }
   }
-  CUgraph captured = nullptr;
-  CUresult end = cuStreamEndCapture(config.hStream, &captured);
-  return r == CUDA_SUCCESS ? end : r;
+  return cuGraphKernelNodeCopyAttributes(node, it->second.node);
 }
 
 }  // namespace
@@ -2929,11 +2948,25 @@ CUresult add_restored_kernel_node(CUgraphNode* node, CUgraph graph,
                                   SharedMemoryModes modes, unsigned cx, unsigned cy, unsigned cz,
                                   const char* where) {
   ensure_dynamic_smem_optin(params, dev, modes, where);
-  if (modes.launch) {
-    ensure_cluster_size_optin(params, dev, cx, cy, cz, where);
-    return capture_kernel_with_smem_mode(node, graph, params, modes.launch, cx, cy, cz);
-  }
-  return add_kernel_node_cluster_optin(node, graph, params, dev, cx, cy, cz, where);
+  if (!modes.launch)
+    return add_kernel_node_cluster_optin(node, graph, params, dev, cx, cy, cz, where);
+
+  // The real size may require the launch override. Install it first, before
+  // callers restore any other attributes (CopyAttributes replaces them all).
+  auto initial = params;
+  initial.sharedMemBytes = 0;
+  CUresult r = add_kernel_node_cluster_optin(node, graph, initial, dev, cx, cy, cz, where);
+  if (r != CUDA_SUCCESS)
+    return r;
+  CUkernelNodeAttrValue value{};
+  std::memcpy(&value, &modes.launch, sizeof(modes.launch));
+  r = cuGraphKernelNodeSetAttribute(*node, kLaunchSmemMode, &value);
+  if (r == CUDA_ERROR_INVALID_VALUE &&
+      (modes.launch == kAllowOversized || modes.launch == kPreferOversized))
+    r = copy_smem_mode(*node, params, modes.launch);
+  if (r != CUDA_SUCCESS)
+    return r;
+  return cuGraphKernelNodeSetParams(*node, &params);
 }
 
 }  // namespace foundry

@@ -1968,8 +1968,8 @@ std::string cugraph_path_for(const std::string& json_path) {
 
 // Kernel-only copy of one archive graph (non-kernel nodes -> empty nodes, same edges),
 // built from its .cugraph. Returns nullptr (after a warning) if a node cannot be added.
-// Node attributes are not copied: with them the Phase 2 instantiates were no faster and the
-// prewarm build took ~0.5 s longer (Qwen3-30B ep4, 128 graphs).
+// Only the shared memory mode is needed to restore the size. Copying the other node
+// attributes did not speed up Phase 2 and made prewarm ~0.5 s longer (Qwen3-30B ep4, 128 graphs).
 CUgraph build_prewarm_graph(const BinaryGraphFile& b, CUcontext ctx, CUdevice dev,
                             size_t* num_nodes) {
   namespace bf = binary_format;
@@ -2020,7 +2020,7 @@ CUgraph build_prewarm_graph(const BinaryGraphFile& b, CUcontext ctx, CUdevice de
           ptrs[j] = const_cast<uint8_t*>(pd + pe[j].data_offset);
         p.kernelParams = ptrs.data();
       }
-      // No node attributes here, so only a compiled cluster (func_attrs) reaches the driver.
+      // Prewarm needs only the function's compiled cluster dimensions.
       auto dim = [](int32_t v) { return v > 0 ? static_cast<unsigned>(v) : 0u; };
       r = add_restored_kernel_node(&n, g, p, dev, saved_smem_modes(k),
                                    dim(k.required_cluster_width), dim(k.required_cluster_height),

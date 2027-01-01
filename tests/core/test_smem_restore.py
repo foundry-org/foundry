@@ -19,15 +19,21 @@ import torch
 from _helpers import map_saved_layout, prefix_region, run_phase, save_layout
 
 BASE_ADDR = 0x3F0000000000
+ALLOW_NON_PORTABLE = 2
 ALLOW_OVERSIZED = 3
 PREFER_OVERSIZED = 4
-# Exercise a preference below the opt-in limit and a plain launch after the override.
-LAUNCH_MODES = [PREFER_OVERSIZED, ALLOW_OVERSIZED, 0]
+# Include a mode the driver can set directly and a plain launch after the overrides.
+LAUNCH_MODES = [PREFER_OVERSIZED, ALLOW_OVERSIZED, ALLOW_NON_PORTABLE, 0]
+GRAPH_NAMES = ("graph.json", "member.json")
 
 
-def _output(limit):
-    sizes = [1024, int(limit), 2048]
-    return sizes, torch.full((len(sizes),), -1, dtype=torch.int32, device="cuda")
+def _sizes(limit, index):
+    # Same topology, different oversized byte counts for the template and its member.
+    return [1024, int(limit) - index * 1024, 100 * 1024, 2048]
+
+
+def _output():
+    return torch.full((len(LAUNCH_MODES),), -1, dtype=torch.int32, device="cuda")
 
 
 def _run_save(archive, limit, lib_path, opt_in):
@@ -35,12 +41,12 @@ def _run_save(archive, limit, lib_path, opt_in):
 
     lib = ctypes.CDLL(lib_path)
     _, stream = prefix_region(BASE_ADDR)
-    sizes, out = _output(limit)
+    out = _output()
     if opt_in == "function":
         result = lib.enable_oversized_smem()
         assert result == 0, f"oversized shared memory opt-in failed: {result}"
 
-    def launch():
+    def launch(sizes):
         stream_ptr = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
         for i, size in enumerate(sizes):
             ptr = ctypes.c_void_p(out.data_ptr() + i * out.element_size())
@@ -51,17 +57,19 @@ def _run_save(archive, limit, lib_path, opt_in):
             assert result == 0, f"launch with {size} bytes failed: {result}"
 
     with torch.cuda.stream(stream):
-        launch()
+        launch(_sizes(limit, 0))
     torch.cuda.synchronize()
-    assert out.tolist() == sizes, "eager launches"
-    out.fill_(-1)
-    graph = fdry.CUDAGraph()
-    with fdry.graph(graph):
-        launch()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert out.tolist() == sizes, "native replay"
-    graph.save(os.path.join(archive, "graph.json"))
+    assert out.tolist() == _sizes(limit, 0), "eager launches"
+    for i, name in enumerate(GRAPH_NAMES):
+        sizes = _sizes(limit, i)
+        out.fill_(-1)
+        graph = fdry.CUDAGraph()
+        with fdry.graph(graph):
+            launch(sizes)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert out.tolist() == sizes, "native replay"
+        graph.save(os.path.join(archive, name))
     save_layout(archive)
     fdry.stop_allocation_region()
 
@@ -71,17 +79,21 @@ def _run_load(archive, limit, load_api):
 
     fdry.load_cuda_modules_and_libraries("hook_archive")
     prefix_region(BASE_ADDR)
-    sizes, out = _output(limit)
-    path = os.path.join(archive, "graph.json")
+    out = _output()
+    paths = [os.path.join(archive, name) for name in GRAPH_NAMES]
     if load_api == "load":
-        graph = fdry.CUDAGraph.load(path)
+        graphs = [fdry.CUDAGraph.load(path) for path in paths]
     else:
+        fdry.CUDAGraph.start_exec_pool_prewarm(paths)
         map_saved_layout(archive)
-        pending = fdry.CUDAGraph.start_graph_builds([path])
-        ((graph, _),) = fdry.CUDAGraph.finish_graph_loads(pending)
-    graph.replay()
-    torch.cuda.synchronize()
-    assert out.tolist() == sizes
+        pending = fdry.CUDAGraph.start_graph_builds(paths)
+        graphs = [g for g, _ in fdry.CUDAGraph.finish_graph_loads(pending)]
+    for i in (0, 1, 0):
+        out.fill_(-1)
+        torch.cuda.synchronize()
+        graphs[i].replay()
+        torch.cuda.synchronize()
+        assert out.tolist() == _sizes(limit, i)
     fdry.stop_allocation_region()
 
 
@@ -134,8 +146,8 @@ def test_shared_memory_modes_archived(saved):
     nodes = [n["params"] for n in root["nodes"] if n["type"] == "KernelNode"]
     func = [p["func_attrs"].get("shared_memory_mode", 0) for p in nodes]
     launch = [p["kernel_node_attrs"].get("sharedMemoryMode", 0) for p in nodes]
-    assert func == [ALLOW_OVERSIZED if opt_in == "function" else 0] * 3
-    assert launch == (LAUNCH_MODES if opt_in == "launch" else [0] * 3)
+    assert func == [ALLOW_OVERSIZED if opt_in == "function" else 0] * len(LAUNCH_MODES)
+    assert launch == (LAUNCH_MODES if opt_in == "launch" else [0] * len(LAUNCH_MODES))
 
 
 @pytest.mark.parametrize("load_api", ["load", "builds"])

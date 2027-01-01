@@ -58,8 +58,8 @@ void apply_saved_function_attributes(const std::variant<CUfunction, CUkernel>& h
 void ensure_dynamic_smem_optin(const CUDA_KERNEL_NODE_PARAMS& params, CUdevice dev,
                                SharedMemoryModes modes, const char* where);
 
-// ensure_dynamic_smem_optin + add_kernel_node_cluster_optin (ClusterOptIn.h): cuGraphAddKernelNode
-// for a restored kernel node with both function-level opt-ins the LOAD process lacks.
+// Add the node with its recorded shared memory mode and size. Restore other node
+// attributes afterwards: installing a launch override can replace all attributes.
 // (cx, cy, cz): the node's cluster dims merged with the function's compiled ones; 0 = none.
 CUresult add_restored_kernel_node(CUgraphNode* node, CUgraph graph,
                                   const CUDA_KERNEL_NODE_PARAMS& params, CUdevice dev,
