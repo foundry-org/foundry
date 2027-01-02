@@ -30,6 +30,7 @@ from foundry.integration.vllm.config import (
     get_graph_extension_mode,
     require_workspace_dir,
 )
+from foundry.integration.vllm.selection import Selection, select
 
 log = logging.getLogger("vllm.foundry.hooks")
 
@@ -43,8 +44,17 @@ _memory_plan: dict[str, Any] | None = None
 _memory_sizing: str | None = None
 # vLLM's graph-memory estimate of this start (recorded into the memory plan).
 _graph_estimate = 0
-# Capture modes whose first warm-up ran in this capture_model.
-_warmed_modes: set[Any] = set()
+# Capture modes whose first capture ran in this capture_model.
+_captured_modes: set[Any] = set()
+# The warm-ups SAVE and LOAD run before the captures (archive identity): none.
+# vLLM's profiling passes, its JIT and kernel warm-ups and the eager forward
+# before each capture are skipped; what they would create on first use is
+# created at a fixed point instead (``prepare.ENTRIES``). Only a recording
+# start (native) runs them.
+WARMUPS = "none"
+# On vLLM's own interface (--cuda-graph-persistence) vLLM runs its warm-ups on
+# SAVE and LOAD alike: it has no call site for Foundry to skip them yet.
+VLLM_WARMUPS = "vllm"
 # Archive key -> capture descriptor of the FULL graphs captured so far.
 _full_graph_keys: dict[Any, Any] = {}
 # The step of this process's fallback, if any (``deactivate``).
@@ -52,11 +62,16 @@ _fallback_step: str | None = None
 # The worker's VllmConfig, from before_distributed_init (``replay_kv_budget``
 # creates the profile run's workspaces with it).
 _vllm_config: Any = None
+# What vLLM selected for the loaded model, from after_load_model.
+_selection: Selection | None = None
 
 # Steps whose refusal follows only from the engine configuration, which every
 # rank of an engine shares: they refuse on every rank alike, so the ranks need
 # not agree over a collective after them (``after_distributed_init``).
 SHARED_REFUSAL_STEPS = ("config",)
+
+# Inside capture_scope: the only place capture_one persists a graph.
+_in_capture_scope = False
 
 
 def active() -> bool:
@@ -94,6 +109,10 @@ def child_environment(environ: Mapping[str, str]) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+# Automatic mode never replaces an archive; the log says how to.
+AUTO_REPLACE_HINT = "remove {root} or start once with --cuda-graph-persistence save to replace it"
+
+
 def before_distributed_init(vllm_config: Any) -> None:
     """Refuse what cannot be persisted (raise ``Unsupported``), disable custom
     all-reduce, then set up the region (and, on LOAD, the CUDA modules) before
@@ -110,6 +129,10 @@ def before_distributed_init(vllm_config: Any) -> None:
         return
     _vllm_config = vllm_config
     cfg = get_config()
+    if cfg.auto_mode and not getattr(
+        vllm_config.compilation_config, "cuda_graph_persistence", None
+    ):
+        raise Unsupported("config", "automatic mode requires vLLM's native persistence interface")
     refused = support.config_unsupported_reason(vllm_config)
     if refused is not None:
         reason, quiet = refused
@@ -123,7 +146,7 @@ def before_distributed_init(vllm_config: Any) -> None:
     # vLLM's custom all-reduce registers each captured input's IPC handle with
     # its peers after capture, and LOAD captures nothing: off while Foundry is
     # active. Decode all-reduces run in FlashInfer (its workspace is created at
-    # a fixed point, runtime.prepare_graph_capture); larger ones fall through
+    # a fixed point, prepare.ENTRIES); larger ones fall through
     # to torch symmetric memory or NCCL (an eager step in breakable graphs).
     # A later fallback keeps it off: the communicators exist by then.
     if not parallel.disable_custom_all_reduce:
@@ -141,7 +164,7 @@ def before_distributed_init(vllm_config: Any) -> None:
         env_digest=identity.vllm_env_digest(os.environ),
         hardware=identity.describe_device(),
         software=identity.software_versions(),
-        experimental=cfg.experimental.enabled(),
+        warmups=_warmups(),
         world_size=parallel.world_size,
         api_version=INTEGRATION_API_VERSION,
         region=fconfig.region_identity(cfg),
@@ -149,11 +172,24 @@ def before_distributed_init(vllm_config: Any) -> None:
     if cfg.workspace_root is None:
         cfg.workspace_root = fconfig.default_workspace_root(_vllm_cache_root(), _identity)
         log.info("[foundry] archive %s (default under VLLM_CACHE_ROOT)", cfg.workspace_root)
+    if cfg.auto_mode:
+        # A rank publishes archive.json only after all ranks have joined
+        # distributed init. A partial archive must pass the same checks as LOAD.
+        root = Path(cfg.workspace_root)
+        try:
+            if any(
+                (root / f"rank_{r}" / fconfig.ARCHIVE).exists() for r in range(parallel.world_size)
+            ):
+                cfg.mode = CUDAGraphExtensionMode.LOAD
+        except OSError as e:
+            raise Unsupported("archive", f"cannot inspect {root}: {e}") from e
     if cfg.mode == CUDAGraphExtensionMode.LOAD:
         reason = identity.archive_unusable_reason(
             cfg.workspace_root, range(parallel.world_size), _identity
         )
         if reason is not None:
+            if cfg.auto_mode:
+                reason += f"; {AUTO_REPLACE_HINT.format(root=cfg.workspace_root)}"
             raise Unsupported("archive", reason)
 
     from foundry.integration.vllm import runtime as rt
@@ -185,10 +221,12 @@ def _vllm_cache_root() -> str:
 def after_distributed_init() -> None:
     """Every rank, active or not, right after vLLM's distributed init: the
     ranks agree (one CPU-group all-reduce) whether every one of them is still
-    active, before any other Foundry collective. When one fell back, all do.
+    active. Automatic mode also checks that all ranks selected the same mode.
+    When one fell back, all do.
     After a refusal of the configuration (``SHARED_REFUSAL_STEPS``) there is
     nothing to agree on, and no collective runs."""
-    if get_config() is None:
+    cfg = get_config()
+    if cfg is None:
         return
     ok = active()
     if not ok and _fallback_step in SHARED_REFUSAL_STEPS:
@@ -202,6 +240,13 @@ def after_distributed_init() -> None:
                 "distributed init", "another rank of this engine cannot persist its CUDA graphs"
             )
         return
+    if cfg.auto_mode:
+        # Different GPUs or cache mounts can lead ranks to different archives.
+        # Agree before SAVE and LOAD enter different sequences of collectives.
+        loading = cfg.mode == CUDAGraphExtensionMode.LOAD
+        if not _all_ranks_agree(loading) and not _all_ranks_agree(not loading):
+            deactivate("distributed init", "ranks selected different persistence modes")
+            return
     _runtime().skip_to_scratch_boundary()
 
 
@@ -219,6 +264,12 @@ def _runtime():
     from foundry.integration.vllm import runtime as rt
 
     return rt
+
+
+def _prepare():
+    from foundry.integration.vllm import prepare
+
+    return prepare
 
 
 def _all_ranks_agree(ok: bool) -> bool:
@@ -263,6 +314,7 @@ def before_load_model() -> None:
 
 
 def after_load_model(model: Any = None) -> None:
+    global _selection
     mode = get_graph_extension_mode()
     if mode == CUDAGraphExtensionMode.NONE:
         return
@@ -275,6 +327,13 @@ def after_load_model(model: Any = None) -> None:
         reason = "after_load_model got no model, so the weights' addresses cannot be checked"
     else:
         reason = rt.weights_refusal(model)
+    if reason is None:
+        # What vLLM selects only when it builds the model.
+        _selection = select(model, _vllm_config)
+        log.info("[foundry] vLLM selected: %s", _selection.summary())
+        reason = support.model_unsupported_reason(_selection)
+    if reason is None:
+        reason = support.sharded_graph_unsupported_reason(_selection, _vllm_config)
     if reason is None and mode == CUDAGraphExtensionMode.LOAD:
         reason = rt.layout_mismatch("weights_loaded")
     _keeps_layout("weights_loaded", reason)
@@ -378,8 +437,7 @@ def replay_kv_budget() -> int | None:
     # after profiling, and an emptied allocator cache.
     gc.collect()
     torch.accelerator.empty_cache()
-    if _vllm_config is not None:
-        prepare_profile_run(_vllm_config)
+    prepare_profile_run(_vllm_config)
     # The shared workspace the profile run would have grown (vLLM locks it
     # after capture, and the captured graphs read it).
     rt.grow_workspaces(_memory_plan.get("workspace_bytes", []))
@@ -427,6 +485,7 @@ def record_kv_budget(
                     graph_estimate=_graph_estimate,
                     workspace_bytes=_runtime().workspace_sizes(),
                     kv_cache_bytes=kv_cache_bytes,
+                    buffers=_prepare().prepared(),
                 )
             )
             log.warning(
@@ -449,48 +508,51 @@ def record_kv_budget(
 # Warmups and profiling passes
 # ---------------------------------------------------------------------------
 
-# kernel_autotune: vLLM's whole kernel_warmup, always skipped while active (it
-# allocates process-dependent workspaces; Foundry archives the CUDA modules the
-# graphs use). The others are the EXPERIMENTAL lean switches.
-_SKIPS = {
-    "kernel_autotune": None,
-    "jit": "skip_jit_warmup",
-    "capture": "skip_capture_warmup",
-}
+# The warm-up passes SAVE and LOAD skip (``WARMUPS``): vLLM's kernel_warmup
+# (autotune, JIT registry), the runner's warmup_kernels forwards, and the eager
+# forward before each capture.
+_WARMUP_KINDS = ("kernel_autotune", "jit", "capture")
+
+
+def _warmups() -> str:
+    """The warm-ups this route runs before the captures (archive identity)."""
+    from foundry.integration.vllm import plugin
+
+    return VLLM_WARMUPS if plugin.vllm_has_persistence_interface() else WARMUPS
 
 
 def skip_warmup(kind: str) -> bool:
-    if kind not in _SKIPS:
+    """Whether the warm-up pass ``kind`` is skipped: always on SAVE and LOAD."""
+    if kind not in _WARMUP_KINDS:
         raise ValueError(f"[foundry] unknown warmup kind {kind!r}")
-    if not active():
-        return False
-    switch = _SKIPS[kind]
-    return switch is None or getattr(get_config().experimental, switch)
+    return active()
 
 
 def prepare_profile_run(vllm_config: Any) -> None:
-    """Start of vLLM's profile run (every rank, SAVE and LOAD): create what
-    vLLM's throwaway graph-memory estimate would create lazily
-    (``runtime.prepare_profiling_state``)."""
+    """Start of vLLM's profile run, or with a memory plan where it would start
+    (every rank; a recording start, SAVE and LOAD alike): make the buffers this
+    model's backends would create on first use (``prepare.ENTRIES``). Made here,
+    they count in the profile run's peak, and vLLM's graph-memory estimate
+    leaves nothing behind."""
     if not active():
         return
-    _runtime().prepare_profiling_state(vllm_config)
+    prep = _prepare()
+    prep.prepare(prep.SIZING, prep.Context(_selection, vllm_config))
 
 
 def capture_warmup(warmup: Callable[[], Any], mode: Any = None) -> None:
-    """The eager warm-up forward before one capture of capture mode ``mode``,
-    SAVE and LOAD alike (the experimental switch skips them all). The capture
-    stream's cuBLAS workspace is made first, outside the warm-up, and the
-    first warm-up of each mode starts from an emptied allocator cache."""
-    first = mode not in _warmed_modes
-    _warmed_modes.add(mode)
-    if active():
-        _runtime().prepare_capture_stream()
-        if first:
-            _runtime().release_cached_memory()
-    if skip_warmup("capture"):
+    """In place of the eager warm-up forward before one capture of capture
+    mode ``mode``: SAVE and LOAD skip it (``WARMUPS``). The capture stream's
+    cuBLAS workspace is made first, and the first capture of each mode starts
+    from an emptied allocator cache, SAVE and LOAD alike. A native start runs
+    ``warmup()``."""
+    if not active():
+        warmup()
         return
-    warmup()
+    _prepare().prepare_capture_stream()
+    if mode not in _captured_modes:
+        _captured_modes.add(mode)
+        _runtime().release_cached_memory()
 
 
 def replay_graph_memory_estimate() -> int | None:
@@ -557,6 +619,7 @@ def capture_scope(
     metadata_builders: list,
     profile_only: bool = False,
     model_state: Any = None,
+    graph_manager: Any = None,
 ) -> Iterator[None]:
     mode = get_graph_extension_mode()
     if mode == CUDAGraphExtensionMode.NONE:
@@ -564,7 +627,7 @@ def capture_scope(
         return
     if kind != "decoder":
         raise ValueError(f"[foundry] capture scope {kind!r} is not persisted (API 1.0: decoder)")
-    _warmed_modes.clear()
+    _captured_modes.clear()
     # SAVE only: a LOAD's archive comes from a SAVE that passed this check,
     # and its graph builds already run.
     if (
@@ -593,18 +656,30 @@ def capture_scope(
     from foundry import ops as fops
     from foundry.integration.vllm import graph_ops
 
-    rt.prepare_graph_capture(
-        metadata_builders=metadata_builders, device=device, vllm_config=vllm_config
+    prep = _prepare()
+    prep.prepare(
+        prep.CAPTURE,
+        prep.Context(
+            _selection,
+            vllm_config,
+            device=device,
+            metadata_builders=tuple(metadata_builders or ()),
+            graph_manager=graph_manager,
+        ),
     )
     if mode == CUDAGraphExtensionMode.LOAD:
         graph_ops.start_graph_builds()
+    global _in_capture_scope
     started = time.perf_counter()
+    _in_capture_scope = True
     try:
         yield
     except BaseException:
         # Leave no region active behind an error (the process is failing).
         fops.stop_allocation_region()
         raise
+    finally:
+        _in_capture_scope = False
     workspace_dir = require_workspace_dir()
     if mode == CUDAGraphExtensionMode.SAVE and not profile_only:
         graph_ops.save_graph_manifest(workspace_dir)
@@ -617,8 +692,23 @@ def capture_scope(
     # Only memory referenced by captured graphs needs Foundry's region.
     fops.stop_allocation_region()
     if mode == CUDAGraphExtensionMode.SAVE and not profile_only:
-        # After stopping the region, so the watermark covers only the graphs.
-        rt.write_archive(workspace_dir, _identity, time.perf_counter() - started)
+        from foundry.integration.vllm import breakable_ops
+
+        reason = breakable_ops.leftover_reason()
+        if reason is None and _warmups() == WARMUPS:
+            reason = prep.missed()
+        reason = reason or graph_ops.captured_nccl_reason(workspace_dir)
+        if _all_ranks_agree(reason is None):
+            # After stopping the region, so the watermark covers only the graphs.
+            rt.write_archive(workspace_dir, _identity, time.perf_counter() - started)
+        else:
+            # The captured graphs are valid in this process; only a LOAD would
+            # miss the memory. No rank writes archive.json: no LOAD uses it.
+            log.warning(
+                "[foundry] SAVE wrote no archive: %s. This engine serves with the graphs it "
+                "captured; a LOAD would start natively",
+                reason or "another rank of this engine cannot persist its CUDA graphs",
+            )
     elif mode == CUDAGraphExtensionMode.LOAD:
         final = int(rt.archived_layout()["final_alloc_offset"])
         if rt.alloc_offset() == final:
@@ -655,7 +745,9 @@ def lock_workspace_after_capture() -> bool:
 
 
 def capture_one(desc: Any, forward: Callable[[], Any], *, pool: Any):
-    if not active():
+    if not active() or not _in_capture_scope:
+        # Graph sets outside capture_scope (a vLLM-side caller may offer every
+        # FULL graph it captures) are not persisted: vLLM captures them.
         return None
     from foundry.integration.vllm import graph_ops
 
@@ -694,16 +786,28 @@ def _capturing_stream() -> bool:
     return torch.cuda.is_current_stream_capturing()
 
 
-def reject_captured_nccl(collective: str) -> None:
+def eager_gather_scatter(
+    collective: str, communicator: Any, in_tensor: Any, out_tensor: Any, *, eager_ok: bool = True
+) -> bool:
+    """Interim d4: the NCCL ``all_gather`` or ``reduce_scatter`` as an eager
+    step inside a breakable capture. Returns whether it ran; when it did not,
+    the caller makes vLLM's call. ``eager_ok`` as in :func:`eager_all_reduce`.
+    Any other one Foundry captures raises."""
     if not _capturing_stream():
-        return
+        return False
+    from foundry.integration.vllm import breakable_ops
     from foundry.integration.vllm import runtime as rt
 
+    if eager_ok and breakable_ops.eager_nccl_gather_scatter(
+        collective, communicator, in_tensor, out_tensor
+    ):
+        return True
     if rt.is_capture_active():
         raise RuntimeError(
             f"[foundry] NCCL {collective} is inside a captured CUDA graph, which Foundry "
             "cannot restore; start this model without Foundry"
         )
+    return False
 
 
 def eager_all_reduce(

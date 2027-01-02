@@ -9,6 +9,7 @@ processes vLLM spawns.
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import json
 import logging
@@ -22,7 +23,6 @@ from typing import Any
 
 import torch
 
-import foundry as foundry_pkg
 from foundry import ops as fops
 from foundry.allocation_region import parse_size
 from foundry.integration.vllm import config as fconfig
@@ -56,9 +56,24 @@ _state: CUDAGraphExtensionState | None = None
 _capture_active = False
 
 
-def set_capture_active(active: bool) -> None:
+@contextlib.contextmanager
+def capture_active() -> Iterator[None]:
+    """Around one capture on SAVE. torch's capture state is not visible for
+    Foundry's driver-level capture, so mark it for the code that asks
+    (:func:`is_capture_active`).
+
+    torch.compile refuses to compile inside a capture, and SAVE runs no warm-up
+    that would have compiled before it. vLLM compiles a few functions whatever
+    its compilation mode, such as DeepSeek's grouped top-k router: inside a
+    capture, one that has no compiled code yet runs its Python ops instead. It
+    is compiled at its first call outside a capture."""
     global _capture_active
-    _capture_active = active
+    _capture_active = True
+    try:
+        with torch.compiler.set_stance("eager_on_recompile"):
+            yield
+    finally:
+        _capture_active = False
 
 
 def is_capture_active() -> bool:
@@ -92,9 +107,19 @@ def setup_graph_extension(parallel_config: Any) -> None:
         # until this one writes ``archive.json`` last. Nothing is set up yet: a
         # filesystem error is a native start, not a failed engine.
         try:
-            if workspace_dir.exists():
+            # Only explicit SAVE may replace files. AUTO must never delete
+            # another start's archive or the contents of an unrelated directory.
+            if not cfg.auto_mode and workspace_dir.exists():
                 shutil.rmtree(workspace_dir)
-            workspace_dir.mkdir(parents=True, exist_ok=True)
+            workspace_dir.mkdir(parents=True)
+        except FileExistsError as e:
+            # AUTO only: an earlier SAVE did not finish, or another engine is saving now.
+            from foundry.integration.vllm.hooks import AUTO_REPLACE_HINT
+
+            hint = AUTO_REPLACE_HINT.format(root=cfg.workspace_root)
+            raise Unsupported(
+                "archive", f"{workspace_dir} exists without an archive; {hint}"
+            ) from e
         except OSError as e:
             raise Unsupported("archive", f"SAVE cannot write {workspace_dir}: {e}") from e
     elif cfg.mode == CUDAGraphExtensionMode.LOAD:
@@ -315,236 +340,3 @@ def premap(step: str, ranges: list[tuple[int, int]], end: int, nbytes: int) -> N
 def free_device_memory() -> int:
     free, _total = torch.cuda.mem_get_info()
     return int(free)
-
-
-# ---------------------------------------------------------------------------
-# Workspaces created at a fixed point before capture (SAVE + LOAD)
-# ---------------------------------------------------------------------------
-
-
-def _preallocate_attention_workspaces(metadata_builders: list | None) -> None:
-    try:
-        from vllm.v1.attention.backends.flashinfer import (
-            FlashInferMetadataBuilder,
-            _get_trtllm_workspace_buffer,
-        )
-    except ImportError:
-        return
-    _get_trtllm_workspace_buffer()
-    for b in metadata_builders or ():
-        if isinstance(b, FlashInferMetadataBuilder):
-            b._get_workspace_buffer()
-
-
-def _preallocate_flashinfer_allreduce_workspace(vllm_config: Any) -> None:
-    """Create FlashInfer's fused all-reduce workspace before graph capture.
-
-    Models such as DeepSeek V3.2 / GLM-5 call the fused all-reduce + RMSNorm,
-    which creates its workspace on first use. A lean SAVE skips the warmup
-    forward, so the first use would be inside the capture, and LOAD runs no
-    forward at all. Calling the same function here, at the same point on SAVE
-    and LOAD, creates the identical (cached) workspace in the same allocation
-    sequence. Its kernels read peer buffers through a device table this process
-    fills, so a restored graph uses this process's peer mappings.
-    """
-    tp_size = vllm_config.parallel_config.tensor_parallel_size
-    if tp_size <= 1:
-        return
-    import vllm.model_executor.layers.fused_allreduce_gemma_rms_norm as fused_ar_norm
-
-    probe = torch.empty(
-        (1, vllm_config.model_config.get_hidden_size()),
-        dtype=vllm_config.model_config.dtype,
-        device=torch.accelerator.current_accelerator(),
-    )
-    fused_ar_norm._can_use_flashinfer(probe, tp_size)
-
-
-def _preallocate_mqa_logits_unit_scales(vllm_config: Any) -> None:
-    """Create vLLM's unit MX scales for the DSA indexer's MQA logits
-    (``deep_gemm._unit_mx_scales``, SM100) before the first capture, sized for
-    the largest batch.
-
-    vLLM creates the buffer on first use and keeps it for later calls; graphs
-    captured after that read it. Without a warm-up before the captures, SAVE
-    creates it inside the first breakable capture's indexer eager step, which
-    a LOAD never runs: the FULL graphs would read memory LOAD never filled,
-    and the small segment it pins on SAVE moves LOAD's region layout. A no-op
-    off SM100, without DeepGEMM, or for a model without the indexer."""
-    try:
-        from vllm.utils import deep_gemm as dg
-    except Exception:  # noqa: BLE001 - optional component
-        return
-    bufs_by_device = getattr(dg, "_unit_mx_scales", None)
-    use_mx = getattr(dg, "mqa_logits_use_mx_scales", None)
-    unit = getattr(dg, "_UNIT_UE8M0_X4", None)
-    if bufs_by_device is None or use_mx is None or unit is None or not use_mx():
-        return
-    hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
-    heads = getattr(hf_config, "index_n_heads", None)
-    if not heads:
-        return
-    tokens = max(
-        int(getattr(vllm_config.scheduler_config, "max_num_batched_tokens", 0) or 0),
-        int(getattr(vllm_config.compilation_config, "max_cudagraph_capture_size", 0) or 0),
-    )
-    numel = tokens * int(heads)
-    device = torch.device("cuda", torch.cuda.current_device())
-    bufs = bufs_by_device.setdefault(device, [])
-    if numel and (not bufs or bufs[-1].numel() < numel):
-        bufs.append(torch.full((numel,), unit, dtype=torch.int32, device=device))
-
-
-def _eager_deep_gemm_init() -> None:
-    """Run vLLM's DeepGEMM ``_lazy_init`` before the first capture.
-
-    Its first call imports DeepGEMM and enables PDL, which calls
-    ``cudaFree(nullptr)``: inside a capture that is
-    cudaErrorStreamCaptureUnsupported and invalidates the capture. A SAVE
-    without the capture warm-up (experimental ``skip_capture_warmup``) makes
-    its first DeepGEMM call inside the first capture (block-FP8 MoE, e.g.
-    Qwen3-30B-A3B-FP8 with DeepEP low latency). A no-op where DeepGEMM is
-    off, absent or already initialized."""
-    try:
-        from vllm.utils import deep_gemm as dg
-
-        if dg.is_deep_gemm_supported():
-            dg._lazy_init()
-    except Exception as e:  # noqa: BLE001 - optional component
-        log.debug("[foundry] DeepGEMM eager init skipped: %s", e)
-
-
-def _uses_flashinfer_attention(vllm_config: Any) -> bool:
-    for layer in vllm_config.compilation_config.static_forward_context.values():
-        backend = getattr(layer, "attn_backend", None)
-        if backend is not None and backend.get_name() == "FLASHINFER":
-            return True
-    return False
-
-
-def _preallocate_flashinfer_standalone_allreduce_workspace(vllm_config: Any) -> None:
-    """vLLM's FlashInfer all-reduce workspace for standalone all-reduces, as
-    its first eligible all-reduce would create it (``_ensure_workspace``, the
-    same sizes): vLLM creates it lazily, inside its graph-memory estimate."""
-    if vllm_config.parallel_config.tensor_parallel_size <= 1:
-        return
-    from vllm.distributed.parallel_state import get_tp_group
-
-    communicator = get_tp_group().device_communicator
-    fi_ar = getattr(communicator, "fi_ar_comm", None)
-    if fi_ar is None or fi_ar.disabled:
-        return
-    fi_ar._ensure_workspace(
-        vllm_config.model_config.get_hidden_size(), vllm_config.model_config.dtype
-    )
-
-
-def _moe_permute_scratches(vllm_config: Any) -> Iterator[tuple[Any, Any]]:
-    """(MoE config, ``MoEPermuteScratch``) of every MoE layer whose experts use
-    vLLM's shared MoE permute scratch (the CUTLASS FP8 and W4A8 experts and the
-    Humming experts, also behind a fallback wrapper such as
-    ``TritonOrCutlassExperts``). A layer without a modular kernel has none."""
-    compilation = vllm_config.compilation_config
-    for name in compilation.static_all_moe_layers:
-        layer = compilation.static_forward_context[name]
-        kernel = layer.routed_experts.quant_method.moe_kernel
-        if kernel is None:
-            continue
-        pending = [kernel.fused_experts]
-        while pending:
-            experts = pending.pop()
-            pending += [
-                getattr(experts, attr)
-                for attr in ("experts", "fallback_experts")
-                if getattr(experts, attr, None) is not None
-            ]
-            get_scratch = getattr(experts, "_get_permute_scratch", None)
-            scratch = get_scratch() if get_scratch is not None else None
-            if scratch is not None:
-                yield layer.moe_config, scratch
-
-
-def _reserve_moe_permute_scratch(vllm_config: Any) -> None:
-    """vLLM's MoE permute scratch (``MoEPermuteScratch``) at its full size, as
-    the profile run's largest batch would grow it: the most tokens one MoE
-    call sees (the scheduler's ``max_num_batched_tokens``, times the MoE
-    data-parallel size, whose ranks' tokens an all-gather can join) times the
-    layer's top-k. vLLM grows it on first use and keeps one per expert count
-    and device in its workspace manager; without the profile run, a later
-    larger batch would reallocate it (LOAD: under the restored graphs) or hit
-    the locked workspace (SAVE)."""
-    max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-    for moe_config, scratch in _moe_permute_scratches(vllm_config):
-        dp = max(1, moe_config.moe_parallel_config.dp_size)
-        scratch.reserve(max_tokens * dp * moe_config.experts_per_token)
-
-
-def prepare_profiling_state(vllm_config: Any) -> None:
-    """At the start of vLLM's profile run, SAVE and LOAD alike: create the
-    state vLLM otherwise creates lazily inside its graph-memory estimate
-    (FlashInfer's TRT-LLM attention workspace when a layer uses FlashInfer,
-    vLLM's FlashInfer all-reduce workspace) or grows in the profile run (the
-    MoE permute scratch), so the estimate leaves nothing behind; with a memory
-    plan, where the profile run would start (vllm#74842 builds the attention
-    workspaces at this point in vLLM itself). Memory made here counts in the
-    profile run's peak instead of the estimate, so the KV budget is unchanged.
-    ``prepare_graph_capture`` later finds them made."""
-    if _uses_flashinfer_attention(vllm_config):
-        from vllm.v1.attention.backends.flashinfer import _get_trtllm_workspace_buffer
-
-        _get_trtllm_workspace_buffer()
-    _preallocate_flashinfer_standalone_allreduce_workspace(vllm_config)
-    _reserve_moe_permute_scratch(vllm_config)
-
-
-_capture_streams: set[int] = set()
-
-
-def prepare_capture_stream() -> None:
-    """Before the first warm-up or capture on vLLM's graph-capture stream (the
-    current stream), SAVE and LOAD alike: the cuBLAS workspace of that stream,
-    which the first warm-up GEMM would otherwise create (and keep) inside the
-    warm-ups."""
-    stream = torch.cuda.current_stream().cuda_stream
-    if stream in _capture_streams:
-        return
-    _capture_streams.add(stream)
-    fops.preallocate_cublas_workspaces()
-
-
-def _eager_inductor_lazy_init(device: torch.device) -> None:
-    """Run ``torch._inductor.fx_passes.joint_graph.lazy_init`` outside any capture.
-
-    Its first call copies CPU constants to the device, which is illegal inside
-    a capture window. Only ``joint_graph.lazy_init`` is pre-fired: the other
-    ``lazy_init`` functions are cached on their argument, and inductor calls
-    them with none, so pre-firing them with a device would register their
-    patterns twice.
-    """
-    from torch._inductor.fx_passes.joint_graph import lazy_init
-
-    lazy_init(device)
-
-
-def prepare_graph_capture(
-    metadata_builders: list | None = None,
-    device: torch.device | None = None,
-    vllm_config: Any = None,
-) -> None:
-    """Create the cuBLAS, attention and FlashInfer all-reduce workspaces at
-    deterministic offsets, on the current stream and on Foundry's capture
-    stream, before the first capture or restore; initialize DeepGEMM and the
-    DSA indexer's unit MX scales."""
-    if device is not None:
-        _eager_inductor_lazy_init(device)
-    _eager_deep_gemm_init()
-    fops.preallocate_cublas_workspaces()
-    if vllm_config is not None:
-        _preallocate_flashinfer_allreduce_workspace(vllm_config)
-        _preallocate_mqa_logits_unit_scales(vllm_config)
-    _preallocate_attention_workspaces(metadata_builders)
-    if foundry_pkg.graph.default_capture_stream is None:
-        foundry_pkg.graph.default_capture_stream = torch.cuda.Stream()
-    with torch.cuda.stream(foundry_pkg.graph.default_capture_stream):
-        fops.preallocate_cublas_workspaces()
-        _preallocate_attention_workspaces(metadata_builders)

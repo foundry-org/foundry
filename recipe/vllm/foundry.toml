@@ -11,9 +11,4 @@ scratch_space_size = "2GB"
 # Memory plan (docs/vllm/overview.md): the first SAVE of an engine profiles, records the memory
 # sizes in the archive and starts natively; run SAVE again to save the graphs. SAVE and LOAD then
 # size memory from the plan and run no profiling pass.
-
-# EXPERIMENTAL (docs/vllm/overview.md): off by default, and each switch must match between SAVE
-# and LOAD.
-# [experimental]
-# skip_capture_warmup = true
-# skip_jit_warmup = true
+# SAVE and LOAD run none of vLLM's warm-ups either (docs/overview.md).

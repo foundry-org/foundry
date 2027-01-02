@@ -5,11 +5,21 @@
 These functions are the surface vLLM calls when CUDA graph persistence is on:
 the Foundry logic (what to capture, archive and restore, where memory must
 sit) stays here, and vLLM keeps small, generic call sites that pass values.
-Until vLLM has a call site, :mod:`.patches` installs a guarded stand-in that
-calls the same function; each patch names the vLLM hook meant to replace it
-and is skipped once vLLM has that hook. :mod:`.plugin` activates the
-integration on a plain ``vllm serve`` (a ``vllm.general_plugins`` entry point,
-inert unless ``FOUNDRY_VLLM_CONFIG`` names a TOML).
+
+Two routes reach them:
+
+- **vLLM's own interface** (``--enable-cuda-graph-persistence`` and
+  ``--cuda-graph-persistence-config <toml>``, a vLLM with
+  ``vllm.v1.worker.gpu.cudagraph_persistence``): vLLM's thin Foundry adapter
+  imports this module, checks :data:`INTEGRATION_API_VERSION` and calls the
+  functions below from its ``CudaGraphPersistence`` call sites. Nothing
+  is patched.
+- **The interim plugin** (vLLM 0.34): :mod:`.patches` installs a guarded
+  stand-in for each missing call site that calls the same function; each
+  patch names the vLLM hook meant to replace it. :mod:`.plugin` activates the
+  integration on a plain ``vllm serve`` (a ``vllm.general_plugins`` entry
+  point, inert unless ``FOUNDRY_VLLM_CONFIG`` names a TOML) and stands aside
+  when vLLM has its own interface.
 
 Compatibility: a caller checks :data:`INTEGRATION_API_VERSION`. The major
 number changes when a function below is removed or changes its signature or
@@ -19,6 +29,17 @@ integration). Version history:
 - 1.0: the functions below (FULL graphs of the decoder).
 - 1.1: :func:`capture_one_breakable` and :data:`EAGER_OPS` (breakable
   PIECEWISE graphs).
+- 1.2: SAVE and LOAD run no warm-up: :func:`capture_warmup` never runs the
+  warm-up forward while active, and :func:`capture_scope` takes the runner's
+  ``graph_manager`` to create its output buffers before the first capture.
+  The archive identity records the warm-ups (``"none"``), so an archive saved
+  by 1.0 or 1.1 (with warm-ups) is not loaded.
+- 1.3: :func:`activate` runs without a TOML (``config_path=None``: the
+  defaults), :func:`capture_one` returns None outside a
+  :func:`capture_scope` (graph sets Foundry does not persist capture
+  natively). The None return is a contract change for 1.0-1.2 callers that
+  treat None as an error while active (the interim ``capture_hook.ApiBackend``
+  raises on it); vLLM's adapter, the only caller of 1.3, handles it.
 
 Call sites (vLLM side, in process order). Each entry gives the vLLM site, the
 function(s), the seam ID of the vLLM hook spec, and today's interim stand-in:
@@ -44,8 +65,9 @@ function(s), the seam ID of the vLLM hook spec, and today's interim stand-in:
   ``set_graph_capture_backend``)
 - ``BreakableCUDAGraphWrapper._capture``: :func:`capture_one_breakable`
   (d1-d3; ``patches.patch_breakable_capture``)
-- pynccl all-reduce inside a breakable capture: :data:`EAGER_OPS` (d4;
-  ``patches.patch_breakable_nccl_all_reduce``)
+- pynccl all-reduce, all-gather and reduce-scatter inside a breakable capture:
+  :data:`EAGER_OPS` (d4; ``patches.patch_breakable_nccl_all_reduce``,
+  ``patches.patch_nccl_gather_scatter``)
 
 Fallback. Outside the configurations Foundry persists, a detection point raises
 :class:`Unsupported` before anything is set up; the caller catches exactly that
@@ -96,15 +118,15 @@ from typing import Any
 
 logger = logging.getLogger("vllm.foundry.api")
 
-INTEGRATION_API_VERSION = (1, 1)
-MODES = ("save", "load")
+INTEGRATION_API_VERSION = (1, 3)
+MODES = ("save", "load", "auto")
 # Path of the Foundry TOML of the engine; unset means the integration is off.
 CONFIG_ENV = "FOUNDRY_VLLM_CONFIG"
 # Optional: replaces the TOML's mode, so one TOML serves SAVE and LOAD.
 MODE_ENV = "FOUNDRY_VLLM_MODE"
 # Ops a breakable capture runs as eager steps, never captured (seam d4): a
 # captured NCCL kernel reads work descriptors that only its capture fills.
-EAGER_OPS = frozenset({"nccl_all_reduce"})
+EAGER_OPS = frozenset({"nccl_all_reduce", "nccl_all_gather", "nccl_reduce_scatter"})
 
 
 class Unsupported(Exception):
@@ -125,10 +147,11 @@ class Unsupported(Exception):
 # ---------------------------------------------------------------------------
 
 
-def activate(*, mode: str | None, config_path: str) -> bool:
-    """Load the Foundry TOML at ``config_path`` into this process; ``mode``,
-    when given, replaces the TOML's. Returns whether persistence is on (mode
-    ``save`` or ``load``). Idempotent for the same arguments."""
+def activate(*, mode: str | None, config_path: str | None) -> bool:
+    """Load the Foundry TOML at ``config_path`` (None: the defaults) into this
+    process; ``mode``, when given, replaces the TOML's. Returns whether
+    persistence is on. In ``auto`` mode workers select SAVE or LOAD once
+    the archive location is known, before distributed initialization."""
     from foundry.integration.vllm.config import (
         CUDAGraphExtensionMode,
         load_graph_extension_config,
@@ -136,16 +159,13 @@ def activate(*, mode: str | None, config_path: str) -> bool:
 
     if mode is not None and mode not in MODES:
         raise ValueError(f"[foundry] mode must be one of {MODES}, got {mode!r}")
-    if not os.path.isfile(config_path):
+    if config_path is not None and not os.path.isfile(config_path):
         raise FileNotFoundError(f"[foundry] Foundry config {config_path!r} does not exist")
-    cfg = load_graph_extension_config(config_path, mode=mode)
-    if cfg.mode == CUDAGraphExtensionMode.NONE:
-        return False
-    if cfg.experimental.enabled():
-        logger.warning(
-            "[foundry] EXPERIMENTAL lean switches on: %s", ", ".join(cfg.experimental.enabled())
-        )
-    return True
+    # The preloaded hook must collect kernel binaries from process start for
+    # a possible SAVE. LOAD turns collection off when it restores the modules.
+    cfg = load_graph_extension_config(config_path, mode="save" if mode == "auto" else mode)
+    cfg.auto_mode = mode == "auto"
+    return cfg.mode != CUDAGraphExtensionMode.NONE
 
 
 def is_active() -> bool:
@@ -287,11 +307,10 @@ def record_kv_budget(
 
 def prepare_profile_run(vllm_config: Any) -> None:
     """Start of ``GPUModelRunner.profile_run`` (every rank, SAVE and LOAD alike):
-    creates what vLLM creates lazily inside its graph-memory estimate
-    (FlashInfer's TRT-LLM attention workspace, vLLM's FlashInfer all-reduce
-    workspace), so that the estimate leaves nothing behind. The memory counts
-    in the profile run's peak instead of the estimate, so the KV budget is
-    unchanged. :func:`replay_kv_budget` calls it at the same point when vLLM
+    makes the buffers the model's backends would create on first use
+    (``prepare.ENTRIES``), so that vLLM's graph-memory estimate leaves nothing
+    behind. The memory counts in the profile run's peak instead of the estimate,
+    so the KV budget is unchanged. :func:`replay_kv_budget` calls it at the same point when vLLM
     does not profile."""
     from foundry.integration.vllm import hooks
 
@@ -326,14 +345,18 @@ def capture_scope(
     metadata_builders: list | None = None,
     profile_only: bool = False,
     model_state: Any = None,
+    graph_manager: Any = None,
 ):
     """Context manager around a capture set of ``GPUModelRunner.capture_model``;
-    1.0 persists ``kind="decoder"`` (vLLM 0.34 captures every graph in one set).
+    1.0 persists ``kind="decoder"`` (vLLM captures every graph in one set).
     ``model_state``: the runner's; one that captures graphs of its own
     (``ModelState.capture_inner_cudagraphs``) makes every rank start natively.
-    Before: the cuBLAS, attention and FlashInfer all-reduce workspaces at fixed
-    offsets (LOAD also starts the graph builds). After: SAVE writes the
-    manifest, kernel images, live ranges and identity and marks the rank
+    Before: the buffers that need the capture's objects (``prepare.ENTRIES``:
+    the cuBLAS and attention metadata workspaces) at fixed offsets and, with
+    ``graph_manager`` (the runner's ``ModelCudaGraphManager``, 1.2), the
+    persistent buffers its graphs write their output to, which vLLM would make
+    in the first warm-up (LOAD also starts the graph builds). After: SAVE writes
+    the manifest, kernel images, live ranges and identity and marks the rank
     complete; LOAD releases the allocator cache; both stop the region."""
     from foundry.integration.vllm import hooks
 
@@ -344,6 +367,7 @@ def capture_scope(
         metadata_builders=metadata_builders or [],
         profile_only=profile_only,
         model_state=model_state,
+        graph_manager=graph_manager,
     )
 
 
@@ -357,8 +381,8 @@ def lock_workspace_after_capture() -> bool:
 
 
 def skip_capture_warmup() -> bool:
-    """Whether the eager warmup forward before each capture is skipped
-    (EXPERIMENTAL ``skip_capture_warmup``; SAVE and LOAD must agree)."""
+    """Whether the eager warmup forward before each capture is skipped: always
+    on SAVE and LOAD (1.2; with 1.0 and 1.1 only under an experimental switch)."""
     from foundry.integration.vllm import hooks
 
     return hooks.skip_warmup("capture")
@@ -366,10 +390,12 @@ def skip_capture_warmup() -> bool:
 
 def capture_warmup(warmup: Callable[[], Any], mode: Any = None) -> None:
     """In place of the eager warm-up forward before each capture (FULL and
-    PIECEWISE; ``mode`` is the capture's ``CUDAGraphMode``): ``warmup()`` runs
-    it, on SAVE and LOAD alike, unless :func:`skip_capture_warmup`. The first
-    call on a capture stream first creates that stream's cuBLAS workspace,
-    outside the warm-up."""
+    PIECEWISE; ``mode`` is the capture's ``CUDAGraphMode``). SAVE and LOAD skip
+    it (1.2): what it would create on first use is created before the first
+    capture (:func:`prepare_profile_run`, :func:`capture_scope`). The first
+    call on a capture stream creates that stream's cuBLAS workspace, and the
+    first of each mode empties the allocator cache, SAVE and LOAD alike. While
+    inactive, ``warmup()`` runs."""
     from foundry.integration.vllm import hooks
 
     hooks.capture_warmup(warmup, mode)
@@ -380,8 +406,10 @@ def capture_one(desc: Any, forward: Callable[[], Any], *, pool: Any, stream: Any
     ``CudaGraphManager``: ``forward`` runs the model once and returns its
     output buffers. SAVE captures and archives the graph; LOAD restores it and
     runs no forward. Returns ``(graph, output)`` (``graph`` has ``replay()``),
-    or None to capture natively (Foundry inactive). ``stream`` is accepted for
-    the seam's signature; Foundry captures on its own fixed stream."""
+    or None to capture natively: Foundry inactive, or outside a
+    :func:`capture_scope` (a graph set Foundry does not persist). ``stream`` is
+    accepted for the seam's signature; Foundry captures on its own fixed
+    stream."""
     from foundry.integration.vllm import hooks
 
     return hooks.capture_one(desc, forward, pool=pool)

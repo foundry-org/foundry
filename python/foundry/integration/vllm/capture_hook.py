@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the Foundry project
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Interim graph-capture backend hook for vLLM 0.34.0, until vLLM has one.
+"""Interim graph-capture backend hook for vLLM 0.34 and 0.36, until vLLM has one.
 
 Persisting FULL CUDA graphs means replacing ``torch.cuda.graph`` inside the
-MRV2 capture loop, and vLLM 0.34.0 has no extension point there. This module
+MRV2 capture loop, and vLLM has no extension point there yet. This module
 installs one with the shape the vLLM hook is meant to have
 (``cudagraph_utils.set_graph_capture_backend``):
 
-* ``CudaGraphManager.capture`` is replaced by a copy of vLLM 0.34.0's loop
+* ``CudaGraphManager.capture`` is replaced by a copy of vLLM's loop (0.36.0's;
+  on 0.34 ``_prepare_forward`` and the mode of the capture forward are 0.34.0's)
   that hands each FULL graph of a ``ModelCudaGraphManager`` to the registered
   backend while it is active. Without an active backend it captures exactly
   like vLLM. The backend also runs (or skips) the eager warmup before each
@@ -82,6 +83,12 @@ _graph_outputs: weakref.WeakKeyDictionary[
 ] = weakref.WeakKeyDictionary()
 _original_run_fullgraph = ModelCudaGraphManager.run_fullgraph
 
+# vLLM 0.36 warms up one graph per kernel regime (``descs_to_warm``) and passes
+# FULL to the forward it captures; 0.34 warms up before every graph, takes
+# ``warmup`` in the forward factory and passes NONE.
+_descs_to_warm = getattr(cudagraph_utils, "descs_to_warm", None)
+_FULL_CAPTURE_MODE = CUDAGraphMode.NONE if _descs_to_warm is None else CUDAGraphMode.FULL
+
 
 def set_graph_capture_backend(backend: GraphCaptureBackend | None) -> None:
     """Register (or, with None, remove) this process's graph-capture backend."""
@@ -104,6 +111,30 @@ def _model_outputs(manager: ModelCudaGraphManager) -> CaptureOutput:
     return manager.hidden_states
 
 
+def _prepare_forward(
+    self: CudaGraphManager, create_forward_fn: CreateForwardFn, desc: Any, warm: bool
+) -> Callable[[CUDAGraphMode], None]:
+    """The prepared forward to capture ``desc`` with, after vLLM's eager
+    warm-up when ``warm``. An active backend decides about the warm-up, and is
+    called for every graph (it prepares the capture there)."""
+    legacy = _descs_to_warm is None
+    forward_fn = create_forward_fn(desc, warmup=True) if legacy else create_forward_fn(desc)
+
+    def warmup() -> None:
+        if warm:
+            forward_fn(CUDAGraphMode.NONE)
+
+    backend = get_graph_capture_backend()
+    if backend is None:
+        warmup()
+    else:
+        backend.warmup(warmup, desc.cg_mode)
+    if warm and (desc.cg_mode == CUDAGraphMode.FULL or self.use_breakable_cg):
+        # The eager forward consumed the prepared attention state.
+        return create_forward_fn(desc, warmup=False) if legacy else create_forward_fn(desc)
+    return forward_fn
+
+
 @torch.inference_mode()
 def _capture(
     self: CudaGraphManager,
@@ -111,7 +142,7 @@ def _capture(
     progress_bar_desc: str = "Capturing CUDA graphs",
     stream: torch.cuda.Stream | None = None,
 ) -> None:
-    """vLLM 0.34.0's ``CudaGraphManager.capture`` with a capture backend.
+    """vLLM's ``CudaGraphManager.capture`` with a capture backend.
 
     Changes from vLLM: the backend runs (or skips) the warmup forward, and
     captures the FULL graphs of a ``ModelCudaGraphManager`` instead of
@@ -135,26 +166,15 @@ def _capture(
                 # graphs; the total cost is extrapolated from their
                 # per-graph memory deltas.
                 descs = descs[: self._max_full_descs_to_capture]
+            to_warm = (
+                set(descs)
+                if _descs_to_warm is None
+                else _descs_to_warm(descs, self.compilation_config, self.max_num_reqs)
+            )
             if is_global_first_rank():
                 descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
             for desc in descs:
-                # Prepare inputs and get forward function
-                forward_fn = create_forward_fn(desc, warmup=True)
-
-                # Warmup (a capture backend may skip it)
-                backend = get_graph_capture_backend()
-                if backend is None:
-                    forward_fn(CUDAGraphMode.NONE)
-                else:
-                    backend.warmup(
-                        lambda forward_fn=forward_fn: forward_fn(CUDAGraphMode.NONE), desc.cg_mode
-                    )
-
-                if desc.cg_mode == CUDAGraphMode.PIECEWISE and not self.use_breakable_cg:
-                    forward_fn(CUDAGraphMode.PIECEWISE)
-                    continue
-                # Capture with fresh attention state.
-                forward_fn = create_forward_fn(desc, warmup=False)
+                forward_fn = _prepare_forward(self, create_forward_fn, desc, desc in to_warm)
                 if desc.cg_mode == CUDAGraphMode.PIECEWISE:
                     forward_fn(CUDAGraphMode.PIECEWISE)
                     continue
@@ -167,7 +187,7 @@ def _capture(
                         free_before = torch.accelerator.get_memory_info()[0]
 
                     def forward(forward_fn=forward_fn, manager=self) -> CaptureOutput:
-                        forward_fn(CUDAGraphMode.NONE)
+                        forward_fn(_FULL_CAPTURE_MODE)
                         return _model_outputs(manager)
 
                     graph, output = backend.capture(self, desc, forward, self.pool)
@@ -183,7 +203,7 @@ def _capture(
                         capture_pool(self.pool, self.vllm_config) as pool,
                         torch.cuda.graph(graph, pool, stream=self._capture_stream(desc)),
                     ):
-                        forward_fn(CUDAGraphMode.NONE)
+                        forward_fn(_FULL_CAPTURE_MODE)
                         # Join offloader's copy stream after forward to avoid
                         # unjoined stream error.
                         get_offloader().join_after_forward()

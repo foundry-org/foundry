@@ -2,19 +2,21 @@
 # SPDX-FileCopyrightText: Copyright contributors to the Foundry project
 """vLLM V2 integration without a GPU: config and activation, the API version,
 the source guards, configuration refusals and the archive identity check.
-Plain namespaces stand in for vLLM's config; the cases that need vLLM 0.34
+Plain namespaces stand in for vLLM's config; the cases that need vLLM
 itself skip without it.
 
     pytest tests/unit/test_vllm_integration.py -v
 """
 
 import contextlib
+import importlib
 import json
 import os
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 from foundry.allocation_region import parse_size
@@ -38,7 +40,9 @@ def _fresh_config(monkeypatch):
     monkeypatch.setattr(hooks, "_memory_plan", None)
     monkeypatch.setattr(hooks, "_memory_sizing", None)
     monkeypatch.setattr(hooks, "_graph_estimate", 0)
-    monkeypatch.setattr(hooks, "_warmed_modes", set())
+    monkeypatch.setattr(hooks, "_selection", None)
+    monkeypatch.setattr(hooks, "_captured_modes", set())
+    monkeypatch.setattr(hooks, "_in_capture_scope", False)
 
 
 def _toml(tmp_path, text: str) -> str:
@@ -55,28 +59,30 @@ def _toml(tmp_path, text: str) -> str:
 def test_config_defaults_and_overrides():
     cfg = config.CUDAGraphExtensionConfig.from_mapping({"hook_library_path": HOOK})
     assert cfg.mode == config.CUDAGraphExtensionMode.NONE
-    assert cfg.experimental.enabled() == []
     cfg = config.CUDAGraphExtensionConfig.from_mapping(
-        {"mode": "save", "base_addr": "0x400000000000", "experimental": {"skip_jit_warmup": True}},
-        mode="load",
+        {"mode": "save", "base_addr": "0x400000000000"}, mode="load"
     )
     assert cfg.mode == config.CUDAGraphExtensionMode.LOAD
     assert cfg.base_addr == 0x400000000000
-    assert cfg.experimental.enabled() == ["skip_jit_warmup"]
 
 
-def test_switches_the_memory_plan_replaced_are_ignored_with_a_warning(tmp_path, caplog):
-    """A TOML of an earlier revision keeps working: the profiling switches are
-    retired (SAVE and LOAD skip vLLM's profiling with a memory plan)."""
+def test_retired_switches_are_ignored_with_a_warning(tmp_path, caplog):
+    """A TOML of an earlier revision keeps working: the profiling and warm-up
+    switches are retired (SAVE and LOAD always skip those passes)."""
     text = (
         "[experimental]\nskip_profile_run = true\nskip_cudagraph_memory_profile = true\n"
-        "skip_jit_warmup = true\n"
+        "skip_capture_warmup = true\nskip_jit_warmup = false\n"
     )
     with caplog.at_level("WARNING", logger="vllm.foundry.config"):
         cfg = config.CUDAGraphExtensionConfig.from_toml(_toml(tmp_path, text))
-    assert cfg.experimental.enabled() == ["skip_jit_warmup"]
+    assert not hasattr(cfg, "experimental")
     retired = sorted(r.args[1] for r in caplog.records if "no longer used" in r.getMessage())
-    assert retired == ["skip_cudagraph_memory_profile", "skip_profile_run"]
+    assert retired == [
+        "skip_capture_warmup",
+        "skip_cudagraph_memory_profile",
+        "skip_jit_warmup",
+        "skip_profile_run",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -85,7 +91,7 @@ def test_switches_the_memory_plan_replaced_are_ignored_with_a_warning(tmp_path, 
         {"skip_jit_warmup": True},
         {"experimental": {"skip_everything": True}},
     ],
-    ids=["lean-switch-outside-experimental", "unknown-experimental"],
+    ids=["retired-switch-outside-its-table", "unknown-experimental"],
 )
 def test_unknown_keys_are_an_error(data):
     with pytest.raises(ValueError, match="unknown keys"):
@@ -102,6 +108,15 @@ def test_activate_modes(tmp_path):
         api.activate(mode="restore", config_path=path)
     with pytest.raises(FileNotFoundError):
         api.activate(mode="load", config_path=str(tmp_path / "missing.toml"))
+
+
+def test_activate_without_a_toml_uses_the_defaults():
+    # vLLM's --cuda-graph-persistence without --cuda-graph-persistence-config.
+    assert api.activate(mode="save", config_path=None) is True
+    cfg = config.get_config()
+    assert cfg.mode == config.CUDAGraphExtensionMode.SAVE
+    assert cfg.workspace_root is None  # keyed under VLLM_CACHE_ROOT at distributed init
+    assert api.activate(mode=None, config_path=None) is False
 
 
 def test_child_environment(tmp_path):
@@ -156,6 +171,7 @@ def test_plugin_leaves_the_api_server_environment_alone(tmp_path, monkeypatch):
     # and the engine-core spawn is wrapped; no LD_PRELOAD in its own environment.
     from foundry.integration.vllm import patches, plugin
 
+    monkeypatch.setattr(plugin, "vllm_has_persistence_interface", lambda: False)
     path = _toml(tmp_path, f'mode = "load"\nhook_library_path = "{HOOK}"\n')
     for name in ("LD_PRELOAD", "FOUNDRY_MODE", "VLLM_WORKER_MULTIPROC_METHOD"):
         monkeypatch.delenv(name, raising=False)
@@ -176,6 +192,7 @@ def test_plugin_leaves_the_api_server_environment_alone(tmp_path, monkeypatch):
 def test_plugin_falls_back_when_the_spawn_cannot_be_wrapped(tmp_path, monkeypatch):
     from foundry.integration.vllm import patches, plugin
 
+    monkeypatch.setattr(plugin, "vllm_has_persistence_interface", lambda: False)
     path = _toml(tmp_path, f'mode = "save"\nhook_library_path = "{HOOK}"\n')
     monkeypatch.setenv("FOUNDRY_VLLM_CONFIG", path)
     monkeypatch.delenv("LD_PRELOAD", raising=False)
@@ -219,6 +236,28 @@ def test_engine_core_spawn_gets_the_hook_environment_only_inside(tmp_path, monke
     with numa.configure_subprocess(None, 0, None, process_kind="worker"):
         assert "LD_PRELOAD" not in os.environ
     assert calls == ["EngineCore", "worker"]
+
+
+def test_plugin_stands_aside_when_vllm_has_its_own_interface(tmp_path, monkeypatch):
+    from foundry.integration.vllm import plugin
+
+    monkeypatch.setattr(plugin, "vllm_has_persistence_interface", lambda: True)
+    monkeypatch.setenv("FOUNDRY_VLLM_CONFIG", _toml(tmp_path, 'mode = "save"\n'))
+    before = dict(os.environ)
+    plugin.register()
+    # The flag drives Foundry: the plugin activates nothing and patches nothing.
+    assert not api.is_active()
+    assert dict(os.environ) == before
+
+
+def test_the_identity_records_who_runs_the_warmups(monkeypatch):
+    from foundry.integration.vllm import plugin
+
+    monkeypatch.setattr(plugin, "vllm_has_persistence_interface", lambda: False)
+    assert hooks._warmups() == hooks.WARMUPS == "none"
+    # vLLM's own interface has no call site to skip its warm-ups yet.
+    monkeypatch.setattr(plugin, "vllm_has_persistence_interface", lambda: True)
+    assert hooks._warmups() == hooks.VLLM_WARMUPS == "vllm"
 
 
 def test_hook_preloaded_reads_the_start_environment(tmp_path):
@@ -270,7 +309,7 @@ API_FUNCTIONS = (
 
 def test_api_version_and_surface():
     major, minor = api.INTEGRATION_API_VERSION
-    assert (major, minor) == (1, 1)
+    assert (major, minor) == (1, 3)
     missing = [name for name in API_FUNCTIONS if not callable(getattr(api, name, None))]
     assert not missing
     assert "nccl_all_reduce" in api.EAGER_OPS
@@ -297,24 +336,56 @@ def test_inactive_calls_are_no_ops():
         pass
 
 
+def test_capture_one_persists_only_inside_a_capture_scope(tmp_path):
+    # vLLM offers every FULL graph it captures; graph sets outside
+    # capture_scope (encoder, drafter, the memory profile) capture natively.
+    api.activate(mode="save", config_path=_toml(tmp_path, f'hook_library_path = "{HOOK}"\n'))
+    ran = []
+    assert api.capture_one(None, lambda: ran.append(1), pool=None) is None
+    assert ran == []
+
+
 # ---------------------------------------------------------------------------
 # Source guards
 # ---------------------------------------------------------------------------
 
 
-def _all_pinned():
-    return {**support.PATCHED_SOURCES, **support.CAPTURE_HOOK_SOURCES}
+def _all_pinned(version="0.34.0"):
+    pinned = support.pinned_sources(
+        version, {**support.PATCHED_SOURCES, **support.CAPTURE_HOOK_SOURCES}
+    )
+    return {**pinned, **support.ADDED_IN_036}
 
 
-def test_guard_accepts_the_pinned_source():
-    pinned = _all_pinned()
+@pytest.mark.parametrize("version", ["0.34.0", "0.36.0"])
+def test_guard_accepts_the_pinned_source(version):
+    pinned = _all_pinned(version)
     assert (
-        support.source_unsupported_reason("0.34.0", has_capture_hook=False, digest=pinned.get)
+        support.source_unsupported_reason(version, has_capture_hook=False, digest=pinned.get)
         is None
     )
 
 
-@pytest.mark.parametrize("version", ["0.35.0", "0.33.2", "1.34.0", "not-a-version"])
+@pytest.mark.parametrize(("version", "other"), [("0.34.0", "0.36.0"), ("0.36.0", "0.34.0")])
+def test_guard_refuses_the_source_of_the_other_release(version, other):
+    reason = support.source_unsupported_reason(
+        version, has_capture_hook=False, digest=_all_pinned(other).get
+    )
+    assert f"differs from the vLLM {version} source" in reason
+    assert "CudaGraphManager.capture" in reason
+
+
+def test_every_changed_pin_names_a_pinned_function():
+    tables = {
+        **support.PATCHED_SOURCES,
+        **support.SPAWN_SOURCES,
+        **support.CAPTURE_HOOK_SOURCES,
+    }
+    for target, digest in support.CHANGED_IN_036.items():
+        assert digest != tables[target]
+
+
+@pytest.mark.parametrize("version", ["0.35.0", "0.33.2", "0.37.0", "1.34.0", "not-a-version"])
 def test_guard_refuses_another_series(version):
     reason = support.source_unsupported_reason(
         version, has_capture_hook=False, digest=_all_pinned().get
@@ -322,10 +393,10 @@ def test_guard_refuses_another_series(version):
     assert reason is not None and version in reason
 
 
-@pytest.mark.parametrize("version", ["0.34.0", "0.34.1", "0.34.2rc1", "0.34.1.dev3+gabc"])
+@pytest.mark.parametrize("version", ["0.34.1", "0.34.2rc1", "0.34.1.dev3+gabc", "0.36.1"])
 def test_guard_accepts_patch_releases_with_matching_source(version):
     reason = support.source_unsupported_reason(
-        version, has_capture_hook=False, digest=_all_pinned().get
+        version, has_capture_hook=False, digest=_all_pinned(version).get
     )
     assert reason is None
 
@@ -375,6 +446,9 @@ def test_private_functions_called_directly_are_pinned():
 def test_spawn_guard():
     pinned = dict(support.SPAWN_SOURCES)
     assert support.spawn_unsupported_reason("0.34.1", digest=pinned.get) is None
+    changed = support.pinned_sources("0.36.0", pinned)
+    assert support.spawn_unsupported_reason("0.36.0", digest=changed.get) is None
+    assert support.spawn_unsupported_reason("0.36.0", digest=pinned.get) is not None
     assert "0.35.0" in support.spawn_unsupported_reason("0.35.0", digest=pinned.get)
     target = "vllm.utils.numa_utils:configure_subprocess"
     reason = support.spawn_unsupported_reason(
@@ -431,7 +505,7 @@ def test_guard_matches_installed_vllm():
 
 def _vllm_config(**changes):
     sections = {
-        "model_config": dict(enforce_eager=False, enable_sleep_mode=False),
+        "model_config": dict(enforce_eager=False, enable_sleep_mode=False, quantization=None),
         "parallel_config": dict(
             distributed_executor_backend="mp",
             data_parallel_size=1,
@@ -474,6 +548,53 @@ def _vllm_config(**changes):
 
 def test_supported_config_is_accepted():
     assert support.config_unsupported_reason(_vllm_config(), environ={}) is None
+
+
+@dataclass
+class Transfer:
+    engine_id: str
+    kv_role: str = "kv_consumer"
+    kv_connector: str = "NixlConnector"
+    kv_buffer_device: str = "cuda"
+    kv_connector_module_path: str | None = None
+    kv_connector_extra_config: dict = field(default_factory=dict)
+
+
+def test_native_nixl_digest_keeps_transfer_settings_except_endpoint_id():
+    cfg = _vllm_config(compilation_config__cuda_graph_persistence="save")
+    ordinary = identity.vllm_config_digest(cfg)
+    cfg.kv_transfer_config = Transfer("capture")
+    assert support.config_unsupported_reason(cfg, environ={}) is None
+    consumer = identity.vllm_config_digest(cfg)
+    assert consumer != ordinary
+    cfg.compilation_config.cuda_graph_persistence = "load"
+    cfg.kv_transfer_config = Transfer("serve")
+    assert identity.vllm_config_digest(cfg) == consumer
+    assert cfg.kv_transfer_config.engine_id == "serve"
+    cfg.kv_transfer_config.kv_role = "kv_producer"
+    assert support.config_unsupported_reason(cfg, environ={}) is None
+    assert identity.vllm_config_digest(cfg) != consumer
+    cfg.kv_transfer_config = Transfer("serve", kv_connector_extra_config={"backends": ["UCX"]})
+    assert identity.vllm_config_digest(cfg) != consumer
+
+
+@pytest.mark.parametrize(
+    "mode, options",
+    [
+        (None, {}),
+        ("save", {"kv_connector": "MultiConnector"}),
+        ("load", {"kv_connector_module_path": "custom"}),
+        ("save", {"kv_buffer_device": "cpu"}),
+        ("load", {"kv_role": "kv_both"}),
+        ("load", {"kv_connector_extra_config": {"transfer_mode": "push"}}),
+        ("save", {"kv_connector_extra_config": {"bidirectional_kv_xfer": True}}),
+    ],
+)
+def test_refuse_unsupported_transfer(mode, options):
+    cfg = _vllm_config(compilation_config__cuda_graph_persistence=mode)
+    cfg.kv_transfer_config = Transfer("engine", **options)
+    reason, quiet = support.config_unsupported_reason(cfg, environ={})
+    assert "NixlConnector" in reason and not quiet
 
 
 @pytest.mark.parametrize(
@@ -546,7 +667,7 @@ def _identity(**changes):
         env_digest="e" * 64,
         hardware={"name": "GPU", "compute_capability": "10.0"},
         software={"vllm": "0.34.0", "foundry-core": "0.1.0"},
-        experimental=[],
+        warmups=hooks.WARMUPS,
         world_size=2,
         api_version=api.INTEGRATION_API_VERSION,
         region=config.region_identity(config.CUDAGraphExtensionConfig.from_mapping({})),
@@ -572,7 +693,7 @@ def test_complete_archive_of_the_same_engine_is_used(tmp_path):
     [
         ({"software": {"vllm": "0.35.0", "foundry-core": "0.1.0"}}, "software"),
         ({"config_digest": "d" * 64}, "vllm_config_sha256"),
-        ({"experimental": ["skip_jit_warmup"]}, "experimental"),
+        ({"warmups": "vllm"}, "warmups"),
         ({"api_version": (2, 0)}, "integration_api"),
         (
             {
@@ -625,6 +746,61 @@ def _activate_load(tmp_path, monkeypatch, archive_identity):
     monkeypatch.setattr(identity, "software_versions", lambda: _identity()["software"])
     monkeypatch.setattr(identity, "vllm_config_digest", lambda _cfg: "c" * 64)
     monkeypatch.setattr(identity, "vllm_env_digest", lambda _env: "e" * 64)
+
+
+def test_auto_saves_then_loads_the_same_default_archive(tmp_path, monkeypatch):
+    from foundry.integration.vllm import runtime
+
+    _activate_load(tmp_path, monkeypatch, _identity())
+    monkeypatch.setattr(hooks, "_vllm_cache_root", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr(runtime, "_state", None)
+    loaded = []
+    monkeypatch.setattr(
+        runtime,
+        "fops",
+        SimpleNamespace(
+            set_allocation_region=lambda *args: True,
+            set_skip_fatbin_processing=lambda enabled: None,
+            load_cuda_modules_and_libraries=loaded.append,
+        ),
+    )
+    for rank in range(2):
+        api.activate(mode="auto", config_path=None)
+        api.before_distributed_init(
+            _vllm_config(
+                parallel_config__rank=rank, compilation_config__cuda_graph_persistence="auto"
+            )
+        )
+        assert config.get_graph_extension_mode() == config.CUDAGraphExtensionMode.SAVE
+    assert not loaded
+
+    root = Path(config.get_workspace_root())
+    for rank in range(2):
+        path = root / f"rank_{rank}" / config.ARCHIVE
+        path.write_text(json.dumps({"identity": hooks._identity}))
+    api.activate(mode="auto", config_path=None)
+    api.before_distributed_init(_vllm_config(compilation_config__cuda_graph_persistence="auto"))
+    assert config.get_graph_extension_mode() == config.CUDAGraphExtensionMode.LOAD
+    assert loaded == [str(root / "rank_0")]
+
+
+@pytest.mark.parametrize("archive", ["partial", "mismatched", "unrelated"])
+def test_auto_never_replaces_an_existing_archive(tmp_path, monkeypatch, archive):
+    _activate_load(tmp_path, monkeypatch, _identity(world_size=8))
+    root = tmp_path / "archive"
+    if archive != "mismatched":
+        (root / "rank_0" / config.ARCHIVE).unlink()
+    if archive == "unrelated":
+        (root / "rank_1" / config.ARCHIVE).unlink()
+    keep = root / "rank_0" / "keep"
+    keep.write_text("untouched")
+    api.activate(mode="auto", config_path=str(tmp_path / "foundry.toml"))
+    with pytest.raises(api.Unsupported) as exc:
+        api.before_distributed_init(_vllm_config(compilation_config__cuda_graph_persistence="auto"))
+    assert exc.value.step == "archive"
+    # The refusal says how to replace the archive.
+    assert f"remove {root} or start once with --cuda-graph-persistence save" in exc.value.reason
+    assert keep.read_text() == "untouched"
 
 
 def test_identity_mismatch_falls_back_natively(tmp_path, monkeypatch):
@@ -786,6 +962,19 @@ def test_all_ranks_active_continue_after_the_agreement(tmp_path, monkeypatch):
     assert skipped == [1, 1] and all(c.mode == config.CUDAGraphExtensionMode.LOAD for c in cfgs)
 
 
+@pytest.mark.parametrize("mode", ["save", "load"])
+def test_auto_falls_back_if_ranks_select_different_modes(monkeypatch, mode):
+    api.activate(mode="auto", config_path=None)
+    config.get_config().mode = config.CUDAGraphExtensionMode(mode)
+    monkeypatch.setattr(support, "hook_preloaded", lambda: False)
+    # Both active, but neither all loading nor all saving.
+    votes = iter([True, False, False])
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: next(votes))
+    api.after_distributed_init()
+    assert not api.is_active()
+    assert hooks._fallback_step == "distributed init"
+
+
 def test_a_configuration_refusal_joins_no_collective(tmp_path, monkeypatch):
     # A multi-node engine: the head node's ranks refuse at config; the other
     # node's workers never load Foundry's patches and so never join a
@@ -815,7 +1004,7 @@ def test_agreement_is_skipped_without_foundry(monkeypatch):
 
 GIB = 1 << 30
 # Stands in for the loaded model; _FakeRuntime.weights gives its storages.
-MODEL = object()
+MODEL = SimpleNamespace(named_modules=lambda: [])
 # SAVE's layout of one rank: weights in [1, 101) GiB, a buffer vLLM's
 # profiling kept in [102, 103), the KV cache in [110, 150), graph memory in
 # [150, 152). Profiling activations in [103, 110) were freed before the end.
@@ -866,7 +1055,7 @@ def test_layout_mismatch():
         (150 * GIB, 148 * GIB + GIB // 2, 152 * GIB, 160 * GIB, "exceeds what this start"),
         (40 * GIB, 39 * GIB, 42 * GIB, 60 * GIB, "exceeds what this start"),
         (40 * GIB, 40 * GIB, 42 * GIB, 41 * GIB, "exceed the free device memory"),
-        (40 * GIB, None, 42 * GIB, 60 * GIB, None),  # lean: no measurement
+        (40 * GIB, None, 42 * GIB, 60 * GIB, None),  # memory plan: no profiling, no measurement
         (40 * GIB, None, 42 * GIB, 41 * GIB, "exceed the free device memory"),
     ],
 )
@@ -878,6 +1067,14 @@ def test_kv_placement_refusal(archived, measured, premap, free, fragment):
         assert reason is None
     else:
         assert fragment in reason
+
+
+def _engine_config(**layers):
+    """What ``selection.select`` reads of vLLM's configuration."""
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        compilation_config=SimpleNamespace(static_forward_context=layers, static_all_moe_layers=[]),
+    )
 
 
 class _FakeRuntime:
@@ -933,8 +1130,18 @@ class _FakeRuntime:
         self.prepared.append(("capture stream", self.cursor))
         self.cursor += 32 << 20
 
-    def prepare_profiling_state(self, vllm_config):
-        self.prepared.append(("profile run", self.cursor))
+    # The prepare step (``prepare``'s functions the hooks call).
+    SIZING, CAPTURE = "sizing", "capture"
+
+    @staticmethod
+    def Context(selection, vllm_config, **objects):
+        return SimpleNamespace(selection=selection, vllm_config=vllm_config, **objects)
+
+    def prepare(self, point, ctx):
+        self.prepared.append(("profile run" if point == "sizing" else point, self.cursor))
+
+    def prepared_buffers(self):
+        return {"FlashInfer attention workspace": 394 << 20}
 
     def release_cached_memory(self):
         self.released += 1
@@ -954,6 +1161,16 @@ def fake_rt(monkeypatch):
     rt = _FakeRuntime()
     builds = []
     monkeypatch.setattr(hooks, "_runtime", lambda: rt)
+    prep = SimpleNamespace(
+        SIZING=rt.SIZING,
+        CAPTURE=rt.CAPTURE,
+        Context=rt.Context,
+        prepare=rt.prepare,
+        prepared=rt.prepared_buffers,
+        prepare_capture_stream=rt.prepare_capture_stream,
+    )
+    monkeypatch.setattr(hooks, "_prepare", lambda: prep)
+    monkeypatch.setattr(hooks, "_vllm_config", _engine_config())
     monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: ok)
     # deactivate() leaves the region only in a process with the hook.
     monkeypatch.setattr(support, "hook_preloaded", lambda: False)
@@ -1023,7 +1240,9 @@ def test_save_without_a_plan_records_one_and_starts_natively(tmp_path, fake_rt, 
     assert api.replay_graph_memory_estimate() is None
     assert api.record_graph_memory_estimate(2 * GIB) == 2 * GIB
     assert api.record_kv_budget(40 * GIB, peak_activation=6 * GIB) == 40 * GIB
-    assert json.loads((tmp_path / hooks.MEMORY_PLAN).read_text()) == json.loads(json.dumps(PLAN))
+    plan = json.loads((tmp_path / hooks.MEMORY_PLAN).read_text())
+    assert plan.pop("buffers") == fake_rt.prepared_buffers()  # for the reader
+    assert plan == {k: v for k, v in json.loads(json.dumps(PLAN)).items() if k != "buffers"}
     # The recording start captures natively: no budget, no kv_cache point.
     assert not api.is_active() and hooks._fallback_step == "memory plan"
     assert getattr(fake_rt, "kv_budget", None) is None and fake_rt.points == {}
@@ -1080,57 +1299,6 @@ def test_load_keeps_the_workspace_locked_once_it_sized_memory(
     _activate_mode(tmp_path, mode)
     hooks._memory_sizing = sizing
     assert api.lock_workspace_after_capture() is locked
-
-
-class _Scratch:
-    def __init__(self):
-        self.reserved: list[int] = []
-
-    def reserve(self, rows):
-        self.reserved.append(rows)
-
-
-def _moe_runner(kernel, *, top_k=8, dp=1):
-    moe_config = SimpleNamespace(
-        experts_per_token=top_k, moe_parallel_config=SimpleNamespace(dp_size=dp)
-    )
-    quant_method = SimpleNamespace(moe_kernel=kernel)
-    return SimpleNamespace(
-        routed_experts=SimpleNamespace(quant_method=quant_method), moe_config=moe_config
-    )
-
-
-def test_moe_permute_scratch_is_reserved_at_the_largest_batch():
-    """The profile run grows vLLM's MoE permute scratch to its largest batch; the
-    memory plan skips it, so prepare_profile_run reserves that size up front."""
-    from foundry.integration.vllm import runtime
-
-    shared, dp_scratch = _Scratch(), _Scratch()
-    cutlass = SimpleNamespace(_get_permute_scratch=lambda: shared)
-    # TritonOrCutlassExperts: CUTLASS experts behind a fallback wrapper.
-    wrapper = SimpleNamespace(experts=cutlass, fallback_experts=SimpleNamespace())
-    layers = {
-        "l0": _moe_runner(SimpleNamespace(fused_experts=wrapper)),
-        "l1": _moe_runner(SimpleNamespace(fused_experts=cutlass)),
-        "l2": _moe_runner(None),  # no modular kernel
-        "l3": _moe_runner(
-            SimpleNamespace(fused_experts=SimpleNamespace(_get_permute_scratch=lambda: None))
-        ),  # permute kernels unsupported on this build
-        "l4": _moe_runner(
-            SimpleNamespace(fused_experts=SimpleNamespace(_get_permute_scratch=lambda: dp_scratch)),
-            top_k=4,
-            dp=2,
-        ),
-    }
-    vllm_config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
-        compilation_config=SimpleNamespace(
-            static_all_moe_layers=list(layers), static_forward_context=layers
-        ),
-    )
-    runtime._reserve_moe_permute_scratch(vllm_config)
-    assert shared.reserved == [8192 * 8, 8192 * 8]  # reserve() keeps the largest
-    assert dp_scratch.reserved == [8192 * 2 * 4]
 
 
 def test_grow_workspaces_resizes_vllm_slots_like_vllm(monkeypatch):
@@ -1283,6 +1451,45 @@ def test_save_falls_back_when_the_model_state_captures_its_own_graphs(
     assert fake_rt.points == {}
 
 
+@pytest.mark.parametrize(
+    "kernel", [None, "ncclDevKernel_AllGather_RING_LL", "ncclDevKernel_ReduceScatter_Sum_bf16"]
+)
+def test_save_writes_no_archive_when_a_graph_captured_an_nccl_kernel(
+    tmp_path, fake_rt, monkeypatch, caplog, kernel
+):
+    pytest.importorskip("vllm")
+    # fake_rt replaced graph_ops; this test scans with the real one.
+    monkeypatch.delitem(sys.modules, "foundry.integration.vllm.graph_ops")
+    import foundry.integration.vllm as vllm_pkg
+    from foundry import ops as fops
+    from foundry.integration.vllm import breakable_ops
+
+    graph_ops = importlib.import_module("foundry.integration.vllm.graph_ops")
+    _activate_mode(tmp_path, "save")
+    written, votes = [], []
+    hooks._prepare().missed = lambda: None
+    fake_rt.write_archive = lambda *args: written.append(args)
+    monkeypatch.setattr(hooks, "_runtime", lambda: fake_rt)
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: votes.append(ok) or ok)
+    monkeypatch.setattr(vllm_pkg, "graph_ops", graph_ops, raising=False)
+    monkeypatch.setattr(graph_ops, "save_graph_manifest", lambda workspace: None)
+    monkeypatch.setattr(graph_ops, "pack_fatbins", lambda workspace: None)
+    monkeypatch.setattr(breakable_ops, "_leftovers", [])
+    monkeypatch.setattr(fops, "stop_allocation_region", lambda: None)
+
+    def graph(name):
+        return json.dumps({"nodes": [{"params": {"function_name": name}}]})
+
+    with caplog.at_level("WARNING"), api.capture_scope(vllm_config=None, device=None):
+        (tmp_path / "graph_0_FULL_t8.json").write_text(graph("_Z6kernelPf"))
+        (tmp_path / "graph_1_PIECEWISE_t8.json").write_text(graph(kernel or "_Z6kernelPf"))
+    assert votes == [kernel is None] and len(written) == (kernel is None)
+    if kernel is not None:
+        assert "1 CUDA graphs captured an NCCL kernel" in caplog.text
+        assert kernel in caplog.text
+        assert "graph_1_PIECEWISE_t8.json" in caplog.text
+
+
 def test_load_maps_weights_first_and_kv_after_profiling(tmp_path, fake_rt):
     _load_at(tmp_path, fake_rt)
     fake_rt.cursor = 1 * GIB
@@ -1389,6 +1596,29 @@ def test_after_load_model_is_a_no_op_when_inactive(tmp_path, fake_rt, monkeypatc
     assert fake_rt.weights_seen == [] and fake_rt.points == {}
 
 
+def _vllm_object(name, **attrs):
+    obj = type(name, (), {"__module__": "vllm.model_executor.kernels.linear"})()
+    vars(obj).update(attrs)
+    return obj
+
+
+@pytest.mark.parametrize("mode", ["save", "load"])
+def test_marlin_found_after_the_load_starts_every_rank_natively(
+    tmp_path, fake_rt, monkeypatch, mode
+):
+    if mode == "load":
+        _load_at(tmp_path, fake_rt)
+        fake_rt.cursor = 101 * GIB
+    else:
+        _activate_mode(tmp_path, "save")
+    agreed = []
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: agreed.append(ok) or ok)
+    kernel = _vllm_object("MarlinLinearKernel")
+    layer = SimpleNamespace(quant_method=_vllm_object("QuantMethod", kernel=kernel))
+    api.after_load_model(SimpleNamespace(named_modules=lambda: [("layers.0.mlp", layer)]))
+    assert agreed == [False] and not api.is_active()
+
+
 def test_load_falls_back_with_the_other_ranks(tmp_path, fake_rt, monkeypatch):
     _load_at(tmp_path, fake_rt)
     # This rank could place its KV cache; another rank of the engine cannot.
@@ -1414,17 +1644,28 @@ def test_load_refuses_to_restore_after_a_divergence_past_the_kv_cache(tmp_path, 
 
 
 @pytest.mark.parametrize("mode", ["save", "load"])
-def test_capture_warmups_run_on_save_and_load(tmp_path, fake_rt, mode):
+def test_save_and_load_run_no_warmup(tmp_path, fake_rt, mode):
     _activate_mode(tmp_path, mode)
     ran = []
     for m in ("PIECEWISE", "FULL", "FULL"):
         api.capture_warmup(lambda m=m: ran.append(m), m)
-    assert ran == ["PIECEWISE", "FULL", "FULL"]
-    # The capture stream's workspace is asked for before each warm-up (the runtime makes
-    # it once per stream); the first warm-up of each mode starts from an emptied cache.
+    assert ran == []
+    # The capture stream's workspace is asked for before each capture (the runtime makes
+    # it once per stream); the first capture of each mode starts from an emptied cache.
     assert [p[0] for p in fake_rt.prepared] == ["capture stream"] * 3
     assert fake_rt.released == 2
+    assert api.skip_capture_warmup() is True
+    assert all(hooks.skip_warmup(kind) for kind in ("kernel_autotune", "jit", "capture"))
+    with pytest.raises(ValueError, match="unknown warmup kind"):
+        hooks.skip_warmup("lean")
+
+
+def test_a_native_start_runs_its_warmups(fake_rt):
+    ran = []
+    api.capture_warmup(lambda: ran.append(1), "FULL")
+    assert ran == [1] and fake_rt.prepared == [] and fake_rt.released == 0
     assert api.skip_capture_warmup() is False
+    assert not any(hooks.skip_warmup(kind) for kind in ("kernel_autotune", "jit", "capture"))
 
 
 def test_profile_run_prepares_the_estimates_state_on_save_and_load(tmp_path, fake_rt):
@@ -1434,15 +1675,6 @@ def test_profile_run_prepares_the_estimates_state_on_save_and_load(tmp_path, fak
         _activate_mode(tmp_path, mode)
         api.prepare_profile_run(SimpleNamespace())
     assert [p[0] for p in fake_rt.prepared] == ["profile run"] * 2
-
-
-def test_experimental_switch_skips_warmups_on_save_and_load(tmp_path, fake_rt):
-    toml = "[experimental]\nskip_capture_warmup = true\n"
-    for mode in ("save", "load"):
-        api.activate(mode=mode, config_path=_toml(tmp_path, toml))
-        ran = []
-        api.capture_warmup(lambda ran=ran: ran.append(1))
-        assert ran == []
 
 
 # ---------------------------------------------------------------------------
@@ -1481,80 +1713,6 @@ def test_graph_filename_round_trip():
 
 
 # ---------------------------------------------------------------------------
-# DeepGEMM before the first capture
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("supported", [True, False])
-def test_deep_gemm_is_initialized_before_the_first_capture(monkeypatch, supported):
-    from foundry.integration.vllm import runtime as rt
-
-    calls = []
-    dg = ModuleType("vllm.utils.deep_gemm")
-    dg.is_deep_gemm_supported = lambda: supported
-    dg._lazy_init = lambda: calls.append("init")
-    utils = ModuleType("vllm.utils")
-    utils.deep_gemm = dg
-    monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
-    monkeypatch.setitem(sys.modules, "vllm.utils", utils)
-    monkeypatch.setitem(sys.modules, "vllm.utils.deep_gemm", dg)
-    rt._eager_deep_gemm_init()
-    assert calls == (["init"] if supported else [])
-    monkeypatch.delitem(sys.modules, "vllm.utils.deep_gemm")
-    monkeypatch.setattr(utils, "deep_gemm", None)
-    rt._eager_deep_gemm_init()  # absent: no error
-
-
-def _fake_unit_scales(monkeypatch, use_mx=True):
-    from foundry.integration.vllm import runtime as rt
-
-    dg = ModuleType("vllm.utils.deep_gemm")
-    dg._unit_mx_scales = {}
-    dg._UNIT_UE8M0_X4 = 0x7F7F7F7F
-    dg.mqa_logits_use_mx_scales = lambda: use_mx
-    utils = ModuleType("vllm.utils")
-    utils.deep_gemm = dg
-    monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
-    monkeypatch.setitem(sys.modules, "vllm.utils", utils)
-    monkeypatch.setitem(sys.modules, "vllm.utils.deep_gemm", dg)
-    monkeypatch.setattr(rt.torch.cuda, "current_device", lambda: 0)
-    real_full = rt.torch.full
-    monkeypatch.setattr(
-        rt.torch, "full", lambda size, v, dtype, device: real_full(size, v, dtype=dtype)
-    )
-    return rt, dg
-
-
-def _cfg(heads=64, tokens=8192, capture=512):
-    return SimpleNamespace(
-        model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(index_n_heads=heads) if heads else SimpleNamespace()
-        ),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=tokens),
-        compilation_config=SimpleNamespace(max_cudagraph_capture_size=capture),
-    )
-
-
-def test_dsa_indexer_unit_scales_exist_before_the_first_capture(monkeypatch):
-    """SAVE and LOAD create vLLM's unit MX scales before the captures, filled and
-    sized for the largest batch, so no capture or eager step creates or grows them."""
-    rt, dg = _fake_unit_scales(monkeypatch)
-    rt._preallocate_mqa_logits_unit_scales(_cfg())
-    (bufs,) = dg._unit_mx_scales.values()
-    assert len(bufs) == 1 and bufs[0].numel() == 8192 * 64
-    assert bool((bufs[0] == 0x7F7F7F7F).all())
-    rt._preallocate_mqa_logits_unit_scales(_cfg())  # already large enough: kept
-    assert len(bufs) == 1
-
-
-@pytest.mark.parametrize("case", ["no_indexer", "not_sm100"])
-def test_dsa_indexer_unit_scales_skipped(monkeypatch, case):
-    rt, dg = _fake_unit_scales(monkeypatch, use_mx=case != "not_sm100")
-    rt._preallocate_mqa_logits_unit_scales(_cfg(heads=None if case == "no_indexer" else 64))
-    assert dg._unit_mx_scales == {}
-
-
-# ---------------------------------------------------------------------------
 # Memory plan: what the skipped profile run creates before the KV point
 # ---------------------------------------------------------------------------
 
@@ -1574,7 +1732,6 @@ def test_planned_load_creates_the_profile_run_workspaces_before_the_kv_point(tmp
     (tmp_path / config.MEMORY_PLAN).write_text(json.dumps(plan))
     order = []
     rt = SimpleNamespace(
-        prepare_profiling_state=lambda c: order.append(("prepare", c)),
         free_device_memory=lambda: 1 << 40,
         archived=lambda: {"kv_budget": {"available_bytes": 123, "planned": True}},
         grow_workspaces=lambda sizes: order.append(("workspaces", tuple(sizes))),
@@ -1588,5 +1745,51 @@ def test_planned_load_creates_the_profile_run_workspaces_before_the_kv_point(tmp
     monkeypatch.setattr(hooks, "_identity", None)
     cfg = object()
     monkeypatch.setattr(hooks, "_vllm_config", cfg)
+    prep = SimpleNamespace(
+        SIZING="sizing",
+        Context=lambda selection, vllm_config: vllm_config,
+        prepare=lambda point, ctx: order.append((point, ctx)),
+    )
+    monkeypatch.setattr(hooks, "_prepare", lambda: prep)
     assert api.replay_kv_budget() == 123
-    assert order == [("prepare", cfg), ("workspaces", ()), ("kv", 123)]
+    assert order == [("sizing", cfg), ("workspaces", ()), ("kv", 123)]
+
+
+# ---------------------------------------------------------------------------
+# torch.compile inside a capture
+# ---------------------------------------------------------------------------
+
+
+def test_a_compiled_function_runs_its_python_ops_inside_a_capture():
+    # torch.compile raises inside a CUDA capture, and SAVE runs no warm-up that
+    # would have compiled first (DeepSeek's grouped top-k router).
+    torch = pytest.importorskip("torch")
+    from foundry.integration.vllm import runtime
+
+    compiled = []
+
+    def backend(gm, example_inputs):
+        compiled.append(gm)
+        return gm.forward
+
+    @torch.compile(dynamic=True, backend=backend)
+    def double(x):
+        return x * 2
+
+    x = torch.arange(4)
+    with runtime.capture_active():
+        assert runtime.is_capture_active()
+        assert torch.equal(double(x), x * 2)
+    assert not runtime.is_capture_active()
+    assert not compiled
+
+    # Outside a capture it compiles as usual, and a capture then uses that code.
+    assert torch.equal(double(x), x * 2)
+    assert len(compiled) == 1
+    with runtime.capture_active():
+        assert torch.equal(double(x), x * 2)
+    assert len(compiled) == 1
+
+    with pytest.raises(ValueError), runtime.capture_active():
+        raise ValueError
+    assert not runtime.is_capture_active()

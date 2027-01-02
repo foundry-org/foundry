@@ -1,4 +1,4 @@
-# Foundry 0.2.0 (unreleased)
+# Foundry 0.1.1 (unreleased)
 
 ## Highlights
 
@@ -12,8 +12,31 @@
 - **vLLM breakable PIECEWISE graphs (integration API 1.1).** The segments are
   archived and restored, the eager steps between them (attention, the DSA
   indexer, NCCL all-reduces) are rebuilt on LOAD; validated on GLM-5.3 TP4.
+- **No warm-up on vLLM SAVE or LOAD (integration API 1.2).** SAVE and LOAD run
+  none of vLLM's warm-ups (kernel warm-up, JIT pass, eager forward before a
+  capture); a prepare step creates the buffers those passes would have created,
+  at full size and at the same point on both sides. The archive identity
+  records `warmups: "none"`, so 1.0 and 1.1 archives are not loaded.
+  Models that need a warm-up start natively (any layer that runs a Marlin
+  kernel; Kimi K3's KV-balanced MLA). A SAVE whose breakable captures leave a buffer
+  behind names it and writes no archive.
+- **vLLM's own interface (experimental, integration API 1.3).** Foundry serves
+  the `--enable-cuda-graph-persistence` flag proposed in
+  [vllm-project/vllm#75101](https://github.com/vllm-project/vllm/pull/75101).
+  It restores FULL graphs only, and vLLM still profiles and warms up there, so
+  LOAD starts little faster than a native start for now.
+- **vLLM 0.36.** The plugin runs on stock vLLM 0.34.x and 0.36.x. On 0.36 the
+  Qwen3.5 and Qwen3.6 hybrid models no longer compile their prefill kernels at
+  the first request of every LOAD (FlashInfer 0.7.6 keeps them on disk).
+  NCCL all-gathers and reduce-scatters in breakable graphs run as eager steps,
+  which 0.36 needs for GLM-5.x and DeepSeek V3.2 at TP > 1.
 
 ## Breaking
+
+- **The `[experimental]` table in the vLLM config is retired.**
+  `skip_profile_run`, `skip_cudagraph_memory_profile`, `skip_capture_warmup`
+  and `skip_jit_warmup` are ignored with a warning; SAVE and LOAD always behave
+  as if all four were set.
 
 - **The vLLM V1-runner integration is removed.** `foundry.integration.vllm`
   (`install_hooks`, `CUDAGraphExtensionMode`, `get_graph_extension_mode`), its
@@ -21,7 +44,7 @@
   vLLM's V1 model runner through the foundry-org/vllm fork, whose shim imports
   `install_hooks`; upstream vLLM deleted the V1 runner
   ([vllm-project/vllm#63373](https://github.com/vllm-project/vllm/pull/63373)).
-  Stay on foundry-core 0.1.x with that fork (vLLM 0.21). The SGLang
+  Stay on foundry-core 0.1.0 with that fork (vLLM 0.21). The SGLang
   integration is unchanged.
 
 ## Previous Releases

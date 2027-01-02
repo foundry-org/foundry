@@ -17,6 +17,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from vllm.config import CUDAGraphMode
@@ -43,7 +44,7 @@ log = logging.getLogger("vllm.foundry.graph_ops")
 # (runtime_mode, batch_descriptor, piecewise or breakable segment index)
 @dataclass(frozen=True)
 class FullGraphKey:
-    """The archive key of a FULL graph: vLLM 0.34's ``BatchDescriptor`` fields
+    """The archive key of a FULL graph: vLLM's ``BatchDescriptor`` fields
     plus ``max_query_len``, which the V2 runner also keys FULL graphs by
     (``BatchExecutionDescriptor``). Breakable entries keep vLLM's
     ``BatchDescriptor`` (their key has no ``max_query_len``)."""
@@ -65,7 +66,7 @@ GraphIdentifier = tuple[CUDAGraphMode, "FullGraphKey | BatchDescriptor", "int | 
 
 def graph_identifier_of(desc: Any) -> FullGraphKey:
     """The archive key of a V2 runner capture descriptor
-    (``cudagraph_utils.BatchExecutionDescriptor``): every field vLLM 0.34 keys
+    (``cudagraph_utils.BatchExecutionDescriptor``): every field vLLM keys
     FULL graphs by except ``num_ubatches`` (DBO, refused before capture), so
     two captured graphs never share an archive name."""
     return FullGraphKey(
@@ -149,19 +150,13 @@ def capture_or_load_graph(
 
     if mode == CUDAGraphExtensionMode.SAVE:
         graph = FoundryCUDAGraph()
-        # torch's capture state is not visible for Foundry's driver-level
-        # capture, so mark it for the code that asks (is_capture_active).
-        rt.set_capture_active(True)
-        try:
-            # Foundry's fixed capture stream: LOAD rebuilds the templates on the
-            # same process-local stream.
-            with foundry_graph_ctx(graph, pool=graph_pool):
-                output = runnable()
-                # Join the offloader's copy stream inside the capture (a no-op
-                # without CPU offloading).
-                get_offloader().join_after_forward()
-        finally:
-            rt.set_capture_active(False)
+        # Foundry's fixed capture stream: LOAD rebuilds the templates on the
+        # same process-local stream.
+        with rt.capture_active(), foundry_graph_ctx(graph, pool=graph_pool):
+            output = runnable()
+            # Join the offloader's copy stream inside the capture (a no-op
+            # without CPU offloading).
+            get_offloader().join_after_forward()
         # The filename encodes everything LOAD needs; the JSON body is for
         # debugging only.
         filename = build_graph_filename(state.capture_index, runtime_mode, batch_descriptor, None)
@@ -261,6 +256,26 @@ def finish_graph_load(identifier: GraphIdentifier) -> tuple[Any, Any]:
 
 def save_graph_manifest(workspace_dir: str) -> None:
     foundry_pkg.save_graph_manifest(workspace_dir)
+
+
+def captured_nccl_reason(workspace_dir: str) -> str | None:
+    """Why this SAVE's archive could not be loaded: its graphs hold NCCL
+    kernels, or None.
+
+    A captured NCCL kernel reads work descriptors that only its capture fills,
+    so a restored graph would read unmapped memory. The guards on vLLM's
+    collectives cover the plugin route only; the saved graphs show a captured
+    kernel whichever code launched it.
+    """
+    count, first = 0, ""
+    for path in sorted(Path(workspace_dir).glob("graph_[0-9]*.json")):
+        found = re.search(rb"ncclDevKernel\w+", path.read_bytes())
+        if found:
+            count += 1
+            first = first or f"{found[0].decode()} in {path.name}"
+    if not count:
+        return None
+    return f"{count} CUDA graphs captured an NCCL kernel, which cannot be restored ({first})"
 
 
 def pack_fatbins(workspace_dir: str) -> None:

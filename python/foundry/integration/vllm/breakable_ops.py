@@ -65,7 +65,7 @@ def stats() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# NCCL all-reduce as an eager step
+# NCCL collectives as eager steps
 # ---------------------------------------------------------------------------
 
 
@@ -88,7 +88,28 @@ def nccl_all_reduce_into(inp: torch.Tensor, out: torch.Tensor, group_name: str) 
     _pynccl_communicator(group_name).all_reduce(inp, out_tensor=out)
 
 
+def nccl_all_gather_into(inp: torch.Tensor, out: torch.Tensor, group_name: str) -> None:
+    """NCCL all-gather of ``inp`` into ``out``: an eager step, as above."""
+    _pynccl_communicator(group_name).all_gather(out, inp)
+
+
+def nccl_reduce_scatter_into(inp: torch.Tensor, out: torch.Tensor, group_name: str) -> None:
+    """NCCL reduce-scatter (sum) of ``inp`` into ``out``: an eager step, as above."""
+    _pynccl_communicator(group_name).reduce_scatter(out, inp)
+
+
 _eager_nccl_all_reduce_into = bcg.eager_break_during_capture(nccl_all_reduce_into)
+_EAGER_GATHER_SCATTER = {
+    "all_gather": bcg.eager_break_during_capture(nccl_all_gather_into),
+    "reduce_scatter": bcg.eager_break_during_capture(nccl_reduce_scatter_into),
+}
+
+
+def _in_breakable_segment() -> bool:
+    return (
+        bcg.BreakableCUDAGraphCapture.current() is not None
+        and torch.cuda.is_current_stream_capturing()
+    )
 
 
 def eager_nccl_all_reduce(communicator: Any, in_tensor: torch.Tensor, out_tensor: Any) -> Any:
@@ -101,14 +122,23 @@ def eager_nccl_all_reduce(communicator: Any, in_tensor: torch.Tensor, out_tensor
     during the capture, so its address is fixed for the segments that read it.
     Returns None outside a breakable capture (the caller runs NCCL as usual).
     """
-    if bcg.BreakableCUDAGraphCapture.current() is None:
-        return None
-    if not torch.cuda.is_current_stream_capturing():
+    if not _in_breakable_segment():
         return None
     if out_tensor is None:
         out_tensor = torch.empty_like(in_tensor)
     _eager_nccl_all_reduce_into(in_tensor, out_tensor, communicator.group.group_name)
     return out_tensor
+
+
+def eager_nccl_gather_scatter(
+    collective: str, communicator: Any, in_tensor: torch.Tensor, out_tensor: torch.Tensor
+) -> bool:
+    """:func:`eager_nccl_all_reduce` for ``all_gather`` and ``reduce_scatter``,
+    whose callers always pass the output. False outside a breakable capture."""
+    if not _in_breakable_segment():
+        return False
+    _EAGER_GATHER_SCATTER[collective](in_tensor, out_tensor, communicator.group.group_name)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +305,80 @@ def _closure_parts(fn) -> tuple[Any, tuple, dict]:
     return cells["fn"], cells["weak_args"], cells["weak_kwargs"]
 
 
+# ---------------------------------------------------------------------------
+# SAVE: memory a capture leaves behind
+# ---------------------------------------------------------------------------
+
+# (descriptor, block address, bytes, owner) of every block a SAVE's breakable
+# captures left in torch's default pool.
+_leftovers: list[tuple[str, int, int, str]] = []
+
+
+def _default_pool_blocks() -> dict[int, int]:
+    """address -> bytes of the live blocks in torch's default pool."""
+    return {
+        block["address"]: block["size"]
+        for segment in torch.cuda.memory_snapshot()
+        if tuple(segment.get("segment_pool_id", (0, 0))) == (0, 0)
+        for block in segment["blocks"]
+        if block["state"] == "active_allocated"
+    }
+
+
+def _buffer_owner(address: int) -> str:
+    """Which cache of FlashInfer or vLLM's workspace manager holds the block at
+    ``address`` (for the log only)."""
+    held: list[tuple[str, Any]] = []
+    try:
+        from flashinfer import utils
+
+        for cache in (utils._cache_buf, getattr(utils, "_stream_cache_buf", {})):
+            held += [(f"FlashInfer {key[0]}", buf) for key, buf in cache.items()]
+    except (ImportError, AttributeError):
+        pass
+    try:
+        from vllm.v1.worker.workspace import current_workspace_manager
+
+        for slot in current_workspace_manager()._persistent_resources:
+            held += [(f"workspace {key!r}", value) for key, value in slot.items()]
+    except (ImportError, AttributeError, AssertionError):
+        pass
+    for name, value in held:
+        if isinstance(value, torch.Tensor) and value.untyped_storage().data_ptr() == address:
+            return name
+    return "unknown owner"
+
+
+def _record_leftovers(descriptor: str, before: dict[int, int]) -> None:
+    """After one breakable capture on SAVE: what its body left allocated in the
+    default pool. LOAD restores the entry without running that body, so it
+    never makes these blocks: its memory layout would leave SAVE's, or a graph
+    would read memory nothing filled. What the caller allocated (the entry's
+    inputs) is in ``before``."""
+    for address, size in _default_pool_blocks().items():
+        if before.get(address) != size:
+            owner = _buffer_owner(address)
+            _leftovers.append((descriptor, address, size, owner))
+            log.warning(
+                "[foundry] breakable SAVE %s left %d bytes at %#x in torch's default pool (%s); "
+                "LOAD would not create them",
+                descriptor,
+                size,
+                address,
+                owner,
+            )
+
+
+def leftover_reason() -> str | None:
+    """Why this SAVE's archive could not be loaded: the first buffers its
+    breakable captures left behind, or None."""
+    if not _leftovers:
+        return None
+    shown = ", ".join(f"{owner} ({size} bytes, {desc})" for desc, _, size, owner in _leftovers[:4])
+    more = f" and {len(_leftovers) - 4} more" if len(_leftovers) > 4 else ""
+    return f"a buffer was created on first use inside a breakable capture: {shown}{more}"
+
+
 def model_root(wrapper) -> torch.nn.Module:
     root = wrapper.unwrap() if hasattr(wrapper, "unwrap") else wrapper.runnable
     while not isinstance(root, torch.nn.Module) and hasattr(root, "__self__"):
@@ -361,11 +465,10 @@ def _save(key, capture_fn, pool, model, input_addresses):
     ws = require_workspace_dir()
     module_names = {id(m): n for n, m in model.named_modules()}
     capture = _SaveCapture(pool, key, ws, module_names, rt.get_state())
-    rt.set_capture_active(True)
-    try:
+    before = _default_pool_blocks()
+    with rt.capture_active():
         output = capture_fn(capture)
-    finally:
-        rt.set_capture_active(False)
+    _record_leftovers(_desc_key(key), before)
     spec = _Spec({}, capture._region)
     out_spec = spec.walk(output)
     meta = dict(

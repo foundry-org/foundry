@@ -13,9 +13,6 @@ virtual-address region and the archive directory. Every key is optional::
     scratch_space_size = "2GB"
     # hook_library_path = "/abs/path/libcuda_hook.so"   # default: next to foundry.ops
 
-    [experimental]  # off by default
-    skip_jit_warmup = false
-
 The configuration is loaded once per process into a module-level singleton.
 Nothing here imports vLLM or touches the GPU.
 """
@@ -57,34 +54,19 @@ class CUDAGraphExtensionMode(str, enum.Enum):
     LOAD = "load"
 
 
-# Switches of earlier revisions that the memory plan replaced: accepted with a
-# warning and ignored, so an existing TOML keeps working.
+# Switches of earlier revisions, now always on: SAVE and LOAD run no profiling
+# pass (the memory plan sizes memory) and no warm-up (hooks.capture_warmup).
+# Accepted with a warning and ignored, so an existing TOML keeps working.
 RETIRED_SWITCHES = {
-    "experimental": frozenset({"skip_profile_run", "skip_cudagraph_memory_profile"}),
+    "experimental": frozenset(
+        {
+            "skip_profile_run",
+            "skip_cudagraph_memory_profile",
+            "skip_capture_warmup",
+            "skip_jit_warmup",
+        }
+    ),
 }
-
-
-@dataclass
-class ExperimentalConfig:
-    """Lean SAVE/LOAD switches. EXPERIMENTAL: off by default and kept for a
-    follow-up; see docs/vllm/overview.md for what was validated.
-
-    Each switch changes the allocation sequence, so it must have the same value
-    on SAVE and LOAD (the archive identity records them):
-
-    - ``skip_capture_warmup``: skip the eager warmup forward before each capture;
-    - ``skip_jit_warmup``: skip the runner's ``warmup_kernels`` pass.
-
-    vLLM's memory profiling (the profile run and the graph-memory estimate)
-    needs no switch: with a memory plan SAVE and LOAD skip it alike
-    (``MEMORY_PLAN``).
-    """
-
-    skip_capture_warmup: bool = False
-    skip_jit_warmup: bool = False
-
-    def enabled(self) -> list[str]:
-        return [f.name for f in fields(self) if getattr(self, f.name)]
 
 
 @dataclass
@@ -98,10 +80,11 @@ class CUDAGraphExtensionConfig:
     workspace_root: str | None = None
     # Set per rank by runtime.setup_graph_extension: <workspace_root>/rank_<N>.
     workspace_dir: str | None = None
+    # Native vLLM can ask the worker to choose the mode once it knows the GPU.
+    auto_mode: bool = field(default=False, init=False)
     # Space reserved for NCCL's process-dependent allocations. After
     # skip_to_scratch_boundary(), allocations start at base_addr + this size.
     scratch_space_size: str = "2GB"
-    experimental: ExperimentalConfig = field(default_factory=ExperimentalConfig)
 
     @classmethod
     def from_toml(cls, path: str | Path, mode: str | None = None) -> CUDAGraphExtensionConfig:
@@ -116,28 +99,26 @@ class CUDAGraphExtensionConfig:
         """Build from parsed TOML keys; ``mode``, when given, replaces the
         TOML's. Unknown keys are an error: a misspelt switch must not silently
         change what SAVE and LOAD do."""
-        known = {f.name for f in fields(cls)} - {"workspace_dir"}
+        settable = {f.name for f in fields(cls) if f.init} - {"workspace_dir"}
+        known = settable | set(RETIRED_SWITCHES)
         unknown = set(data) - known
         if unknown:
             raise ValueError(f"[foundry] unknown keys in {source}: {sorted(unknown)}")
-        tables = {}
-        for name, table_cls in (("experimental", ExperimentalConfig),):
+        for name, retired in RETIRED_SWITCHES.items():
             table = dict(data.get(name, {}))
-            for key in sorted(RETIRED_SWITCHES.get(name, ()) & set(table)):
-                del table[key]
-                logger.warning(
-                    "[foundry] [%s] %s in %s is no longer used: SAVE and LOAD size "
-                    "memory from the memory plan and run no profiling pass",
-                    name,
-                    key,
-                    source,
-                )
-            unknown = set(table) - {f.name for f in fields(table_cls)}
+            unknown = set(table) - retired
             if unknown:
                 raise ValueError(
                     f"[foundry] unknown keys in [{name}] of {source}: {sorted(unknown)}"
                 )
-            tables[name] = table_cls(**{k: bool(v) for k, v in table.items()})
+            for key in sorted(table):
+                logger.warning(
+                    "[foundry] [%s] %s in %s is no longer used: SAVE and LOAD run no "
+                    "profiling pass and no warm-up",
+                    name,
+                    key,
+                    source,
+                )
         base_addr = data.get("base_addr", cls.base_addr)
         workspace_root = data.get("workspace_root")
         if workspace_root is not None and source != "<defaults>":
@@ -153,7 +134,6 @@ class CUDAGraphExtensionConfig:
             region_size=data.get("region_size", cls.region_size),
             workspace_root=workspace_root,
             scratch_space_size=data.get("scratch_space_size", cls.scratch_space_size),
-            **tables,
         )
 
 
@@ -173,10 +153,16 @@ def detect_hook_library_path() -> str | None:
 _config: CUDAGraphExtensionConfig | None = None
 
 
-def load_graph_extension_config(path: str, mode: str | None = None) -> CUDAGraphExtensionConfig:
-    """Load the TOML at ``path`` into this process's configuration."""
+def load_graph_extension_config(
+    path: str | None, mode: str | None = None
+) -> CUDAGraphExtensionConfig:
+    """Load the TOML at ``path`` (None: the defaults) into this process's
+    configuration."""
     global _config
-    _config = CUDAGraphExtensionConfig.from_toml(path, mode=mode)
+    if path is None:
+        _config = CUDAGraphExtensionConfig.from_mapping({}, mode=mode)
+    else:
+        _config = CUDAGraphExtensionConfig.from_toml(path, mode=mode)
     return _config
 
 
@@ -399,6 +385,7 @@ def memory_plan(
     graph_estimate: int,
     workspace_bytes: list[int] | tuple[int, ...] = (),
     kv_cache_bytes: int | None = None,
+    buffers: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """What a recording start keeps of vLLM's profiling: the KV cache budget
     it measured, the transient peak above the memory allocated before the KV
@@ -408,7 +395,9 @@ def memory_plan(
     identity it was measured for. ``kv_cache_bytes``: what vLLM allocates for
     the KV cache when it is less than the budget (``--num-gpu-blocks-override``
     caps the block count; vLLM 0.34's budget on the GMS read-only path also
-    leaves out the mapped weights)."""
+    leaves out the mapped weights). ``buffers``: name and size of each buffer
+    made at the profile run's start (``prepare.ENTRIES``). They are part of
+    ``peak_activation``; the list is for the reader, nothing is sized from it."""
     return {
         "schema": MEMORY_PLAN_SCHEMA,
         "identity": identity,
@@ -417,6 +406,7 @@ def memory_plan(
         "graph_estimate": int(graph_estimate),
         "workspace_bytes": [int(b) for b in workspace_bytes],
         "kv_cache_bytes": int(kv_budget if kv_cache_bytes is None else kv_cache_bytes),
+        "buffers": dict(buffers or {}),
     }
 
 

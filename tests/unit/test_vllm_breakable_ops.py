@@ -4,7 +4,7 @@
 encoding of breakable_ops and the pynccl collective routing.
 
 CPU only (needs torch, not a GPU). Without vLLM installed, minimal stand-ins
-for the few vLLM names breakable_ops imports are used; with vLLM 0.34 the real
+for the few vLLM names breakable_ops imports are used; with vLLM the real
 ones. GPU parity is covered by the SAVE/LOAD runs in docs/vllm/overview.md.
 
     pytest tests/unit/test_vllm_breakable_ops.py -v
@@ -282,7 +282,7 @@ def test_nccl_outside_a_capture_is_vllms_call(monkeypatch):
 
 
 @pytest.mark.parametrize("collective", ["all_gather", "reduce_scatter"])
-def test_nccl_gather_scatter_guard(monkeypatch, collective):
+def test_nccl_gather_scatter_routing(monkeypatch, collective, bops):
     from foundry.integration.vllm import hooks, patches, support
 
     calls = []
@@ -308,9 +308,22 @@ def test_nccl_gather_scatter_guard(monkeypatch, collective):
     rt = SimpleNamespace(is_capture_active=lambda: True)
     monkeypatch.setattr(sys.modules["foundry.integration.vllm"], "runtime", rt, raising=False)
 
-    # Both FULL graphs and breakable segments capture on the current stream.
+    # Inside a FULL graph (no breakable capture) it raises.
     with pytest.raises(RuntimeError, match=f"NCCL {collective}"):
         call("out", "in")
+    assert not calls
+
+    # Inside a breakable segment it runs as an eager step on (input, output,
+    # group), unless op= or stream= is not the default.
+    steps = []
+    comm.group = SimpleNamespace(group_name="tp")
+    with monkeypatch.context() as m:
+        m.setattr(bops.bcg.BreakableCUDAGraphCapture, "current", staticmethod(lambda: object()))
+        m.setitem(bops._EAGER_GATHER_SCATTER, collective, lambda *a: steps.append(a))
+        call("out", "in")
+        with pytest.raises(RuntimeError, match=f"NCCL {collective}"):
+            call("out", "in", stream="s")
+    assert steps == [("in", "out", "tp")]
     assert not calls
 
     # A disabled communicator returns immediately in vLLM.
@@ -331,3 +344,73 @@ def test_nccl_gather_scatter_guard(monkeypatch, collective):
         (collective, "out", "in", "eager"),
         (collective, "out", "in", "native"),
     ]
+
+
+def test_gather_scatter_steps_call_the_groups_communicator(monkeypatch, bops):
+    # LOAD calls these by name with (input, output, group); pynccl takes the
+    # output first.
+    calls = []
+    comm = SimpleNamespace(
+        all_gather=lambda out, inp: calls.append(("all_gather", out, inp)),
+        reduce_scatter=lambda out, inp: calls.append(("reduce_scatter", out, inp)),
+    )
+    monkeypatch.setattr(bops, "_pynccl_communicator", {"tp": comm}.__getitem__)
+    bops.nccl_all_gather_into("in", "out", "tp")
+    bops.nccl_reduce_scatter_into("in", "out", "tp")
+    assert calls == [("all_gather", "out", "in"), ("reduce_scatter", "out", "in")]
+
+
+# ---------------------------------------------------------------------------
+# SAVE reports what a capture leaves in the default pool
+# ---------------------------------------------------------------------------
+
+
+def _segment(*blocks, pool=(0, 0)):
+    return dict(
+        segment_pool_id=pool, blocks=[dict(address=a, size=n, state=s) for a, n, s in blocks]
+    )
+
+
+def test_a_buffer_left_by_a_breakable_capture_is_reported(bops, monkeypatch, caplog):
+    live, free = "active_allocated", "inactive"
+    inputs = _segment((0x1000, 512, live), (0x2000, 512, free))
+    snapshots = [
+        [inputs],
+        # The capture's own graph pool, freed scratch and the inputs are no leftovers.
+        [inputs, _segment((0x9000, 4096, live), pool=(0, 7)), _segment((0x5000, 64, free))],
+        [inputs],
+        [_segment((0x1000, 512, live), (0x2000, 16896, live))],
+    ]
+    monkeypatch.setattr(bops.torch.cuda, "memory_snapshot", lambda: snapshots.pop(0))
+    monkeypatch.setattr(bops, "_buffer_owner", lambda address: "FlashInfer gdn_prefill_tensormaps")
+    monkeypatch.setattr(bops, "_leftovers", [])
+
+    bops._record_leftovers("t64", bops._default_pool_blocks())
+    assert bops.leftover_reason() is None
+
+    bops._record_leftovers("t32", bops._default_pool_blocks())
+    reason = bops.leftover_reason()
+    assert "gdn_prefill_tensormaps (16896 bytes, t32)" in reason
+    assert "16896 bytes at 0x2000" in caplog.text
+
+
+def test_leftover_reason_lists_the_first_few(bops, monkeypatch):
+    left = [(f"t{i}", i, 64, "unknown owner") for i in range(6)]
+    monkeypatch.setattr(bops, "_leftovers", left)
+    reason = bops.leftover_reason()
+    assert "t3" in reason and "t4" not in reason and reason.endswith("and 2 more")
+
+
+def test_buffer_owner_names_flashinfers_cache(bops, monkeypatch):
+    buf = torch.empty(64, dtype=torch.uint8)
+    utils = types.ModuleType("flashinfer.utils")
+    utils._cache_buf = {("gdn_cp_sm90_t", "cuda:0"): buf}
+    per_stream = torch.empty(64, dtype=torch.uint8)
+    utils._stream_cache_buf = {("topk", "cuda:0", 7): per_stream}
+    package = types.ModuleType("flashinfer")
+    package.utils = utils
+    monkeypatch.setitem(sys.modules, "flashinfer", package)
+    monkeypatch.setitem(sys.modules, "flashinfer.utils", utils)
+    assert bops._buffer_owner(buf.data_ptr()) == "FlashInfer gdn_cp_sm90_t"
+    assert bops._buffer_owner(per_stream.data_ptr()) == "FlashInfer topk"
+    assert bops._buffer_owner(1) == "unknown owner"

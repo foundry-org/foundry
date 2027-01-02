@@ -2,14 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the Foundry project
 """Interim monkeypatches: stand-ins for vLLM hooks that do not exist yet.
 
-Each ``patch_*`` function below wraps one vLLM 0.34.0 function so that it calls
+Each ``patch_*`` function below wraps one vLLM function so that it calls
 the matching :mod:`.api` function, and names the vLLM hook meant to replace it
 ("Replaced by"). A patch whose wrapped function sees Foundry inactive (mode
 none, e.g. after a fallback) calls the original unchanged.
 
 :func:`install` runs only after ``support.source_unsupported_reason`` found
-every patched or relied-on function unchanged from vLLM 0.34.0
-(``support.PATCHED_SOURCES``); see :mod:`.plugin`.
+every patched or relied-on function unchanged from a vLLM release the patches
+cover (``support.PINNED_VLLM_VERSIONS``); see :mod:`.plugin`.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ def patch_engine_core_spawn() -> None:
     """Replaced by: seam a4, ``api.configure_subprocess`` around vLLM's
     ``Process.start()`` of each engine core.
 
-    API server only. vLLM 0.34 starts the engine core inside
+    API server only. vLLM starts the engine core inside
     ``numa_utils.configure_subprocess(..., process_kind="EngineCore")``
     (``CoreEngineProcManager.__init__``, called through the module attribute);
     the wrapper adds :func:`api.configure_subprocess` inside it, so the engine
@@ -142,8 +142,8 @@ def patch_kernel_warmup() -> None:
 def patch_jit_warmup() -> None:
     """Replaced by: config pin ``kernel_config.enable_jit_warmup=False`` (seam L1).
 
-    EXPERIMENTAL (lean): skips the runner's ``warmup_kernels`` pass, about six
-    eager forwards before capture."""
+    Skips the runner's ``warmup_kernels`` pass (about six eager forwards before
+    capture) on SAVE and LOAD alike (``hooks.WARMUPS``)."""
     import vllm.v1.worker.gpu_worker as gpu_worker
 
     from foundry.integration.vllm import hooks
@@ -153,7 +153,6 @@ def patch_jit_warmup() -> None:
     @functools.wraps(orig)
     def patched(*args, **kwargs):
         if hooks.skip_warmup("jit"):
-            log.info("[foundry] lean: skipped warmup_kernels")
             return None
         return orig(*args, **kwargs)
 
@@ -337,9 +336,10 @@ def patch_capture_model() -> None:
             metadata_builders=builders,
             profile_only=profile_only,
             model_state=self.model_state,
+            graph_manager=self.cudagraph_manager,
         ):
             result = orig(self, profile_only=profile_only)
-            # vLLM 0.34 locks its workspace at the end of capture_model.
+            # vLLM locks its workspace at the end of capture_model.
             if not api.lock_workspace_after_capture():
                 unlock_workspace()
         if not profile_only:
@@ -352,7 +352,7 @@ def patch_capture_model() -> None:
 def patch_full_capture() -> None:
     """Replaced by: seams b1-b3, ``capture_warmup`` / ``capture_one``
     called from ``CudaGraphManager.capture`` (``capture_hook`` installs an
-    interim copy of vLLM 0.34.0's loop with that call when vLLM has none)."""
+    interim copy of vLLM's loop with that call when vLLM has none)."""
     from vllm.v1.worker.gpu import cudagraph_utils
 
     from foundry.integration.vllm import capture_hook
@@ -366,7 +366,7 @@ def patch_breakable_capture() -> None:
     ``BreakableCUDAGraphWrapper._capture`` (a per-segment graph factory, eager
     steps recorded as values) calling ``capture_one_breakable``.
 
-    The capture body below is vLLM 0.34.0's, with NCCL's graph allocator bound
+    The capture body below is vLLM's (the same in 0.34 and 0.36), with NCCL's graph allocator bound
     explicitly (Foundry captures at the driver layer). The archive keys
     segments by ``BatchDescriptor`` in the global pool, so ``key_fn``-keyed
     entries (multi-module MTP) and the cuMem pool (sleep mode) cannot be
@@ -464,25 +464,38 @@ def patch_breakable_nccl_all_reduce() -> None:
 
 
 def patch_nccl_gather_scatter() -> None:
-    """Guard FULL graphs and breakable segments until Foundry can restore NCCL.
+    """Replaced by: seam d4, as :func:`patch_breakable_nccl_all_reduce`.
 
-    Unlike all-reduce, neither collective has an eager step in EAGER_OPS.
-    """
+    Wraps ``PyNcclCommunicator.all_gather`` and ``.reduce_scatter``: an eager
+    step inside a breakable capture, an error inside a FULL graph, vLLM's call
+    everywhere else (``hooks.eager_gather_scatter``)."""
+    import inspect
+
     from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 
     from foundry.integration.vllm import hooks
 
-    def guard(orig):
+    def wrap(orig):
+        signature = inspect.signature(orig)
+
         @functools.wraps(orig)
-        def patched(self, *args, **kwargs):
-            if not self.disabled:
-                hooks.reject_captured_nccl(orig.__name__)
-            return orig(self, *args, **kwargs)
+        def patched(self, output_tensor, input_tensor, *args, **kwargs):
+            if not self.disabled and hooks.eager_gather_scatter(
+                orig.__name__,
+                self,
+                input_tensor,
+                output_tensor,
+                eager_ok=defaults_only(
+                    signature, (self, output_tensor, input_tensor, *args), kwargs
+                ),
+            ):
+                return None
+            return orig(self, output_tensor, input_tensor, *args, **kwargs)
 
         return patched
 
-    PyNcclCommunicator.all_gather = guard(PyNcclCommunicator.all_gather)
-    PyNcclCommunicator.reduce_scatter = guard(PyNcclCommunicator.reduce_scatter)
+    PyNcclCommunicator.all_gather = wrap(PyNcclCommunicator.all_gather)
+    PyNcclCommunicator.reduce_scatter = wrap(PyNcclCommunicator.reduce_scatter)
 
 
 def defaults_only(signature, args, kwargs, names=("op", "stream")) -> bool:
