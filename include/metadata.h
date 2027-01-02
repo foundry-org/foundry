@@ -10,6 +10,7 @@ namespace foundry {
 struct __attribute__((visibility("default"))) KernelNodeMetadata {
   struct KernelNodeAttrs {
     bool attr_query_available = false;
+    int sharedMemoryMode = 0;
 
     bool has_cluster_dim = false;
     unsigned int clusterDimX = 0;

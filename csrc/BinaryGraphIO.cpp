@@ -165,6 +165,12 @@ void CUDAGraph::save_binary(const std::string& bin_path, const boost::json::obje
       k.gridDimY = p.at("gridDimY").to_number<uint32_t>();
       k.gridDimZ = p.at("gridDimZ").to_number<uint32_t>();
       k.sharedMemBytes = p.at("sharedMemBytes").to_number<uint32_t>();
+      const auto modes = saved_smem_modes(p);
+      if (modes.function || modes.launch) {
+        k.ext_flags |= bf::KNX_SHARED_MEMORY_MODES;
+        k.shared_memory_mode = static_cast<uint8_t>(modes.function);
+        k.kna_sharedMemoryMode = static_cast<uint8_t>(modes.launch);
+      }
 
       std::string fn(p.at("function_name").as_string());
       k.function_name_offset = intern_string(fn);
@@ -529,6 +535,8 @@ boost::json::value read_and_parse_binary_graph(const std::string& bin_path) {
     }
     if (k.kna_flags & bf::KNA_SHARED_MEM_CARVEOUT)
       kna["preferredSharedMemCarveout"] = k.kna_preferredSharedMemCarveout;
+    if (int mode = saved_smem_modes(k).launch)
+      kna["sharedMemoryMode"] = mode;
     if (k.ext_flags & bf::KNX_PROGRAMMATIC_STREAM_SERIALIZATION)
       kna["programmaticStreamSerialization"] = (int)k.ext_programmatic_stream_serialization;
     if (k.ext_flags & bf::KNX_DEVICE_UPDATABLE)
@@ -564,6 +572,8 @@ boost::json::value read_and_parse_binary_graph(const std::string& bin_path) {
 
         // func_attrs
         json::object func_attrs;
+        if (int mode = saved_smem_modes(k).function)
+          func_attrs["shared_memory_mode"] = mode;
         func_attrs["max_dynamic_shared_size_bytes"] = k.max_dynamic_shared_size_bytes;
         func_attrs["preferred_shared_memory_carveout"] = k.preferred_shared_memory_carveout;
         func_attrs["cluster_scheduling_policy_preference"] = k.cluster_scheduling_policy_preference;

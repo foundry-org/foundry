@@ -361,6 +361,7 @@ GraphLoadResult CUDAGraph::build_graph_from_parsed(ParsedGraphData&& parsed, CUc
       node_params.gridDimY = params.at("gridDimY").to_number<unsigned int>();
       node_params.gridDimZ = params.at("gridDimZ").to_number<unsigned int>();
       node_params.sharedMemBytes = params.at("sharedMemBytes").to_number<unsigned int>();
+      const auto smem_modes = saved_smem_modes(params);
       node_params.ctx = ctx;
 
       std::string function_name = params.at("function_name").as_string().c_str();
@@ -570,7 +571,7 @@ GraphLoadResult CUDAGraph::build_graph_from_parsed(ParsedGraphData&& parsed, CUc
       bt.json_ms += bt_ms(t_json);
       auto t_add = bt_clock::now();
       CUresult kernel_result =
-          add_restored_kernel_node(&cuNode, cuGraph, node_params, graph->capture_dev_,
+          add_restored_kernel_node(&cuNode, cuGraph, node_params, graph->capture_dev_, smem_modes,
                                    cluster_width, cluster_height, cluster_depth, "LOAD");
       bt.add_ms += bt_ms(t_add);
       t_nattr = bt_clock::now();
@@ -1063,6 +1064,7 @@ void CUDAGraph::prepare_on_demand_graph(ParsedGraphData& parsed, CUcontext ctx,
       u.kernel_params.gridDimY = params.at("gridDimY").to_number<unsigned int>();
       u.kernel_params.gridDimZ = params.at("gridDimZ").to_number<unsigned int>();
       u.kernel_params.sharedMemBytes = params.at("sharedMemBytes").to_number<unsigned int>();
+      u.smem_modes = saved_smem_modes(params);
       u.kernel_params.ctx = ctx;
 
       std::string function_name = params.at("function_name").as_string().c_str();
@@ -1431,6 +1433,7 @@ void CUDAGraph::prepare_on_demand_graph_binary(const BinaryGraphFile& bin_file,
         u.kernel_params.gridDimY = k.gridDimY;
         u.kernel_params.gridDimZ = k.gridDimZ;
         u.kernel_params.sharedMemBytes = k.sharedMemBytes;
+        u.smem_modes = saved_smem_modes(k);
         u.kernel_params.ctx = ctx;
 
         // Resolve function handle
@@ -1742,7 +1745,7 @@ void CUDAGraph::build_template_graph_binary(const BinaryGraphFile& bin_file, CUD
         // u.kernel_attrs: the node's cluster dims merged with the function's compiled ones.
         const auto& ka = u.kernel_attrs;
         CUresult r = add_restored_kernel_node(&cuNode, cuGraph, u.kernel_params, graph.capture_dev_,
-                                              ka.has_cluster_dim ? ka.clusterDimX : 0,
+                                              u.smem_modes, ka.has_cluster_dim ? ka.clusterDimX : 0,
                                               ka.has_cluster_dim ? ka.clusterDimY : 0,
                                               ka.has_cluster_dim ? ka.clusterDimZ : 0, "LOAD");
         if (r != CUDA_SUCCESS) {
@@ -1965,8 +1968,8 @@ std::string cugraph_path_for(const std::string& json_path) {
 
 // Kernel-only copy of one archive graph (non-kernel nodes -> empty nodes, same edges),
 // built from its .cugraph. Returns nullptr (after a warning) if a node cannot be added.
-// Node attributes are not copied: with them the Phase 2 instantiates were no faster and the
-// prewarm build took ~0.5 s longer (Qwen3-30B ep4, 128 graphs).
+// Only the shared memory mode is needed to restore the size. Copying the other node
+// attributes did not speed up Phase 2 and made prewarm ~0.5 s longer (Qwen3-30B ep4, 128 graphs).
 CUgraph build_prewarm_graph(const BinaryGraphFile& b, CUcontext ctx, CUdevice dev,
                             size_t* num_nodes) {
   namespace bf = binary_format;
@@ -2017,11 +2020,11 @@ CUgraph build_prewarm_graph(const BinaryGraphFile& b, CUcontext ctx, CUdevice de
           ptrs[j] = const_cast<uint8_t*>(pd + pe[j].data_offset);
         p.kernelParams = ptrs.data();
       }
-      // No node attributes here, so only a compiled cluster (func_attrs) reaches the driver.
+      // Prewarm needs only the function's compiled cluster dimensions.
       auto dim = [](int32_t v) { return v > 0 ? static_cast<unsigned>(v) : 0u; };
-      r = add_restored_kernel_node(&n, g, p, dev, dim(k.required_cluster_width),
-                                   dim(k.required_cluster_height), dim(k.required_cluster_depth),
-                                   "PREWARM");
+      r = add_restored_kernel_node(&n, g, p, dev, saved_smem_modes(k),
+                                   dim(k.required_cluster_width), dim(k.required_cluster_height),
+                                   dim(k.required_cluster_depth), "PREWARM");
     } else {
       r = cuGraphAddEmptyNode(&n, g, nullptr, 0);
     }

@@ -147,7 +147,7 @@ struct BinKernelNode {
   uint8_t kna_memSyncDomainMapDefault;
   uint8_t kna_memSyncDomainMapRemote;
   uint8_t kna_attrQueryAvailable;
-  uint8_t _kna_pad;
+  uint8_t kna_sharedMemoryMode;  // launch override
   uint32_t kna_preferredSharedMemCarveout;
   // Param references
   uint32_t param_index_offset;  // byte offset into KERNEL_PARAM_INDEX section
@@ -159,12 +159,13 @@ struct BinKernelNode {
   uint8_t ext_flags;  // KernelNodeExtFlags bitmask
   uint8_t ext_programmatic_stream_serialization;
   uint8_t ext_device_updatable;
-  uint8_t _ext_pad;
+  uint8_t shared_memory_mode;  // function attribute
 };
 
 enum KernelNodeExtFlags : uint8_t {
   KNX_PROGRAMMATIC_STREAM_SERIALIZATION = 1 << 0,
   KNX_DEVICE_UPDATABLE = 1 << 1,
+  KNX_SHARED_MEMORY_MODES = 1 << 2,  // both mode bytes were padding in older archives
 };
 
 struct BinMemsetNode {
