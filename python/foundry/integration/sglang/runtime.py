@@ -247,7 +247,6 @@ def allocation_region_suspended():
     cge.stop_allocation_region()
     try:
         yield
-        gc.collect()
         torch.cuda.empty_cache()
     finally:
         cge.resume_allocation_region()
@@ -265,8 +264,9 @@ def hold_cyclic_gc() -> None:
     allocation (the draft's RoPE cache) takes the freed block on some runs and
     another one on others, and LOAD's buffers miss the addresses SAVE's graphs
     hold. With the collector off, cycles are freed only by the explicit
-    collections both modes run at the same points (memory-pool resolution,
-    layout start)."""
+    collection both modes run at the same point (memory-pool resolution:
+    SGLang's profile on SAVE, its replay on LOAD); what becomes garbage after
+    it is left to the collector, released at the layout start."""
     global _gc_held
     if gc.isenabled():
         gc.disable()
@@ -333,12 +333,13 @@ def mark_layout_start() -> None:
     memory) or allocated at the same offset on both sides (the per-shape eager
     work of the capture loop); the pre-capture bootstraps run before it on both modes,
     so LOAD's cursor equals the recorded start (a difference is a divergence
-    and is logged as a warning by preallocate_for_load_mode)."""
+    and is logged as a warning by preallocate_for_load_mode). No collection
+    here: cycles made since the memory-pool resolution go to the collector,
+    released below."""
     global _layout_start_offset
     cfg = get_config()
     if cfg is None or cfg.mode == CUDAGraphExtensionMode.NONE:
         return
-    gc.collect()
     torch.cuda.empty_cache()
     release_cyclic_gc()
     if cfg.mode != CUDAGraphExtensionMode.SAVE:
