@@ -198,8 +198,66 @@ CAPTURE_HOOK_SOURCES: dict[str, str] = {
     ),
 }
 
-# all2all backends whose buffers Foundry does not yet keep at fixed addresses.
-UNSUPPORTED_ALL2ALL = frozenset({"deepep_low_latency", "deepep_high_throughput", "nixl_ep"})
+_ALL2ALL = "vllm.distributed.device_communicators.all2all"
+
+# Expert-parallel features that Foundry supports only through an interim
+# patch (``patches``, ``patches.ep_patched``), with the sources each patch
+# wraps or relies on. Checked at ``config`` and only for an engine that uses
+# the feature, so a vLLM patch release that changed one of them refuses that
+# feature alone. vLLM's own interface has no seam for them yet (c5, L4): there
+# they stay refused.
+EP_SOURCES: dict[str, dict[str, str]] = {
+    # patches.patch_eplb_communicator (seam c5).
+    "eplb": {
+        "vllm.distributed.eplb.eplb_communicator:create_eplb_communicator": (
+            "1cdb9db5c8206319c4242431a01bb402f21c6ece99d776683b8bf11cb15f1ec6"
+        ),
+    },
+    # patches.patch_nixl_ep (seams c5 and L4).
+    "nixl_ep": {
+        f"{_ALL2ALL}:NixlEPAll2AllManager._init_buffer": (
+            "407ee927d08216d1251a4ab9945d9a1d53bed768382a5b990eb86a46751d33c7"
+        ),
+    },
+    # patches.patch_fi_one_sided (seams c5 and L4).
+    "flashinfer_nvlink_one_sided": {
+        f"{_ALL2ALL}:FlashInferNVLinkOneSidedManager.initialize": (
+            "6eb004e4c5f9f281140db52104e11b2dd99f6f6a8b0ffbf0905412d2a8818ee3"
+        ),
+    },
+    # patches.patch_deepep_low_latency (seam L4).
+    "deepep_low_latency": {
+        f"{_ALL2ALL}:DeepEPLLAll2AllManager._make_all2all_kwargs": (
+            "9f83c40762c6348719a08070d829598e69d8d929c73aa8448431b354ea3a7030"
+        ),
+    },
+}
+
+# all2all backends whose buffers an interim patch keeps where the archived
+# graphs expect them (``EP_SOURCES``): accepted with the patch, refused
+# without it (vLLM's own interface, a changed source).
+PATCHED_ALL2ALL = frozenset({"deepep_low_latency", "nixl_ep", "flashinfer_nvlink_one_sided"})
+# all2all backends whose captured kernels hold addresses in a window the
+# backend reserves at a fixed address given by an environment variable
+# (``patches.patch_nixl_ep``, ``patch_fi_one_sided``): refused without it, or
+# when it lies inside Foundry's region.
+FIXED_VA_ALL2ALL = {
+    "nixl_ep": "NIXL_EP_VA_BASE",
+    "flashinfer_nvlink_one_sided": "FI_MNNVL_VA_BASE",
+}
+# all2all backends that allocate through NVSHMEM: a LOAD binds NVSHMEM's
+# device state into the restored CUDA modules once the backend brought
+# NVSHMEM up (``hooks.after_load_model``).
+NVSHMEM_ALL2ALL = frozenset({"deepep_low_latency"})
+
+# all2all backends of an expert-parallel engine whose buffers Foundry keeps
+# where the captured dispatch / combine kernels expect them: allocated by
+# torch's caching allocator inside the region, at the same offsets on SAVE and
+# LOAD. Any other backend is refused: the others allocate through NVSHMEM,
+# NIXL / UCX, CUDA IPC or a driver reserve without an address hint
+# (DeepEP, NIXL EP, FlashInfer NVLink one-sided / two-sided, pplx, mori,
+# ...), at addresses that need a mechanism of their own.
+VALIDATED_ALL2ALL = frozenset({"allgather_reducescatter"})
 
 # Attention backends that need vLLM's warm-up forward: KIMI_K3_KV_BALANCED_MLA
 # raises when a decode shape first runs inside a capture.
@@ -396,17 +454,68 @@ def allocator_unsupported_reason(environ: Mapping[str, str]) -> str | None:
     return None
 
 
+def ep_feature_unsupported_reason(
+    feature: str, digest: Callable[[str], str] = source_digest
+) -> str | None:
+    """Why the expert-parallel ``feature`` (a key of ``EP_SOURCES``) cannot be
+    persisted in this process, or None: its interim patch must be installed
+    and the sources it covers unchanged."""
+    from foundry.integration.vllm import patches
+
+    if not patches.ep_patched(feature):
+        return (
+            f"Foundry's interim patch for {feature} is not installed (vLLM's own "
+            "--cuda-graph-persistence interface has no hook for it yet)"
+        )
+    changed = changed_sources(EP_SOURCES[feature], digest)
+    if changed:
+        return f"vLLM differs from the source Foundry's {feature} patch covers: {changed}"
+    return None
+
+
+def fixed_va_window_refusal(backend: str, environ: Mapping[str, str]) -> str | None:
+    """Why ``backend``'s fixed-VA window (``FIXED_VA_ALL2ALL``) is unusable, or
+    None (also for a backend without one)."""
+    var = FIXED_VA_ALL2ALL.get(backend)
+    if var is None:
+        return None
+    value = environ.get(var, "")
+    if not value:
+        return (
+            f"its buffers need a fixed-VA window outside Foundry's region: set {var} "
+            "(the same on SAVE and LOAD)"
+        )
+    try:
+        base = int(value, 0)
+    except ValueError:
+        return f"{var}={value!r} is not an address"
+    from foundry.integration.vllm.config import get_config
+
+    cfg = get_config()
+    if cfg is not None:
+        from foundry.allocation_region import parse_size
+
+        start, end = cfg.base_addr, cfg.base_addr + parse_size(cfg.region_size)
+        if start <= base < end:
+            return f"{var}={value} lies inside Foundry's region [{start:#x}, {end:#x})"
+    return None
+
+
 def config_unsupported_reason(
-    vllm_config: Any, environ: Mapping[str, str] = os.environ
+    vllm_config: Any,
+    environ: Mapping[str, str] = os.environ,
+    *,
+    digest: Callable[[str], str] = source_digest,
 ) -> tuple[str, bool] | None:
     """``(reason, quiet)`` when this engine configuration cannot be persisted,
     else None. ``quiet``: there is nothing to persist (no CUDA graphs).
+    ``digest``: source digests of ``EP_SOURCES`` (tests).
 
     The checks read the configuration fields by name, without defaults: a
     vLLM that renamed or dropped one is refused (a check that silently passed
     could persist what cannot be replayed)."""
     try:
-        return _config_unsupported_reason(vllm_config, environ)
+        return _config_unsupported_reason(vllm_config, environ, digest)
     except AttributeError as e:
         return (
             f"this vLLM's configuration lacks a field Foundry's checks read ({e}); "
@@ -415,10 +524,8 @@ def config_unsupported_reason(
 
 
 def _config_unsupported_reason(
-    vllm_config: Any, environ: Mapping[str, str] = os.environ
+    vllm_config: Any, environ: Mapping[str, str], digest: Callable[[str], str]
 ) -> tuple[str, bool] | None:
-    """``(reason, quiet)`` when this engine configuration cannot be persisted,
-    else None. ``quiet``: there is nothing to persist (no CUDA graphs)."""
     model = vllm_config.model_config
     parallel = vllm_config.parallel_config
     cache = vllm_config.cache_config
@@ -444,8 +551,13 @@ def _config_unsupported_reason(
     backend = parallel.distributed_executor_backend
     if backend not in (None, "mp", "uni"):
         return f"executor {backend!r} is not supported", False
-    if parallel.data_parallel_size > 1:
-        return "data parallelism is not supported yet", False
+    # Data parallelism needs no rule of its own. vLLM resets a dense model's DP
+    # replicas to data_parallel_size 1 (each is an engine of its own), so
+    # data_parallel_size > 1 is an expert-parallel (MoE) world: one engine
+    # across every DP rank (``config.engine_ranks``), whose ranks agree over
+    # vLLM's world group, which spans all DP ranks of the world
+    # (``init_distributed_environment``: world size = world_size_across_dp,
+    # except under elastic EP, refused below).
     if parallel.nnodes > 1:
         return "multi-node engines are not supported yet", False
     if parallel.pipeline_parallel_size > 1:
@@ -456,12 +568,29 @@ def _config_unsupported_reason(
     for name in ("prefill_context_parallel_size", "decode_context_parallel_size"):
         if getattr(parallel, name) > 1:
             return f"context parallelism ({name} > 1) is not supported yet", False
+    # Elastic EP rebuilds the EP world and its all-to-all buffers while the
+    # engine runs (captured graphs would point at the old ones), and vLLM's
+    # world group then no longer spans the DP ranks the agreement needs.
     if parallel.enable_elastic_ep:
         return "elastic expert parallelism is not supported yet", False
-    if parallel.all2all_backend in UNSUPPORTED_ALL2ALL:
-        return f"all2all backend {parallel.all2all_backend!r} is not supported yet", False
+    a2a = parallel.all2all_backend
+    if parallel.enable_expert_parallel and a2a is not None and a2a not in VALIDATED_ALL2ALL:
+        if a2a not in PATCHED_ALL2ALL:
+            return (
+                f"all2all backend {a2a!r} is not supported yet (supported: "
+                f"{', '.join(sorted(VALIDATED_ALL2ALL | PATCHED_ALL2ALL))})"
+            ), False
+        reason = ep_feature_unsupported_reason(a2a, digest) or fixed_va_window_refusal(a2a, environ)
+        if reason is not None:
+            return f"all2all backend {a2a!r}: {reason}", False
     if parallel.enable_eplb:
-        return "EPLB is not supported yet", False
+        # EPLB's expert maps and load counters are tensors the model allocates
+        # in the region; a rebalance rewrites expert weights and maps in place
+        # (same addresses). Only its communicator allocates at process-dependent
+        # points: built outside the region (patches.patch_eplb_communicator).
+        reason = ep_feature_unsupported_reason("eplb", digest)
+        if reason is not None:
+            return f"EPLB: {reason}", False
     if parallel.enable_dbo or parallel.ubatch_size > 1:
         return (
             "microbatched (DBO / ubatch) CUDA graphs are not persisted yet: drop "
@@ -495,6 +624,7 @@ def _config_unsupported_reason(
     # startup and transfers outside graph replay. Layerwise connectors may
     # require Python synchronization that FULL replay would skip.
     if transfer is not None and (
+        # Only vLLM's own interface has this field (not 0.34.0's plugin route).
         not getattr(compilation, "cuda_graph_persistence", None)
         or transfer.kv_connector != "NixlConnector"
         or transfer.kv_connector_module_path is not None

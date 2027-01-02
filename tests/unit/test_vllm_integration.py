@@ -300,6 +300,7 @@ API_FUNCTIONS = (
     "before_load_model",
     "after_load_model",
     "declare_external_weights",
+    "uncaptured_allocations",
     "replay_kv_budget",
     "record_kv_budget",
     "prepare_profile_run",
@@ -493,6 +494,7 @@ def _vllm_config(**changes):
             data_parallel_size=1,
             nnodes=1,
             all2all_backend="allgather_reducescatter",
+            enable_expert_parallel=True,
             enable_eplb=False,
             world_size=2,
             rank=0,
@@ -591,14 +593,33 @@ def test_a_config_field_this_vllm_lacks_is_a_refusal(section, field):
     assert field in reason and quiet is False
 
 
+def test_a_kv_transfer_on_vllm_0_34_gets_its_own_reason():
+    """vLLM 0.34.0 has no compilation_config.cuda_graph_persistence (only vLLM's own
+    interface does): a KV transfer there is refused for what it is, not for a missing field."""
+    transfer = SimpleNamespace(
+        kv_connector="NixlConnector",
+        kv_connector_module_path=None,
+        kv_role="kv_producer",
+        kv_buffer_device="cuda",
+        kv_connector_extra_config={},
+    )
+    vllm_config = _vllm_config()
+    vllm_config.kv_transfer_config = transfer
+    reason, quiet = support.config_unsupported_reason(vllm_config, environ={})
+    assert "KV transfer requires native persistence" in reason and quiet is False
+
+
 @pytest.mark.parametrize(
     "change, fragment, quiet",
     [
         ({"model_config__enforce_eager": True}, "enforce_eager", True),
         ({"compilation_config__mode": 3}, "torch.compile", False),
         ({"cache_config__enable_extensible_kv_cache": True}, "extensible KV", False),
-        ({"parallel_config__data_parallel_size": 2}, "data parallelism", False),
         ({"parallel_config__all2all_backend": "deepep_low_latency"}, "all2all", False),
+        ({"parallel_config__all2all_backend": "deepep_high_throughput"}, "all2all", False),
+        ({"parallel_config__all2all_backend": "flashinfer_nvlink_one_sided"}, "all2all", False),
+        ({"parallel_config__all2all_backend": "deepep_v2"}, "all2all", False),
+        ({"parallel_config__all2all_backend": "mori"}, "all2all", False),
         ({"parallel_config__enable_eplb": True}, "EPLB", False),
         ({"parallel_config__distributed_executor_backend": "ray"}, "executor", False),
         ({"parallel_config__enable_dbo": True}, "DBO", False),
@@ -636,6 +657,40 @@ def test_allocator_settings_foundry_cannot_capture_with_are_refused(environ, fra
     assert fragment in reason and quiet is False
     fine = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False,backend:native"}
     assert support.config_unsupported_reason(_vllm_config(), environ=fine) is None
+
+
+def test_data_parallel_expert_parallel_world_is_accepted():
+    dp = _vllm_config(parallel_config__data_parallel_size=8, parallel_config__world_size=1)
+    assert support.config_unsupported_reason(dp, environ={}) is None
+
+
+def test_all2all_backend_is_irrelevant_without_expert_parallelism():
+    dense = _vllm_config(
+        parallel_config__all2all_backend="flashinfer_nvlink_one_sided",
+        parallel_config__enable_expert_parallel=False,
+    )
+    assert support.config_unsupported_reason(dense, environ={}) is None
+
+
+def test_multi_node_engine_is_still_refused():
+    reason, quiet = support.config_unsupported_reason(
+        _vllm_config(parallel_config__nnodes=2), environ={}
+    )
+    assert "multi-node" in reason and quiet is False
+
+
+@pytest.mark.parametrize(
+    "dp, dp_index, ws, expected",
+    [
+        (1, 0, 2, range(0, 2)),  # one engine of TP 2
+        (8, 5, 1, range(0, 8)),  # MoE DP 8 (external LB): one engine of 8 ranks
+        (4, 1, 2, range(0, 8)),  # MoE DP 4 x TP 2
+        (1, 3, 2, range(6, 8)),  # dense DP replica 3 of TP 2: an engine of its own
+    ],
+)
+def test_engine_ranks_span_every_dp_rank_of_an_expert_parallel_world(dp, dp_index, ws, expected):
+    parallel = SimpleNamespace(data_parallel_size=dp, data_parallel_index=dp_index, world_size=ws)
+    assert config.engine_ranks(parallel) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -716,6 +771,17 @@ def test_vllm_env_digest_ignores_runtime_only_variables():
     assert identity.vllm_env_digest(base) == identity.vllm_env_digest(links)
     changed = {**base, "VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}
     assert identity.vllm_env_digest(base) != identity.vllm_env_digest(changed)
+
+
+def test_vllm_env_digest_is_the_same_on_every_dp_rank_but_not_every_dp_size():
+    base = {"VLLM_DP_SIZE": "8", "VLLM_USE_BREAKABLE_CUDAGRAPH": "1"}
+    ranks = [
+        {**base, "VLLM_DP_RANK": str(r), "VLLM_DP_RANK_LOCAL": "0", "VLLM_DP_MASTER_IP": "10.0.0.1"}
+        for r in range(8)
+    ]
+    assert len({identity.vllm_env_digest(env) for env in ranks}) == 1
+    assert identity.vllm_env_digest(ranks[0]) == identity.vllm_env_digest(base)
+    assert identity.vllm_env_digest({**base, "VLLM_DP_SIZE": "7"}) != identity.vllm_env_digest(base)
 
 
 def _activate_load(tmp_path, monkeypatch, archive_identity):
@@ -801,6 +867,35 @@ def test_identity_mismatch_falls_back_natively(tmp_path, monkeypatch):
     # Every later call is a no-op: vLLM captures natively.
     api.before_distributed_init(vllm_config)
     assert api.capture_one(None, lambda: None, pool=None) is None
+
+
+def test_dp_load_needs_every_dp_rank_of_the_world(tmp_path, monkeypatch):
+    # External-LB DP 4: each rank is its own process with world_size 1; LOAD
+    # checks the SAVE of all four, not only rank_0.
+    root = tmp_path / "archive"
+    _activate_load(tmp_path, monkeypatch, _identity(world_size=4))
+    for r in (2, 3):
+        (root / f"rank_{r}").mkdir()
+    for r in (2,):
+        archive = {"identity": _identity(world_size=4)}
+        (root / f"rank_{r}" / config.ARCHIVE).write_text(json.dumps(archive))
+    dp = dict(
+        parallel_config__data_parallel_size=4,
+        parallel_config__world_size=1,
+        parallel_config__data_parallel_index=1,
+    )
+    with pytest.raises(api.Unsupported) as exc:
+        api.before_distributed_init(_vllm_config(**dp))
+    assert exc.value.step == "archive" and "rank 3" in exc.value.reason
+    assert hooks._identity["world_size"] == 4
+    archive = {"identity": _identity(world_size=4)}
+    (root / "rank_3" / config.ARCHIVE).write_text(json.dumps(archive))
+    regions = []
+    from foundry.integration.vllm import runtime
+
+    monkeypatch.setattr(runtime, "setup_graph_extension", lambda p: regions.append(p))
+    api.before_distributed_init(_vllm_config(**dp))
+    assert len(regions) == 1 and api.is_active()
 
 
 def test_process_without_the_hook_falls_back(tmp_path, monkeypatch):
@@ -1164,18 +1259,18 @@ def fake_rt(monkeypatch):
     return rt
 
 
-def _activate_mode(tmp_path, mode):
-    api.activate(mode=mode, config_path=_toml(tmp_path, ""))
+def _activate_mode(tmp_path, mode, toml=""):
+    api.activate(mode=mode, config_path=_toml(tmp_path, toml))
     config.get_config().workspace_dir = str(tmp_path)
 
 
-def _load_at(tmp_path, rt, budget=40 * GIB):
+def _load_at(tmp_path, rt, budget=40 * GIB, toml=""):
     from foundry.integration.vllm import runtime
 
     rt.kv_budget = {"available_bytes": budget}
     if runtime._archive is None:  # SAVE's archive.json: no external weights
         runtime._archive = {"external_weights": None}
-    _activate_mode(tmp_path, "load")
+    _activate_mode(tmp_path, "load", toml)
     rt.layout = LAYOUT
 
 
@@ -1456,6 +1551,7 @@ def test_save_writes_no_archive_when_a_graph_captured_an_nccl_kernel(
     written, votes = [], []
     hooks._prepare().missed = lambda: None
     fake_rt.write_archive = lambda *args: written.append(args)
+    fake_rt.stop_region = lambda: None
     monkeypatch.setattr(hooks, "_runtime", lambda: fake_rt)
     monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: votes.append(ok) or ok)
     monkeypatch.setattr(vllm_pkg, "graph_ops", graph_ops, raising=False)
@@ -1606,11 +1702,13 @@ def test_marlin_found_after_the_load_starts_every_rank_natively(
     assert agreed == [False] and not api.is_active()
 
 
-# Declared external weights (API 1.5): a window below the region, as a weight
+# Declared external weights: a window below the region, as a weight
 # service with fixed-VA windows maps them (every allocation at the window base
 # plus the offset of its slot in the committed layout).
 EXT = 0x420000000000
 EXT_RANGES = [(EXT, 512 * GIB)]
+# The engine's TOML opts in to declared external weights.
+ACCEPT = "accept_external_weights = true\n"
 
 
 def _external_storages(fake_rt, shift=0):
@@ -1631,8 +1729,8 @@ def _archive_external(tmp_path, token="layout-a"):
     runtime._archive = {"external_weights": record}
 
 
-def _load_external(tmp_path, fake_rt, token="layout-a", shift=0, declare=True):
-    _load_at(tmp_path, fake_rt)
+def _load_external(tmp_path, fake_rt, token="layout-a", shift=0, declare=True, toml=ACCEPT):
+    _load_at(tmp_path, fake_rt, toml=toml)
     fake_rt.cursor = 1 * GIB
     api.before_load_model()
     fake_rt.cursor = 101 * GIB
@@ -1643,7 +1741,7 @@ def _load_external(tmp_path, fake_rt, token="layout-a", shift=0, declare=True):
 
 
 def test_save_records_declared_external_weights(tmp_path, fake_rt):
-    _activate_mode(tmp_path, "save")
+    _activate_mode(tmp_path, "save", ACCEPT)
     _external_storages(fake_rt)
     api.declare_external_weights("gms:weights", EXT_RANGES, "layout-a")
     fake_rt.cursor = 101 * GIB
@@ -1658,6 +1756,19 @@ def test_save_records_declared_external_weights(tmp_path, fake_rt):
     ]
     # Only the tensors inside the window; the one in the region is Foundry's.
     assert rec["storages"] == {"t0": [EXT, 4 * GIB], "t1": [EXT + 2 * GIB, GIB]}
+
+
+def test_declared_external_weights_need_the_toml_opt_in(tmp_path, fake_rt, monkeypatch):
+    reasons = []
+    monkeypatch.setattr(hooks, "_all_ranks_agree", lambda ok: reasons.append(ok) or ok)
+    _activate_mode(tmp_path, "save")
+    _external_storages(fake_rt)
+    api.declare_external_weights("gms:weights", EXT_RANGES, "layout-a")
+    fake_rt.cursor = 101 * GIB
+    api.after_load_model(MODEL)
+    # The one weights_loaded agreement, with this rank's refusal in it.
+    assert reasons == [False] and not api.is_active()
+    assert hooks._fallback_step == "weights_loaded"
 
 
 def test_save_without_declarations_writes_no_record(tmp_path, fake_rt):
@@ -1679,7 +1790,7 @@ def test_load_restores_when_external_weights_are_where_save_had_them(tmp_path, f
 
 
 def test_save_then_load_round_trip(tmp_path, fake_rt):
-    _activate_mode(tmp_path, "save")
+    _activate_mode(tmp_path, "save", ACCEPT)
     _external_storages(fake_rt)
     api.declare_external_weights("gms:weights", EXT_RANGES, "layout-a")
     fake_rt.cursor = 101 * GIB

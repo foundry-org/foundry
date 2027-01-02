@@ -59,6 +59,9 @@ function(s), the seam ID of the vLLM hook spec, and today's interim stand-in:
 - a model loader that maps weights outside the region at fixed addresses,
   before :func:`after_load_model`: :func:`declare_external_weights` (no seam
   yet; the loader calls it, feature-detected)
+- an allocation no captured graph reads, made at a process-dependent point
+  (an EPLB communicator, an all-to-all backend's agents):
+  :func:`uncaptured_allocations` (c5; ``patches.patch_eplb_communicator``)
 - ``Worker.determine_available_memory``: :func:`replay_kv_budget`,
   :func:`record_kv_budget` (c4; ``patches.patch_determine_available_memory``)
 - start of ``GPUModelRunner.profile_run``: :func:`prepare_profile_run` (e0, as
@@ -173,7 +176,19 @@ def activate(*, mode: str | None, config_path: str | None) -> bool:
     # a possible SAVE. LOAD turns collection off when it restores the modules.
     cfg = load_graph_extension_config(config_path, mode="save" if mode == "auto" else mode)
     cfg.auto_mode = mode == "auto"
-    return cfg.mode != CUDAGraphExtensionMode.NONE
+    if cfg.mode == CUDAGraphExtensionMode.NONE:
+        return False
+    if cfg.identity.recorded():
+        logger.warning(
+            "[foundry] left out of the archive identity (TOML [identity]): %s",
+            cfg.identity.recorded(),
+        )
+    if cfg.accept_external_weights:
+        logger.warning(
+            "[foundry] accept_external_weights: weights declared outside the region at "
+            "fixed addresses are persisted (api.declare_external_weights)"
+        )
+    return True
 
 
 def is_active() -> bool:
@@ -441,6 +456,23 @@ def capture_one(desc: Any, forward: Callable[[], Any], *, pool: Any, stream: Any
     from foundry.integration.vllm import hooks
 
     return hooks.capture_one(desc, forward, pool=pool)
+
+
+@contextlib.contextmanager
+def uncaptured_allocations() -> Iterator[None]:
+    """Around a third-party allocation that no captured graph reads and that
+    happens at a process-dependent point (seam c5: an EPLB communicator's
+    buffers, a UCX / NIXL agent): its memory comes from the driver, outside
+    Foundry's region, so SAVE and LOAD keep the same allocation sequence and
+    the region's cursor does not move. A no-op while Foundry is inactive or
+    its region is not live (before distributed init, after capture)."""
+    if not is_active():
+        yield
+        return
+    from foundry.integration.vllm import runtime as rt
+
+    with rt.uncaptured_allocations():
+        yield
 
 
 def capture_one_breakable(

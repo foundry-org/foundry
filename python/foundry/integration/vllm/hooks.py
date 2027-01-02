@@ -59,11 +59,17 @@ VLLM_WARMUPS = "vllm"
 _full_graph_keys: dict[Any, Any] = {}
 # The step of this process's fallback, if any (``deactivate``).
 _fallback_step: str | None = None
+# The engine's all-to-all allocates through NVSHMEM (``support.NVSHMEM_ALL2ALL``).
+_uses_nvshmem = False
 # The worker's VllmConfig, from before_distributed_init (``replay_kv_budget``
 # creates the profile run's workspaces with it).
 _vllm_config: Any = None
 # What vLLM selected for the loaded model, from after_load_model.
 _selection: Selection | None = None
+# An all-to-all buffer not where the archived graphs expect it, found while the
+# model was built (``refuse_ep_buffer``); refused at ``weights_loaded``.
+_ep_buffer_refusal: str | None = None
+_weights_checked = False
 
 # Steps whose refusal follows only from the engine configuration, which every
 # rank of an engine shares: they refuse on every rank alike, so the ranks need
@@ -124,7 +130,7 @@ def before_distributed_init(vllm_config: Any) -> None:
     can differ per rank (the hook, the archive), so that the communicators vLLM
     creates next are built alike; ``after_distributed_init`` then makes every
     rank fall back if any did."""
-    global _identity, _vllm_config
+    global _identity, _uses_nvshmem, _vllm_config
     if not active():
         return
     _vllm_config = vllm_config
@@ -138,8 +144,15 @@ def before_distributed_init(vllm_config: Any) -> None:
         reason, quiet = refused
         raise Unsupported("config", reason, quiet=quiet)
     parallel = vllm_config.parallel_config
+    _uses_nvshmem = getattr(parallel, "enable_expert_parallel", True) and (
+        getattr(parallel, "all2all_backend", None) in support.NVSHMEM_ALL2ALL
+    )
+    excluded = cfg.identity
     try:
-        config_digest = identity.vllm_config_digest(vllm_config)
+        if excluded.excluded_fields:
+            config_digest = identity.vllm_config_digest(vllm_config, excluded.fields())
+        else:
+            config_digest = identity.vllm_config_digest(vllm_config)
     except (TypeError, ValueError) as e:
         raise Unsupported("config", f"the vLLM config cannot be fingerprinted: {e}") from e
 
@@ -159,15 +172,23 @@ def before_distributed_init(vllm_config: Any) -> None:
             "Foundry's libcuda_hook.so is not preloaded in this process (an in-process "
             "engine core, or the plugin did not run before the engine processes started)",
         )
+    # Every rank of the engine: all DP ranks of an expert-parallel world.
+    ranks = fconfig.engine_ranks(parallel)
     _identity = identity.compute_identity(
         config_digest=config_digest,
-        env_digest=identity.vllm_env_digest(os.environ),
+        env_digest=(
+            identity.vllm_env_digest(os.environ, tuple(excluded.excluded_env))
+            if excluded.excluded_env
+            else identity.vllm_env_digest(os.environ)
+        ),
         hardware=identity.describe_device(),
         software=identity.software_versions(),
         warmups=_warmups(),
-        world_size=parallel.world_size,
+        world_size=len(ranks),
         api_version=INTEGRATION_API_VERSION,
         region=fconfig.region_identity(cfg),
+        identity_excluded=excluded.recorded(),
+        external_weights=cfg.accept_external_weights,
     )
     if cfg.workspace_root is None:
         cfg.workspace_root = fconfig.default_workspace_root(_vllm_cache_root(), _identity)
@@ -184,9 +205,7 @@ def before_distributed_init(vllm_config: Any) -> None:
         except OSError as e:
             raise Unsupported("archive", f"cannot inspect {root}: {e}") from e
     if cfg.mode == CUDAGraphExtensionMode.LOAD:
-        reason = identity.archive_unusable_reason(
-            cfg.workspace_root, range(parallel.world_size), _identity
-        )
+        reason = identity.archive_unusable_reason(cfg.workspace_root, ranks, _identity)
         if reason is not None:
             if cfg.auto_mode:
                 reason += f"; {AUTO_REPLACE_HINT.format(root=cfg.workspace_root)}"
@@ -329,11 +348,26 @@ def declare_external_weights(name: str, ranges: Any, token: str) -> None:
     )
 
 
+def refuse_ep_buffer(reason: str) -> None:
+    """An interim all-to-all patch found its buffer outside the fixed window
+    the archived graphs use. Before the weights are checked (the buffers are
+    built with the model) every rank falls back there, together; after, the
+    graphs may already be restored, so it is an error."""
+    global _ep_buffer_refusal
+    if not active():
+        return
+    if _weights_checked:
+        raise RuntimeError(f"[foundry] {reason}")
+    log.warning("[foundry] %s", reason)
+    _ep_buffer_refusal = _ep_buffer_refusal or reason
+
+
 def after_load_model(model: Any = None) -> None:
-    global _selection
+    global _selection, _weights_checked
     mode = get_graph_extension_mode()
     if mode == CUDAGraphExtensionMode.NONE:
         return
+    _weights_checked = True
     rt = _runtime()
     if mode == CUDAGraphExtensionMode.SAVE:
         rt.record_layout_point("weights_loaded")
@@ -345,15 +379,44 @@ def after_load_model(model: Any = None) -> None:
     else:
         from foundry.integration import external_weights
 
-        reason = rt.weights_refusal(model, external_weights.declared())
+        declared = external_weights.declared()
+        if declared and not get_config().accept_external_weights:
+            reason = (
+                f"external weights {[d.name for d in declared]} were declared, but the TOML "
+                "does not set accept_external_weights = true"
+            )
+        else:
+            reason = rt.weights_refusal(model, declared)
     if reason is None:
         # What vLLM selects only when it builds the model.
         _selection = select(model, _vllm_config)
         log.info("[foundry] vLLM selected: %s", _selection.summary())
         reason = support.model_unsupported_reason(_selection)
+    if reason is None:
+        reason = _ep_buffer_refusal
     if reason is None and mode == CUDAGraphExtensionMode.LOAD:
         reason = rt.layout_mismatch("weights_loaded")
-    _keeps_layout("weights_loaded", reason)
+    if _keeps_layout("weights_loaded", reason) and mode == CUDAGraphExtensionMode.LOAD:
+        _bind_nvshmem()
+
+
+def _bind_nvshmem() -> None:
+    """LOAD: the restored CUDA modules were loaded before NVSHMEM existed (at
+    ``before_distributed_init``), so the NVSHMEM device state they hold is not
+    initialized. The model's construction built the all-to-all buffer, which
+    brought NVSHMEM up: bind it into those modules before any restored graph
+    runs. Nothing to do for an all-to-all without NVSHMEM."""
+    if not _uses_nvshmem:
+        return
+    from foundry import ops as fops
+
+    t = time.perf_counter()
+    n = fops.init_nvshmem_for_loaded_modules()
+    log.info(
+        "[foundry] LOAD bound NVSHMEM into %d restored CUDA modules (%.3f s)",
+        n,
+        time.perf_counter() - t,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -670,7 +733,6 @@ def capture_scope(
             raise RuntimeError(f"[foundry] LOAD cannot restore the CUDA graphs: {reason}")
     import torch
 
-    from foundry import ops as fops
     from foundry.integration.vllm import graph_ops
 
     prep = _prepare()
@@ -693,7 +755,7 @@ def capture_scope(
         yield
     except BaseException:
         # Leave no region active behind an error (the process is failing).
-        fops.stop_allocation_region()
+        rt.stop_region()
         raise
     finally:
         _in_capture_scope = False
@@ -707,7 +769,7 @@ def capture_scope(
         # reference. Return those segments before inference.
         torch.accelerator.empty_cache()
     # Only memory referenced by captured graphs needs Foundry's region.
-    fops.stop_allocation_region()
+    rt.stop_region()
     if mode == CUDAGraphExtensionMode.SAVE and not profile_only:
         from foundry.integration.vllm import breakable_ops
 

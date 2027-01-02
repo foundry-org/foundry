@@ -13,6 +13,13 @@ virtual-address region and the archive directory. Every key is optional::
     scratch_space_size = "2GB"
     # hook_library_path = "/abs/path/libcuda_hook.so"   # default: next to foundry.ops
 
+    # accept_external_weights = true  # weights its loader declares at fixed
+    #                                 # addresses (api.declare_external_weights)
+
+    [identity]  # launch details the graphs do not depend on (recorded)
+    excluded_fields = ["parallel_config.eplb_config.initial_placement"]
+    excluded_env = ["VLLM_MY_LAUNCH_SWITCH"]
+
 The configuration is loaded once per process into a module-level singleton.
 Nothing here imports vLLM or touches the GPU.
 """
@@ -70,6 +77,53 @@ RETIRED_SWITCHES = {
 
 
 @dataclass
+class IdentityConfig:
+    """Launch details left out of the archive identity (``identity``): a LOAD
+    may then restore an archive saved with another value. For settings that
+    only feed tensors the graphs read by address, never a captured shape or
+    kernel choice, e.g. an expert-placement file EPLB loads into its maps at
+    start. Off by default; the exclusions themselves are recorded in the
+    identity (an archive restores only under the same exclusions) and logged.
+
+    - ``excluded_fields``: ``"<object path>.<field>"`` of the ``VllmConfig``
+      (e.g. ``"parallel_config.eplb_config.initial_placement"``), left out of
+      the configuration digest;
+    - ``excluded_env``: ``VLLM_*`` names (prefixes) left out of the
+      environment digest."""
+
+    excluded_fields: list[str] = field(default_factory=list)
+    excluded_env: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        for name in ("excluded_fields", "excluded_env"):
+            value = getattr(self, name)
+            if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+                raise ValueError(f"[foundry] [identity] {name} must be a list of names: {value!r}")
+        for path in self.excluded_fields:
+            if "." not in path:
+                raise ValueError(
+                    f"[foundry] [identity] excluded_fields entry {path!r} is not "
+                    "'<config object>.<field>'"
+                )
+        for name in self.excluded_env:
+            if not name.startswith("VLLM_"):
+                raise ValueError(f"[foundry] [identity] excluded_env entry {name!r} is not VLLM_*")
+
+    def fields(self) -> tuple[tuple[str, str], ...]:
+        """``(object path, field)`` pairs."""
+        return tuple(tuple(p.rsplit(".", 1)) for p in self.excluded_fields)  # type: ignore[misc]
+
+    def recorded(self) -> dict[str, list[str]]:
+        """What the identity records ({} when nothing is excluded)."""
+        out = {}
+        if self.excluded_fields:
+            out["fields"] = sorted(self.excluded_fields)
+        if self.excluded_env:
+            out["env"] = sorted(self.excluded_env)
+        return out
+
+
+@dataclass
 class CUDAGraphExtensionConfig:
     mode: CUDAGraphExtensionMode = CUDAGraphExtensionMode.NONE
     hook_library_path: str | None = None
@@ -85,6 +139,10 @@ class CUDAGraphExtensionConfig:
     # Space reserved for NCCL's process-dependent allocations. After
     # skip_to_scratch_boundary(), allocations start at base_addr + this size.
     scratch_space_size: str = "2GB"
+    # Weights outside the region that their loader declares at fixed addresses
+    # (api.declare_external_weights) are accepted only when this is on.
+    accept_external_weights: bool = False
+    identity: IdentityConfig = field(default_factory=IdentityConfig)
 
     @classmethod
     def from_toml(cls, path: str | Path, mode: str | None = None) -> CUDAGraphExtensionConfig:
@@ -119,6 +177,15 @@ class CUDAGraphExtensionConfig:
                     key,
                     source,
                 )
+        ident = dict(data.get("identity", {}))
+        unknown = set(ident) - {f.name for f in fields(IdentityConfig)}
+        if unknown:
+            raise ValueError(f"[foundry] unknown keys in [identity] of {source}: {sorted(unknown)}")
+        accept = data.get("accept_external_weights", False)
+        if not isinstance(accept, bool):
+            raise ValueError(
+                f"[foundry] accept_external_weights in {source} must be true or false: {accept!r}"
+            )
         base_addr = data.get("base_addr", cls.base_addr)
         workspace_root = data.get("workspace_root")
         if workspace_root is not None and source != "<defaults>":
@@ -134,6 +201,8 @@ class CUDAGraphExtensionConfig:
             region_size=data.get("region_size", cls.region_size),
             workspace_root=workspace_root,
             scratch_space_size=data.get("scratch_space_size", cls.scratch_space_size),
+            accept_external_weights=accept,
+            identity=IdentityConfig(**ident),
         )
 
 
@@ -457,3 +526,20 @@ def compute_rank(parallel_config: Any) -> int:
     """
     dp_index = getattr(parallel_config, "data_parallel_index", 0) or 0
     return dp_index * parallel_config.world_size + parallel_config.rank
+
+
+def engine_ranks(parallel_config: Any) -> range:
+    """The archive ranks (``compute_rank``) of the engine this rank belongs to:
+    those whose finished SAVE a LOAD needs, and the identity's world size.
+
+    One engine spans every data-parallel rank of an expert-parallel (MoE)
+    world, which keeps ``data_parallel_size`` (each DP rank may run in its own
+    process, external load balancing); a dense DP replica, reset to
+    ``data_parallel_size`` 1, is an engine of its own: the shard
+    ``data_parallel_index`` of the root."""
+    ws = parallel_config.world_size
+    dp = getattr(parallel_config, "data_parallel_size", 1) or 1
+    if dp > 1:
+        return range(dp * ws)
+    dp_index = getattr(parallel_config, "data_parallel_index", 0) or 0
+    return range(dp_index * ws, (dp_index + 1) * ws)

@@ -54,6 +54,9 @@ class CUDAGraphExtensionState:
 
 _state: CUDAGraphExtensionState | None = None
 _capture_active = False
+# Whether Foundry's allocation region serves this process's allocations: from
+# setup_graph_extension until the end of capture or a fallback.
+_region_live = False
 
 
 @contextlib.contextmanager
@@ -149,15 +152,43 @@ def setup_graph_extension(parallel_config: Any) -> None:
             "GPU's address space is smaller); set another base_addr or a smaller region_size",
         )
 
+    global _region_live
+    _region_live = True
     _state = CUDAGraphExtensionState()
     log.info("[foundry TIMING] setup_graph_extension total: %.3f s", time.perf_counter() - t_total)
+
+
+def stop_region() -> None:
+    """Later allocations go to the driver, for good (end of capture, fallback)."""
+    global _region_live
+    fops.stop_allocation_region()
+    _region_live = False
+
+
+def region_live() -> bool:
+    return _region_live
+
+
+@contextlib.contextmanager
+def uncaptured_allocations() -> Iterator[None]:
+    """Allocations inside go to the driver, outside the region; the region
+    resumes after, at the same cursor (see ``api.uncaptured_allocations``). A
+    no-op while the region is not live."""
+    if not _region_live:
+        yield
+        return
+    fops.stop_allocation_region()
+    try:
+        yield
+    finally:
+        fops.resume_allocation_region()
 
 
 def leave_graph_extension() -> None:
     """After a fallback: no region (later allocations go to the driver) and no
     kernel-binary dump, in a process whose hook was preloaded for SAVE/LOAD."""
     if _state is not None:
-        fops.stop_allocation_region()
+        stop_region()
     fops.set_skip_fatbin_processing(True)
     fops.set_pack_fatbins_on_exit(False)
 
