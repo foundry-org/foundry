@@ -20,6 +20,11 @@
   Models that need a warm-up start natively (any layer that runs a Marlin
   kernel; Kimi K3's KV-balanced MLA). A SAVE whose breakable captures leave a buffer
   behind names it and writes no archive.
+- **vLLM's own interface (experimental, integration API 1.3).** Foundry serves
+  the `--enable-cuda-graph-persistence` flag proposed in
+  [vllm-project/vllm#75101](https://github.com/vllm-project/vllm/pull/75101).
+  It restores FULL graphs only, and vLLM still profiles and warms up there, so
+  LOAD starts little faster than a native start for now.
 - **vLLM 0.36.** The plugin runs on stock vLLM 0.34.x and 0.36.x. On 0.36 the
   Qwen3.5 and Qwen3.6 hybrid models no longer compile their prefill kernels at
   the first request of every LOAD (FlashInfer 0.7.6 keeps them on disk).
@@ -39,7 +44,7 @@
   vLLM's V1 model runner through the foundry-org/vllm fork, whose shim imports
   `install_hooks`; upstream vLLM deleted the V1 runner
   ([vllm-project/vllm#63373](https://github.com/vllm-project/vllm/pull/63373)).
-  Stay on foundry-core 0.1.x with that fork (vLLM 0.21). The SGLang
+  Stay on foundry-core 0.1.0 with that fork (vLLM 0.21). The SGLang
   integration is unchanged.
 
 ## Previous Releases

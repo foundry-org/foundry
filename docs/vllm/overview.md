@@ -5,7 +5,7 @@ capture forward. It runs on **stock vLLM 0.34.x and 0.36.x** (`vllm serve`, no f
 0.34.0, 0.36.0 and any of their patch releases whose pinned sources still match.
 
 The V1-runner integration, which needed the foundry-org/vllm fork, was removed before this one (vLLM main deleted
-the V1 runner, vllm#63373); foundry-core 0.1.x keeps it.
+the V1 runner, vllm#63373); foundry-core 0.1.0 keeps it.
 
 The design follows the SGLang integration: Foundry owns the logic behind a versioned API
 (`foundry.integration.vllm.api`, `INTEGRATION_API_VERSION = (1, 3)`), and vLLM is meant to carry only small, generic
@@ -71,10 +71,16 @@ vllm-project/vllm#74759) drives Foundry itself, and the plugin stands aside (`FO
 warning). The mode comes from the flag, the TOML from `--cuda-graph-persistence-config` (optional: without it, the
 defaults of `config.py`, including the keyed archive under `VLLM_CACHE_ROOT`).
 
+**Status: experimental.** Only FULL graphs are restored, and because vLLM still profiles and warms up on this route, LOAD
+starts little faster than a native start. The plugin route skips both.
+
+Start once without the flag first, so that the kernel and FlashInfer autotune caches are warm. A SAVE with cold caches
+can allocate differently from the later LOADs, which then start natively.
+
 Use `--enable-cuda-graph-persistence` on every start to save into a fresh location and load on later starts.
 Workers resolve the mode after computing the engine identity. Automatic mode leaves incomplete or mismatched
-archives untouched and falls back to native capture. Use explicit `save` to replace an archive or `load` for
-read-only use.
+archives untouched and falls back to native capture, on every later start too. Use explicit `save` to replace an
+archive or `load` for read-only use.
 
 ```bash
 vllm serve Qwen/Qwen3-30B-A3B-FP8 -tp 4 --cuda-graph-persistence save \
@@ -92,8 +98,8 @@ engine processes start with `spawn`: the hook is loaded through `LD_PRELOAD`, wh
 reads. vLLM's adapter needs API 1.3. That first interface covers FULL decode graphs:
 `capture_one_breakable`, the eager NCCL marker, the memory plan and the prepare step still need their vLLM call sites.
 So on this route vLLM profiles and runs its warm-ups on SAVE and LOAD alike (the identity records `warmups: "vllm"`, so
-its archives and the plugin's do not load in each other's place), and breakable graphs work only through the plugin on
-vLLM 0.34 for now.
+its archives and the plugin's do not load in each other's place), and breakable graphs work only through the plugin
+for now.
 
 With vLLM's weight-cache daemon (`vllm preload`, engines on `--load-format ipc_cache`), start the daemon with
 `--weight-cache-backend vmm_ipc`. The engine then maps each daemon allocation at an address it reserves, and Foundry's
