@@ -301,7 +301,11 @@ def replay_saved_memory_pool_config():
     if mode != CUDAGraphExtensionMode.LOAD:
         return None
     import torch
-    from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
+
+    try:
+        from sglang.srt.mem_cache.kv_cache_configurator.pool_config import MemoryPoolConfig
+    except ModuleNotFoundError:  # SGLang 1.0.x
+        from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 
     state = rt.load_warmup_state()
     if not state.memory_pool_config:
