@@ -88,3 +88,14 @@ def test_cyclic_gc_is_held_until_the_layout_starts():
         assert not gc.isenabled()
     finally:
         gc.enable() if was_enabled else gc.disable()
+
+
+def test_decode_graph_output_may_hold_no_tensor():
+    """A decode-type graph that returns nothing (it only writes into state it was
+    given) is archived without output tensors and restores to the same structure."""
+    from foundry.integration.sglang.graph_ops import _pack_output, _unflatten_prefill_output
+
+    for output in (None, (None, None)):
+        spec, packed = _pack_output(output)
+        assert packed is None
+        assert _unflatten_prefill_output(spec, None) == output

@@ -228,11 +228,12 @@ def _unflatten_prefill_output(spec: Any, tensors: Any) -> Any:
 
 def _pack_output(output: Any) -> tuple[Any, Any]:
     """Decode-type graph output -> (structure spec, tensor(s) for graph.save):
-    one tensor when the output holds one, else the list in depth-first
-    order."""
+    one tensor when the output holds one, the list in depth-first order when
+    it holds several, None when it holds none (a graph that only writes into
+    state it was given, e.g. a speculative draft's KV append)."""
     spec, tensors = _flatten_prefill_output(output)
     if not tensors:
-        raise TypeError(f"SGLang decode CUDA graph output holds no tensor: {type(output)!r}")
+        return spec, None
     return spec, tensors[0] if len(tensors) == 1 else tensors
 
 
