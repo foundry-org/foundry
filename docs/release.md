@@ -38,11 +38,12 @@ and declare `Requires-Dist: torch>=2.14` with no upper bound.
 
 | Release line | Build torch | Requires | Index | CPython | Platform |
 |---|---|---|---|---|---|
-| after 0.1.0 | 2.14.1, cu130 | `torch>=2.14` | PyPI, `whl/cu130/` | >= 3.10 (one `py3-none` wheel per platform) | manylinux_2_28 x86_64, aarch64 |
+| 0.1.1 and later | 2.14.1, cu130 | `torch>=2.14` | PyPI, `whl/cu130/` | >= 3.10 (one `py3-none` wheel per platform) | manylinux_2_28 x86_64, aarch64 |
 | 0.1.0 | 2.14.1, cu130 | `torch>=2.14` | PyPI, `whl/cu130/` | >= 3.10 (one `py3-none` wheel) | manylinux_2_28 x86_64 |
 | 0.1.0rc2-rc5 | 2.14.1 / 2.13.0, cu130 | `torch==` build torch | PyPI / `whl/cu130/torch2.13/` | 3.10-3.13 | manylinux_2_28 x86_64 |
 
-SGLang depends on `foundry-core>=0.1.0rc5,<0.2`; the lower bound becomes `>=0.1.0` in SGLang after this release.
+SGLang depends on `foundry-core>=0.1.0,<0.2`, and its CI installs that range from PyPI, so every release of this line
+reaches it at once: run SGLang's `--cuda-graph-persistence` test files with the new wheel before tagging.
 A torch bump in SGLang needs no foundry-core release; run the smoke checklist
 below on the new torch. Raising the stable-ABI target (`MIN_TORCH`) drops
 support for older torch and needs a new minor line. Keep the table above, the

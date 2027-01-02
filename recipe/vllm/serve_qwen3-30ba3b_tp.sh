@@ -1,7 +1,7 @@
 #!/bin/bash
 # Usage: bash serve_qwen3-30ba3b_tp.sh <tp_size> [--save|--load]
 #
-# Qwen3-30B-A3B-FP8 with tensor parallelism on stock vLLM 0.34.x (V2 model runner).
+# Qwen3-30B-A3B-FP8 with tensor parallelism on stock vLLM 0.34.x or 0.36.x (V2 model runner).
 # --save captures the CUDA graphs through Foundry and archives them under
 # $VLLM_CACHE_ROOT/foundry/archive/<key> (foundry.toml), then serves; the first
 # --save of an engine only records its memory plan and serves natively.
