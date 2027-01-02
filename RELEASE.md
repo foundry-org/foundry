@@ -1,4 +1,7 @@
-# Foundry 0.1.1 (unreleased)
+# Foundry 0.1.1
+
+vLLM's V2 model runner, aarch64 wheels, and a fix for graphs restored with
+another graph's dependencies. Save archives of 0.1.0 again.
 
 ## Highlights
 
@@ -30,6 +33,23 @@
   the first request of every LOAD (FlashInfer 0.7.6 keeps them on disk).
   NCCL all-gathers and reduce-scatters in breakable graphs run as eager steps,
   which 0.36 needs for GLM-5.x and DeepSeek V3.2 at TP > 1.
+- **aarch64 wheels.** PyPI has a `manylinux_2_28_aarch64` wheel (Grace: GH200,
+  GB200) next to the x86_64 one (#72).
+- **One archive for several ranks.** Ranks of the same world width can load one
+  rank's archive; the few kernel parameters that hold the rank are patched and
+  checked at LOAD. See `docs/shared-archive.md` (#66).
+
+## Fixes
+
+- Graphs with the same nodes but different dependency edges no longer share a
+  template. SGLang's breakable prefill graphs of Qwen3.5 hit this on Blackwell
+  and returned other tokens after LOAD (#79). Save the archive again to get the
+  fix.
+- LOAD writes file-loaded modules to a private temporary file, so several
+  processes can restore one archive at once, also from a read-only
+  directory (#65).
+- The SGLang integration imports `MemoryPoolConfig` from its new module on
+  SGLang main, and still from the old one on SGLang 1.0.x (#89).
 
 ## Breaking
 

@@ -124,7 +124,7 @@ run-to-run nondeterminism for MoE.
 
 ## Requirements
 
-- Linux x86_64, NVIDIA driver with CUDA 12.0+ (the driver's `libcuda.so.1` is loaded at runtime)
+- Linux x86_64 or aarch64, NVIDIA driver with CUDA 12.0+ (the driver's `libcuda.so.1` is loaded at runtime)
 - PyTorch >= 2.14 with the wheel's CUDA major: `foundry.ops` uses only the
   LibTorch Stable ABI (target 2.14), so one build loads on torch 2.14 and every
   later release. Importing it under an older torch or another CUDA major raises
@@ -139,12 +139,13 @@ otherwise resolve it from PyPI's default build):
 
 | foundry-core | torch | index | CPython | Platform |
 |---|---|---|---|---|
-| 0.1.0 and later | >= 2.14, cu13x | PyPI, `whl/cu130/` | >= 3.10 | manylinux_2_28 x86_64 |
+| 0.1.1 and later | >= 2.14, cu13x | PyPI, `whl/cu130/` | >= 3.10 | manylinux_2_28 x86_64, aarch64 |
+| 0.1.0 | >= 2.14, cu13x | PyPI, `whl/cu130/` | >= 3.10 | manylinux_2_28 x86_64 |
 | 0.1.0rc2-0.1.0rc5 | `==2.14.1` (cu130) / `==2.13.0` (cu130) | PyPI / `whl/cu130/torch2.13/` | 3.10-3.13 | manylinux_2_28 x86_64 |
 
 ```bash
 pip install "torch==2.14.1" --index-url https://download.pytorch.org/whl/cu130
-pip install "foundry-core>=0.1.0,<0.2"
+pip install "foundry-core>=0.1.1,<0.2"
 python -c "import foundry; print(foundry.__version__)"
 ```
 
